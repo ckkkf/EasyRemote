@@ -31,3 +31,6 @@ deploy/server.prod.json
 .DS_Store
 **/.DS_Store
 /tmp
+
+# Desktop build output
+apps/desktop/dist/

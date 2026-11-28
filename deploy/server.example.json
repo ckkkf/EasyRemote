@@ -16,5 +16,6 @@
   "relay_max_kbps": 0,
   "heartbeat_ms": 15000,
   "log_level": "info",
-  "log_json": false
+  "log_json": false,
+  "web_dir": "apps/web/dist"
 }
