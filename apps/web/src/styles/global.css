@@ -2662,3 +2662,63 @@ textarea.input {
     scroll-behavior: auto !important;
   }
 }
+
+/* Live remote screen (browser media fallback) */
+.remote {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  padding: var(--space-3);
+  border-radius: var(--radius-lg);
+  background: var(--surface, #141821);
+  border: 1px solid var(--border, #232838);
+}
+.remote__bar {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  font-size: 13px;
+  color: var(--text-muted, #9aa3b2);
+}
+.remote__spacer { flex: 1; }
+.remote__dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--text-muted, #9aa3b2);
+}
+.remote__dot--streaming { background: var(--success, #43d6a0); }
+.remote__dot--waiting-keyframe { background: var(--warning, #f2b45f); }
+.remote__dot--error,
+.remote__dot--unsupported { background: var(--danger, #ff7085); }
+.remote__metric { font-variant-numeric: tabular-nums; }
+.remote__action {
+  border: 1px solid var(--border, #232838);
+  background: transparent;
+  color: inherit;
+  border-radius: var(--radius-sm);
+  padding: 4px 10px;
+  cursor: pointer;
+}
+.remote__stage {
+  position: relative;
+  min-height: 320px;
+  border-radius: var(--radius-md);
+  background: #0b0d12;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+}
+.remote__canvas { max-width: 100%; max-height: 70vh; display: block; }
+.remote__canvas.is-hidden { display: none; }
+.remote__placeholder { text-align: center; color: var(--text-muted, #9aa3b2); padding: var(--space-3); }
+.remote__hint { font-size: 12px; opacity: 0.75; max-width: 460px; margin: 8px auto 0; }
+.remote__foot {
+  display: flex;
+  gap: var(--space-2);
+  font-size: 12px;
+  color: var(--text-muted, #9aa3b2);
+  font-variant-numeric: tabular-nums;
+}
+
