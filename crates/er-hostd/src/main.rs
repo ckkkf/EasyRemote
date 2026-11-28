@@ -28,7 +28,6 @@ use er_media::encode::EncoderConfig;
 use er_proto::control::SignalServerToClient;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use tokio::net::UdpSocket;
 use tokio::sync::oneshot;
 
 const USAGE: &str = "EasyRemote 主机守护进程
@@ -249,11 +248,7 @@ async fn run_session(
         )
     })?;
 
-    let socket = Arc::new(
-        UdpSocket::bind("0.0.0.0:0")
-            .await
-            .map_err(|err| EasyRemoteError::new(ErrorCode::NetNoCandidatePair, err.to_string()))?,
-    );
+    let socket = Arc::new(er_daemon::node::bind_media_socket(config.bind_addr).await?);
     let local = socket
         .local_addr()
         .map_err(|err| EasyRemoteError::new(ErrorCode::NetNoCandidatePair, err.to_string()))?;

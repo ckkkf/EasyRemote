@@ -28,7 +28,6 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::net::UdpSocket;
 
 const USAGE: &str = "EasyRemote 控制端
 
@@ -247,11 +246,7 @@ async fn connect(config: &NodeConfig, args: &[String]) -> Result<()> {
         )
     })?;
 
-    let socket = Arc::new(
-        UdpSocket::bind("0.0.0.0:0")
-            .await
-            .map_err(|err| EasyRemoteError::new(ErrorCode::NetNoCandidatePair, err.to_string()))?,
-    );
+    let socket = Arc::new(er_daemon::node::bind_media_socket(config.bind_addr).await?);
     let local = socket
         .local_addr()
         .map_err(|err| EasyRemoteError::new(ErrorCode::NetNoCandidatePair, err.to_string()))?;

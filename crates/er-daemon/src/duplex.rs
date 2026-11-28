@@ -52,10 +52,11 @@ use tokio::sync::{mpsc, oneshot};
 pub const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(45);
 
 /// Where the host takes its frames from.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum CaptureSourceKind {
     /// Real platform capture (ffmpeg avfoundation on macOS).
+    #[default]
     Platform,
     /// Deterministic generated frames for tests and headless CI.
     Synthetic,
@@ -140,6 +141,11 @@ pub struct HostReport {
     pub video_frames_sent: u64,
     pub video_bytes_sent: u64,
     pub video_keyframes: u64,
+    /// Capture source that actually produced frames. Differs from the configured
+    /// one when platform capture failed and the runtime degraded to synthetic.
+    pub capture_source: CaptureSourceKind,
+    /// Why the configured platform capture was replaced (None = it worked).
+    pub capture_fallback: Option<String>,
     pub media_error: Option<String>,
     pub closed: Option<String>,
     pub path_errors: u64,
@@ -198,16 +204,25 @@ impl<B: ClipboardBackend, P: EventPoster> HostRuntime<B, P> {
         let capture_cfg = self.config.capture.clone();
         let encoder_cfg = self.config.encoder.clone();
         let max_frames = self.config.max_frames;
-        let media_task = tokio::task::spawn_blocking(move || -> Result<crate::HostMediaStats> {
-            let mut source = open_source(source_kind, capture_cfg)?;
+        let media_task = tokio::task::spawn_blocking(move || -> Result<HostMediaRun> {
+            // A missing platform permission must not kill the whole session: the
+            // host degrades to the synthetic source and records why, so the
+            // report never claims a real capture it did not perform.
+            let (mut source, used_source, fallback) =
+                open_capture_source(source_kind, capture_cfg)?;
             let mut encoder = FfmpegEncoder::new(encoder_cfg)?;
-            crate::run_host_media_to(
+            let stats = crate::run_host_media_to(
                 &video_out,
                 source.as_mut(),
                 &mut encoder,
                 max_frames,
                 &media_stop,
-            )
+            )?;
+            Ok(HostMediaRun {
+                stats,
+                source: used_source,
+                fallback,
+            })
         });
 
         // --- file receiver --------------------------------------------------
@@ -483,10 +498,12 @@ impl<B: ClipboardBackend, P: EventPoster> HostRuntime<B, P> {
             }
         }
         match tokio::time::timeout(Duration::from_secs(10), media_task).await {
-            Ok(Ok(Ok(stats))) => {
-                report.video_frames_sent = stats.frames_sent;
-                report.video_bytes_sent = stats.bytes_sent;
-                report.video_keyframes = stats.keyframes;
+            Ok(Ok(Ok(run))) => {
+                report.video_frames_sent = run.stats.frames_sent;
+                report.video_bytes_sent = run.stats.bytes_sent;
+                report.video_keyframes = run.stats.keyframes;
+                report.capture_source = run.source;
+                report.capture_fallback = run.fallback;
             }
             Ok(Ok(Err(err))) => {
                 report.media_error = Some(format!("{}: {}", err.code.token(), err.message));
@@ -511,6 +528,42 @@ impl<B: ClipboardBackend, P: EventPoster> HostRuntime<B, P> {
             "host session finished"
         );
         Ok(report)
+    }
+}
+
+/// What the media thread actually did.
+struct HostMediaRun {
+    stats: crate::HostMediaStats,
+    /// Source that produced the frames.
+    source: CaptureSourceKind,
+    /// Why the configured source was replaced (None = configured source ran).
+    fallback: Option<String>,
+}
+
+/// Outcome of opening a capture source, including the degradation record.
+pub type OpenedSource = (Box<dyn FrameSource>, CaptureSourceKind, Option<String>);
+
+/// Open the configured source, degrading platform -> synthetic when platform
+/// capture is unavailable (missing TCC permission, no display, ffmpeg backend
+/// error). The returned reason is what the session report exposes, so a
+/// degraded session can never be mistaken for a real capture.
+pub fn open_capture_source(kind: CaptureSourceKind, cfg: CaptureConfig) -> Result<OpenedSource> {
+    open_capture_source_with(kind, cfg, open_source)
+}
+
+fn open_capture_source_with<F>(kind: CaptureSourceKind, cfg: CaptureConfig, open: F) -> Result<OpenedSource>
+where
+    F: Fn(CaptureSourceKind, CaptureConfig) -> Result<Box<dyn FrameSource>>,
+{
+    match open(kind, cfg.clone()) {
+        Ok(source) => Ok((source, kind, None)),
+        Err(err) if kind == CaptureSourceKind::Platform => {
+            let reason = format!("{}: {}", err.code.token(), err.message);
+            tracing::warn!(reason = %reason, "platform capture is unavailable; degrading to the synthetic source");
+            let source = open(CaptureSourceKind::Synthetic, cfg)?;
+            Ok((source, CaptureSourceKind::Synthetic, Some(reason)))
+        }
+        Err(err) => Err(err),
     }
 }
 
@@ -1103,4 +1156,93 @@ pub fn single_display_layout(width: u32, height: u32) -> DisplayLayout {
 /// Default rate limit for remote input.
 pub fn default_input_policy() -> RateLimitPolicy {
     RateLimitPolicy::default()
+}
+#[cfg(test)]
+mod capture_fallback_tests {
+    use super::*;
+    use er_media::PixelFormat;
+
+    fn capture_config() -> CaptureConfig {
+        CaptureConfig {
+            display_index: 0,
+            fps: 10,
+            width: 320,
+            height: 180,
+            format: PixelFormat::Bgra,
+            capture_cursor: false,
+            device_index: None,
+        }
+    }
+
+    /// A missing screen-recording permission must degrade to the synthetic
+    /// source and carry the reason, never abort the session silently.
+    #[test]
+    fn platform_failure_degrades_to_synthetic_with_a_reason() {
+        let (source, used, fallback) =
+            open_capture_source_with(CaptureSourceKind::Platform, capture_config(), |kind, cfg| {
+                match kind {
+                    CaptureSourceKind::Platform => Err(EasyRemoteError::new(
+                        ErrorCode::MediaCapturePermission,
+                        "the OS denied screen recording",
+                    )),
+                    CaptureSourceKind::Synthetic => Ok(Box::new(
+                        er_media::capture::synthetic::SyntheticSource::new(cfg).expect("synthetic"),
+                    )),
+                }
+            })
+            .expect("synthetic fallback must succeed");
+
+        assert_eq!(used, CaptureSourceKind::Synthetic);
+        assert!(
+            source.info().synthetic,
+            "the fallback source must identify itself as synthetic"
+        );
+        let reason = fallback.expect("a degraded session must record why");
+        assert!(
+            reason.contains("ER-5001") || reason.contains("permission"),
+            "the reason must carry the ER code: {reason}"
+        );
+        assert!(reason.contains("screen recording"), "reason text: {reason}");
+    }
+
+    /// A configured synthetic source is never reported as a degradation.
+    #[test]
+    fn synthetic_source_is_not_a_fallback() {
+        let (_, used, fallback) =
+            open_capture_source(CaptureSourceKind::Synthetic, capture_config()).expect("synthetic");
+        assert_eq!(used, CaptureSourceKind::Synthetic);
+        assert!(fallback.is_none());
+    }
+
+    /// The synthetic source failing is a real error; there is nothing to fall
+    /// back to.
+    #[test]
+    fn synthetic_failure_propagates() {
+        let result = open_capture_source_with(CaptureSourceKind::Synthetic, capture_config(), |_, _| {
+            Err(EasyRemoteError::new(ErrorCode::MediaCaptureUnavailable, "boom"))
+        });
+        // Box<dyn FrameSource> is not Debug, so match instead of expect_err.
+        match result {
+            Ok(_) => panic!("explicitly synthetic capture has nothing to fall back to"),
+            Err(err) => assert_eq!(err.code, ErrorCode::MediaCaptureUnavailable),
+        }
+    }
+
+    /// The report exposes both the used source and the reason, in JSON.
+    #[test]
+    fn host_report_serialises_the_degradation() {
+        let report = HostReport {
+            session_id: "ses_test".to_string(),
+            capture_source: CaptureSourceKind::Synthetic,
+            capture_fallback: Some("ER-5001: denied".to_string()),
+            ..HostReport::default()
+        };
+        let json = serde_json::to_value(&report).expect("serialise");
+        assert_eq!(json["capture_source"], "synthetic");
+        assert_eq!(json["capture_fallback"], "ER-5001: denied");
+
+        let healthy = HostReport::default();
+        assert_eq!(healthy.capture_source, CaptureSourceKind::Platform);
+        assert!(healthy.capture_fallback.is_none());
+    }
 }

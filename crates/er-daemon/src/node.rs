@@ -64,6 +64,11 @@ pub struct NodeConfig {
     pub session_secs: u64,
     /// Optional STUN servers passed to candidate gathering.
     pub stun_servers: Vec<String>,
+    /// Local IP the UDP media socket binds to (default 0.0.0.0).
+    ///
+    /// Two nodes on one machine can be pinned to distinct loopback/LAN addresses
+    /// so a drill can prove they do not share a socket (scripts/drill_two_hosts.sh).
+    pub bind_addr: Option<IpAddr>,
 }
 
 impl Default for NodeConfig {
@@ -91,6 +96,7 @@ impl Default for NodeConfig {
             approve_timeout_secs: 120,
             session_secs: 30,
             stun_servers: Vec::new(),
+            bind_addr: None,
         }
     }
 }
@@ -290,8 +296,25 @@ pub async fn ensure_device(
     Ok(stored)
 }
 
+/// Bind the media UDP socket for this node.
+///
+/// The default is the wildcard address; a configured [NodeConfig::bind_addr]
+/// pins the socket to one local IP so two nodes on the same machine cannot
+/// accidentally share (or steal) each other's traffic.
+pub async fn bind_media_socket(
+    bind_addr: Option<IpAddr>,
+) -> Result<tokio::net::UdpSocket> {
+    let addr = SocketAddr::new(bind_addr.unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED)), 0);
+    tokio::net::UdpSocket::bind(addr)
+        .await
+        .map_err(|err| EasyRemoteError::new(ErrorCode::NetNoCandidatePair, err.to_string()))
+}
+
 /// Host candidates for a bound socket, plus loopback so two processes on one
 /// machine can connect without a LAN.
+///
+/// The loopback candidate is only added when the socket is bound to the
+/// wildcard address: a socket pinned to one IP does not listen on 127.0.0.1.
 pub fn dial_candidates(socket_addr: SocketAddr) -> Vec<CandidateDto> {
     let mut candidates: Vec<CandidateDto> = er_net::candidate::host_candidates(socket_addr)
         .iter()
@@ -310,9 +333,10 @@ pub fn dial_candidates(socket_addr: SocketAddr) -> Vec<CandidateDto> {
         });
     }
     let loopback = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), socket_addr.port());
-    if !candidates
-        .iter()
-        .any(|candidate| candidate.address == loopback.to_string())
+    if socket_addr.ip().is_unspecified()
+        && !candidates
+            .iter()
+            .any(|candidate| candidate.address == loopback.to_string())
     {
         candidates.push(CandidateDto {
             kind: "host".to_string(),
@@ -348,4 +372,67 @@ pub fn find_device<'a>(devices: &'a [DeviceDto], selector: &str) -> Option<&'a D
 /// Human readable relay endpoint parse: "host:port".
 pub fn parse_endpoint(raw: &str) -> Option<SocketAddr> {
     raw.parse().ok()
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Advertising 127.0.0.1 is only correct for a wildcard socket: a socket
+    /// pinned to one IP does not listen on loopback.
+    #[test]
+    fn dial_candidates_only_advertise_loopback_for_a_wildcard_socket() {
+        let wildcard: SocketAddr = "0.0.0.0:40000".parse().expect("wildcard");
+        let list = dial_candidates(wildcard);
+        assert_eq!(
+            list.iter()
+                .filter(|candidate| candidate.address == "127.0.0.1:40000")
+                .count(),
+            1,
+            "a wildcard socket is reachable over loopback exactly once: {list:?}"
+        );
+
+        let pinned: SocketAddr = "127.0.0.2:40000".parse().expect("pinned");
+        let list = dial_candidates(pinned);
+        assert_eq!(list.len(), 1, "a pinned socket advertises only itself: {list:?}");
+        assert_eq!(list[0].address, "127.0.0.2:40000");
+    }
+
+    #[tokio::test]
+    async fn bind_media_socket_honours_the_configured_ip() {
+        let socket = bind_media_socket(Some(IpAddr::V4(Ipv4Addr::LOCALHOST)))
+            .await
+            .expect("bind loopback");
+        let local = socket.local_addr().expect("local addr");
+        assert_eq!(local.ip(), IpAddr::V4(Ipv4Addr::LOCALHOST));
+        assert_ne!(local.port(), 0, "an ephemeral port is always assigned");
+
+        let wildcard = bind_media_socket(None).await.expect("bind wildcard");
+        assert!(wildcard.local_addr().expect("wildcard addr").ip().is_unspecified());
+    }
+
+    /// bind_addr is optional in the file and must never be silently defaulted to
+    /// something that changes the socket.
+    #[test]
+    fn bind_addr_round_trips_through_the_configuration() {
+        let dir = std::env::temp_dir().join(format!("er-node-bind-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let path = dir.join("bind.json");
+        std::fs::write(&path, r#"{"email":"a@b.c","password":"p","bind_addr":"127.0.0.1"}"#)
+            .expect("write");
+        let config = NodeConfig::load(&path).expect("config with bind_addr");
+        assert_eq!(config.bind_addr, Some(IpAddr::V4(Ipv4Addr::LOCALHOST)));
+
+        let absent = dir.join("absent.json");
+        std::fs::write(&absent, r#"{"email":"a@b.c","password":"p"}"#).expect("write");
+        assert_eq!(NodeConfig::load(&absent).expect("defaults").bind_addr, None);
+
+        let broken = dir.join("broken.json");
+        std::fs::write(&broken, r#"{"email":"a@b.c","password":"p","bind_addr":"nope"}"#)
+            .expect("write");
+        assert_eq!(
+            NodeConfig::load(&broken).expect_err("bad ip").code,
+            ErrorCode::ConfigInvalid
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
 }
