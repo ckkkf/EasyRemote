@@ -123,3 +123,85 @@ SKIPPED — 需要两台物理设备分别位于不同网络（真实公网/NAT 
 
 - 本机验收：PASS（doctor 无 error、selftest 通过、双机演练 PASS：direct P2P）
 - 跨网验收：SKIPPED — 需要两台物理设备分别位于不同网络（真实公网/NAT 穿越与中继降级）；本命令只聚合单机证据，回环或同机双进程的结果不能替代跨网结论（手册：docs/operations/cross-network-acceptance.md）
+
+## 跨机器（Windows 与 macOS）
+
+> 本节是 2026-11-28 一次真实跨机运行的记录，**手工写入**。`scripts/acceptance.sh` 重新生成本文件时
+> 会覆盖本节；把跨机结果纳入自动报告需要把这些产物接进 `er-cli acceptance-report` 的聚合（目前它
+> 只认单机证据）。本节所有数字都来自那次运行的日志与报告文件，没有一项来自推断。
+
+### 拓扑与端口
+
+| 项 | 实测 |
+| --- | --- |
+| 设备 A（被控） | Windows 11 26200（构建机，16 逻辑核），console 会话 1，屏幕 1646x926，DPI 175% |
+| 设备 B（控制端） | macOS（本开发机），公网出口 103.151.172.151 |
+| 控制面 | er-server 跑在 **Windows**：TCP `0.0.0.0:8787`，SQLite `C:\EasyRemote\er-acc\data\easyremote.db` |
+| 中继 | UDP `0.0.0.0:3479`，`relay_endpoint` = `47.95.247.209:3479` |
+| 控制面可达性（拓扑 A） | **不通**：Windows 机在 frp 后面，公网入口只映射 SSH 的 39100；macOS 连 `47.95.247.209:8787` 得到 `curl: (52) Empty reply from server`（frp 边缘接受连接后立即关闭） |
+| 控制面可达性（拓扑 B） | **不通**：macOS 在家庭 NAT 后，Windows → `103.151.172.151:8787` 8 s 内无 SYN-ACK |
+| 实际采用 | 控制面仍跑在 Windows；macOS 用 `ssh -L 8787:127.0.0.1:8787 win` 隧道访问 REST/WS，**媒体是两端各自的 UDP 直连** |
+| 媒体路径 | `direct P2P`，两端经运营方 VPN 覆盖网 `10.126.126.0/24` 互通（Windows `10.126.126.3`，macOS `utun6` = `10.126.126.2`）；主机看到的对端为 `10.126.126.2:<port>` |
+| 中继是否使用 | 未使用（中继端点两端都不可达；控制面仍分配了槽位，会话走直连） |
+
+STUN：本轮第一次运行 STUN 查询失败——`parse_server` 只接受数字地址，而配置与文档写的是
+`stun.l.google.com:19302`，于是默认配置报 `ER-3002 invalid STUN server`。同轮修复为按主机名解析
+（`er-net::stun::resolve_server`）并补单测；后续运行未再报该错，但这条链路本来就走 VPN 直连，
+srflx 候选没有被用来建连。
+
+### Windows 侧软件
+
+| 项 | 实测 |
+| --- | --- |
+| ffmpeg 安装方式 | winget `Gyan.FFmpeg` **失败**（下载 GitHub 直链，`0x80072efd`/超时）；choco、scoop 都不存在；gyan.dev 可下载但只有 **`14 KiB/s**（119 MB 需数小时，实测 1.3 MB 后放弃）；最终用 **npmmirror ffmpeg-static 静态包**（`-SkipWinget -SkipGyan -Mirror`） |
+| 版本 | `ffmpeg version 6.1.1-essentials_build-www.gyan.dev`（gyan.dev essentials 构建，经镜像分发，静态单文件） |
+| 安装位置 / PATH | `C:\EasyRemote\ffmpeg\bin\ffmpeg.exe`，写入机器级 PATH（`METHOD=portable-npmmirror-static`） |
+| 能力实测 | `gdigrab` 出现在 `-formats`；编码器 `libx264`、`h264_nvenc`、`h264_qsv`、`h264_amf`；解码器 `h264` |
+| 构建 | `cargo build -p er-hostd -p er-control --jobs 4`（dev，2m05s），日志 `C:\EasyRemote\er-src\build.log` |
+| 单测 | `cargo test -p er-media -p er-clipboard --lib` → er-media 82 passed、er-clipboard 29 passed / 1 ignored |
+
+### 逐项结果
+
+| # | 验收项 | 结果 | 证据 |
+| --- | --- | --- | --- |
+| 1 | 握手成功 | **PASS** | 控制端 `session ses_HD0WM40QNAK26AGN387DCTVWJ8 established over direct P2P`；主机报告 `"hello_acked": true`；两端授予 video/input/clipboard/files |
+| 2 | Windows 真屏 ≥5 帧在 macOS 解码，尺寸与 Windows 屏幕一致 | **PASS** | 控制端 `video: 5 frames decoded at 1646x926`，最终 `frames_decoded: 48, width: 1646, height: 926`；另一次 `frames_decoded: 64`（同尺寸）。主机报告 `capture_source: platform`、`capture_fallback: null`、`video_frames_sent: 751`（8.9 MB / 26 关键帧）——真实 gdigrab，非合成源 |
+| 3 | macOS 输入事件后 Windows 光标变化 | **PASS** | 控制端 `input: pointer moved to 0.250,0.750`；会话 1 内 `GetCursorPos` 采样（200 ms）：`19:28:19.698 1184,423` → `19:28:19.899 411,694`。期望 `0.25x1646=411.5`、`0.75x926=694.5`，实测 411,694。主机报告 `input_events: 2, input_injected: 2, input_failures: 0` |
+| 4 | 1 MB 文件 sha256 一致 | **PASS** | 发送端 `sha256 e32df62cb34a92f65036058a684eca7a9f032e532b6198fee359c40c94564818`（1048576 B）；接收端报告同字节数与同 sha256，落盘 `C:\EasyRemote\er-acc\received\payload (1).bin`；控制端 `file: verified 1048576 bytes` |
+| 5 | 剪贴板文本双向 | **部分** | 主机→控制端 **PASS**：主机会话中把本地剪贴板改为 `host-to-mac-1795865297994`，控制端 `clipboard_last_text` 同串，会话后 macOS `pbpaste` 回读也是该串。控制端→主机：主机报告 `clipboard_updates: 2, clipboard_applied: 1`（引擎确实调用 Windows 后端写入），但会话内约 2 s 后被对端回发的旧文本覆盖，OS 级回读拿到覆盖后的值——该方向只到引擎层证据 |
+| 6 | 中继路径跨机 | **未验证** | 中继端点 `47.95.247.209:3479` 两端都不可达（frp 只映射 SSH），无法在真机构造中继会话；同机强制中继用例仍覆盖代码路径 |
+| 7 | 长时间稳定性 / 断链恢复 | **未验证** | 单次会话 40-45 s，未做长跑 |
+
+### 运行中暴露的问题（如实记录）
+
+1. **视频解码偶发 0 帧**：后续两次运行出现 `only 0 of N frames decoded before the deadline (received 239/240)`；
+   主机 `video_frames_sent: 899`、`media_error: null`、`capture_source: platform`，控制端 `frames_received: 783`、
+   `frames_decoded: 0`、`keyframes: 0`。帧到了但解码器没有产出，控制端从未判定到关键帧。前几次运行
+   （48 帧 / 64 帧）正常，属间歇性问题，尚未定位。
+2. **控制端剪贴板回声**：控制端应用主机文本后仍把同一文本当本地变更回发，覆盖掉控制端刚写入的文本
+   （上表第 5 项）。回声抑制在该时序下没有生效。
+3. **Windows 剪贴板回读出现 23 个 `?`**：一次运行中主机 `clipboard_last_text` 与 OS 回读都是 `????…`，
+   而同机 `Set-Clipboard`/`Get-Clipboard` 单独往返（含中文）正常，原因未定位。
+4. 跨机控制面依赖 SSH 隧道属环境限制（安全组只开放 SSH），不是产品路径；跨网部署仍需公网可直达的
+   控制面与 UDP 中继。
+
+### 复现步骤
+
+```bash
+# Windows：必须在会话 1 里跑（schtasks /IT 启动），才有真实桌面
+C:\EasyRemote\er-src\target\debug\er-server.exe --config C:\EasyRemote\er-acc\win-server.json
+C:\EasyRemote\er-acc\run-hostd-acceptance.cmd
+
+# macOS
+ssh -f -N -L 8787:127.0.0.1:8787 win
+./target/debug/er-control --config target/cross/mac-control.json devices
+./target/debug/er-control --config target/cross/mac-control.json connect \
+  --device win-acceptance-host --duration 40 --expect-frames 10 \
+  --clipboard "mac-to-host-$(date +%s)" --type easyremote-cross \
+  --pointer 0.25,0.75 --send-file target/cross/payload.bin
+```
+
+辅助脚本在 `scripts/windows/`：`install-ffmpeg.ps1`（winget → choco/scoop → 便携包）、
+`acceptance-cursor-watch.ps1`（会话内采样 `GetCursorPos`）、`set-clipboard-text.ps1` /
+`read-clipboard-text.ps1`（会话内读写剪贴板）、`run-hostd-acceptance.cmd` /
+`run-server-acceptance.cmd`（`schtasks /IT` 用的启动器）。

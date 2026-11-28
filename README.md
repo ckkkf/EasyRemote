@@ -15,10 +15,10 @@
 | 设备身份、Noise 握手、记录层、票据、配对码、密钥存储 | 已实现 | `crates/er-crypto`，44 项测试 |
 | STUN、候选收集、路径健康、质量评分、中继客户端、可靠字节流、媒体分片/NACK/码率控制 | 已实现 | `crates/er-net`，42 项测试 |
 | 控制面：账号、设备、配对、会话、信令、UDP 中继、SQLite、审计 | 已实现 | `crates/er-server`，68 项测试（含浏览器经 Hello 认证的 WS 升级、标准/URL-safe 两种 base64 设备公钥） |
-| 采集/编码/解码（ffmpeg 进程适配，macOS 采集已验证） | 已实现（macOS 生产路径） | `crates/er-media`；`scripts/verify_real_capture.sh` 实抓 3 秒得 136 帧、帧熵 4.1781 bits/byte（纯色误判有断言拦截） |
-| 输入映射与注入（macOS 真实注入；Win/Linux 代码路径未在本机验证） | 部分验证 | `crates/er-input`，49 项测试 |
+| 采集/编码/解码（ffmpeg 进程适配，macOS avfoundation + Windows gdigrab） | 已实现（macOS/Windows 真机验证） | `crates/er-media`；macOS：`scripts/verify_real_capture.sh` 实抓 136 帧、帧熵 4.1781；Windows：真实桌面 gdigrab，跨机器会话解码 48/64 帧、尺寸 1646x926 与 Windows 屏幕一致（`docs/operations/acceptance-report.md` 跨机器一节） |
+| 输入映射与注入（macOS CGEventPost + Windows SendInput） | macOS/Windows 真机验证；Linux 未验证 | `crates/er-input`，49 项测试；Windows 实测：控制端 `--pointer 0.25,0.75` → `GetCursorPos` 从 1184,423 变到 411,694（期望 411.5,694.5） |
 | 文件传输（断点续传、哈希校验、路径沙箱、冲突策略） | 已实现 | `crates/er-files`，62 项测试 |
-| 剪贴板同步（文本、双向、回声抑制、权限） | 已实现 | `crates/er-clipboard`，29 项测试 |
+| 剪贴板同步（文本、双向、回声抑制、权限） | 已实现（macOS pbcopy / Windows PowerShell 后端） | `crates/er-clipboard`，29 项测试 + 1 项 `#[ignore]` 真实剪贴板用例；Windows 跨机器实测：主机→控制端文本落到 macOS 剪贴板（`pbpaste` 回读一致），控制端→主机经引擎写入（主机报告 `clipboard_applied=1`） |
 | 端到端会话（握手→输入→剪贴板→视频→文件） | 已实现 | `crates/er-agent/tests/session_e2e.rs` |
 | 主机守护进程 `er-hostd`（注册→批准→候选→建连→采集推流→注入→收文件） | 已实现（同机双进程验证） | `crates/er-hostd`，配置/身份/令牌单测 4 项 |
 | 控制端 `er-control`（登录→建会话→等批准→选路→解码统计→输入/剪贴板/文件） | 已实现（同机双进程验证） | `crates/er-control`，命令分发/配置/身份单测 4 项 |
@@ -36,6 +36,19 @@
 > 不作为已交付能力。双端 e2e 的直连与强制中继都走真实控制面与真实 UDP 中继；自动化用例的采集
 > 仍是合成帧源、注入是记录式后端（见 `docs/architecture/known-gaps.md` G8），真实采集由
 > `scripts/verify_real_capture.sh` 单独验证；编解码、Noise 握手、可靠流、文件与剪贴板均为真实实现。
+
+### 平台能力矩阵（实测结论）
+
+下表区分"代码存在"、"在本仓库自动化测试里跑过"和"在两台真机上跑过"。
+
+| 平台 | 采集 | 输入注入 | 剪贴板 | 证据 |
+|---|---|---|---|---|
+| macOS（被控） | ✅ avfoundation，真机 | ✅ CGEventPost，真机（需辅助功能权限） | ✅ pbcopy/pbpaste | `scripts/verify_real_capture.sh`、`er-cli doctor`、双机演练 |
+| Windows（被控） | ✅ gdigrab，真机（2026-11-28，Windows 11 26200，ffmpeg 6.1.1） | ✅ SendInput，真机（光标落到指令坐标） | ✅ PowerShell Get-Clipboard/Set-Clipboard（clip.exe 兜底），真机 | `docs/operations/acceptance-report.md` 跨机器一节；`cargo test -p er-media -p er-clipboard --lib` 在 Windows 上 82+29 项通过 |
+| Linux（被控） | ⚠️ 只有 x11grab 探测与代码路径，未在真机验证 | ⚠️ uinput 代码存在，未验证 | ❌ 无后端（`UnsupportedBackend`） | 未验证，不作为已交付能力 |
+
+> Windows 采集/输入/剪贴板的"✅"仅指上述那次真机实测（单机、单显示器、DPI 175%、1646x926）。
+> 多显示器、锁屏/切换用户、远程桌面会话中的行为仍未验证，见 `docs/architecture/known-gaps.md`。
 
 ## 架构一览
 

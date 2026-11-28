@@ -149,3 +149,40 @@
   er-daemon/node 与 er-hostd 接线、er-proto/er-server 配套改动；**本轮被工具窗口截断，未完成、未验证**，
   由 lead 以 wip 提交保全，下一轮必须先 cargo check/test 确认状态再继续。
   剩余：Web 端 WebCodecs 解码与 canvas 渲染、window.__erMediaStats、输入回传、Playwright 用例、文档。
+
+- 轮次 5（2026-11-28，Windows 真机采集/剪贴板 + 跨机器验收；worker win-acceptance）：
+  * **Windows 采集后端**（`crates/er-media/src/capture/windows_ffmpeg.rs`，cfg windows）：`ffmpeg -f gdigrab
+    -framerate N -i desktop` → rawvideo BGRA，复用 `ChildProcess` 与有界通道读帧线程；探测走
+    `ProbeReport::cached()`（真实跑 `ffmpeg -version`，不硬编码）。同轮修了 `resolve_ffmpeg` 在 Windows
+    只找无扩展名 `ffmpeg`（永远找不到 `.exe`）的问题，并把 Windows 设备探测从"假设 desktop 可用"改成
+    真查 `ffmpeg -formats` 里的 `gdigrab`。`er-daemon::duplex::open_source` 接上 Windows 分支。
+    单测 5 项（argv 构造含 gdigrab/desktop/bgra/rawvideo/draw_mouse、探测失败路径用真实 ProbeReport、
+    缺二进制、非法配置）+ `parse_input_formats` 解析测试；Windows 上 `cargo test -p er-media --lib` 82 passed。
+  * **Windows 剪贴板后端**（`er-clipboard/src/backend.rs`，cfg windows）：PowerShell `Get-Clipboard -Raw`
+    / `Set-Clipboard`（文本走 stdin，避免引号与长度限制；读取强制 UTF-8 且用 `[Console]::Out.Write` 保证
+    字节精确），`clip.exe` 仅作写入兜底。平台无关的 argv/解码逻辑用 `cfg(any(windows, test))` 编译，
+    因此在 macOS 与 Windows 都能跑错误路径单测（空剪贴板、BOM、非 UTF-8、双程序失败的合并 detail）；
+    真实剪贴板用例 `#[ignore]`（与 macOS pbcopy 用例一致，剪贴板是会话级的）。顺带修了 lib.rs 无条件
+    重导出 `MacOsPbcopyBackend` 导致 Windows 编译失败的问题。
+  * **ffmpeg 安装**：winget 失败（GitHub 直链不可达）、choco/scoop 不存在、gyan.dev 只有 `14 KiB/s，
+    最终 npmmirror 静态包 → `C:\EasyRemote\ffmpeg\bin\ffmpeg.exe`，`ffmpeg version 6.1.1`，机器级 PATH。
+    脚本 `scripts/windows/install-ffmpeg.ps1` 记录三种方式与各开关。
+  * **跨机器验收**（Windows 被控 / macOS 控制，真实网络）：控制面跑在 Windows 0.0.0.0:8787 + 中继
+    0.0.0.0:3479；macOS 经 `ssh -L` 访问控制面（安全组只开 SSH：拓扑 A 公网 8787 与拓扑 B 反向 8787
+    实测都不通），媒体走两端 UDP 直连（运营方 VPN 覆盖网 10.126.126.0/24）。结果：握手 PASS、
+    Windows 真屏解码 48/64 帧且尺寸 1646x926 与屏幕一致（`capture_source: platform`）、输入 PASS
+    （GetCursorPos 1184,423 → 411,694，期望 411.5,694.5）、1 MB 文件 sha256 PASS、剪贴板主机→控制端
+    PASS / 控制端→主机仅引擎层证据、跨机中继与长跑未验证。详见 docs/operations/acceptance-report.md
+    新增的"跨机器（Windows 与 macOS）"一节。
+  * **同轮修的两处真问题**：`er-net::stun::parse_server` 只接受数字地址（默认配置 `stun.l.google.com:19302`
+    一律报 `ER-3002`）→ 新增按名解析的 `resolve_server`；`er-control` 的 `wait_for_peers` 把"自己的候选
+    又读回来"当成已学到对端（会提前结束等待并把会话打死）→ 现在排除自己提交的候选。
+  * 提交：6b2337a / 69e8937 / 0dd0b08 / 8b12e8f / 3ca8b01 / 本轮的文档提交。
+  * **未完成 / 卡点**：
+    1. 视频解码偶发 0 帧（`frames_received: 783 / frames_decoded: 0 / keyframes: 0`，主机侧
+       `video_frames_sent: 899`、`media_error: null`），同日早些时候的两次运行正常，未定位。
+    2. 控制端剪贴板回声：应用主机文本后又把它当本地变更回发，覆盖控制端刚写入的文本；跨机方向
+       因此只拿到引擎层证据（`clipboard_applied=1`），没有稳定的 OS 级回读。一次运行还出现 Windows
+       剪贴板内容变成 23 个 `?` 的现象，原因未定位。
+    3. 跨机中继路径、长跑稳定性、多显示器/锁屏下的 Windows 采集与注入都未验证。
+    4. 控制面跨网直连受环境限制（frp 只映射 SSH），产品化的跨网部署仍需公网控制面与可直达 UDP 中继。

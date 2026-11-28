@@ -250,18 +250,23 @@ async fn connect(config: &NodeConfig, args: &[String]) -> Result<()> {
     let local = socket
         .local_addr()
         .map_err(|err| EasyRemoteError::new(ErrorCode::NetNoCandidatePair, err.to_string()))?;
+    let own_candidates = er_daemon::node::session_candidates(
+        &socket,
+        &config.stun_servers,
+        Duration::from_millis(1500),
+    )
+    .await;
     client
-        .submit_candidates(
-            created.id,
-            er_daemon::node::session_candidates(
-                &socket,
-                &config.stun_servers,
-                Duration::from_millis(1500),
-            )
-            .await,
-        )
+        .submit_candidates(created.id, own_candidates.clone())
         .await?;
-    let peers = wait_for_peers(&mut client, created.id, local, Duration::from_secs(15)).await?;
+    let peers = wait_for_peers(
+        &mut client,
+        created.id,
+        local,
+        &own_candidates,
+        Duration::from_secs(15),
+    )
+    .await?;
     tracing::info!(count = peers.len(), local = %local, "peer candidates learned");
 
     let relay = match client.allocate_relay(created.id).await {
@@ -486,12 +491,23 @@ async fn wait_for_peers(
     client: &mut ControlClient,
     session_id: er_core::ids::SessionId,
     own: SocketAddr,
+    own_candidates: &[er_proto::api::CandidateDto],
     timeout: Duration,
 ) -> Result<Vec<SocketAddr>> {
     let deadline = Instant::now() + timeout;
+    // Our own announcements come back in the merged list. Dialling them would
+    // mean dialling ourselves, and treating them as "peers learned" would end
+    // the wait before the other side has published anything.
+    let ours: std::collections::HashSet<&str> = own_candidates
+        .iter()
+        .map(|candidate| candidate.address.as_str())
+        .collect();
     loop {
         let merged = client.list_candidates(session_id).await?;
-        let peers = peer_addresses(&merged.candidates, own);
+        let peers: Vec<SocketAddr> = peer_addresses(&merged.candidates, own)
+            .into_iter()
+            .filter(|address| !ours.contains(address.to_string().as_str()))
+            .collect();
         if !peers.is_empty() {
             return Ok(peers);
         }

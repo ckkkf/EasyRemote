@@ -640,7 +640,7 @@ mod tests {
             bridge.join(session, MediaRole::Host, host_tx).unwrap();
         assert!(!host_peer, "the controller has not joined yet");
         let (_controller, controller_peer) = bridge
-            .join(session, MediaRole::Controller, DeviceId::generate(), controller_tx)
+            .join(session, MediaRole::Controller, controller_tx)
             .unwrap();
         assert!(controller_peer, "the host was already present");
 
@@ -669,7 +669,7 @@ mod tests {
         let (controller_tx, _controller_rx) = mpsc::unbounded_channel();
         let (_h, _) = bridge.join(session, MediaRole::Host, host_tx).unwrap();
         let (_c, _) = bridge
-            .join(session, MediaRole::Controller, DeviceId::generate(), controller_tx)
+            .join(session, MediaRole::Controller, controller_tx)
             .unwrap();
         let input = PeerMessage::Input {
             event: er_proto::input::InputEvent::PointerMove {
