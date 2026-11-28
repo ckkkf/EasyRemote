@@ -18,6 +18,7 @@ members = [
   "crates/er-sidecar",
   "crates/er-sunshine",
   "crates/er-mesh",
+  "crates/er-stream",
   "crates/er-hostd",
   "crates/er-control",
   "crates/er-cli",

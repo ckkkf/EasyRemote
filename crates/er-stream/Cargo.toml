@@ -1,0 +1,11 @@
+[package]
+name = "er-stream"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+er-core = { workspace = true }
+
+[build-dependencies]
+cc = "1"
