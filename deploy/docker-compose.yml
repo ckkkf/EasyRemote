@@ -1,0 +1,40 @@
+# EasyRemote 控制面 + UDP 中继单机部署。
+#
+# 使用前：
+#   1. 复制 deploy/server.example.json 为 deploy/server.prod.json；
+#   2. 生成两个独立密钥并替换示例值（至少 32 字节随机）；
+#   3. 把 bind 改为 0.0.0.0:8787，relay_endpoint 改为公网可达地址；
+#   4. docker compose up -d
+#
+# 端口说明：
+#   8787/tcp  REST + WebSocket 信令
+#   3479/udp  中继（仅在直连失败时承载密文）
+services:
+  easyremote:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    image: easyremote/server:0.1.0
+    container_name: easyremote-server
+    restart: unless-stopped
+    ports:
+      - "8787:8787/tcp"
+      - "3479:3479/udp"
+    volumes:
+      - ./server.prod.json:/etc/easyremote/server.json:ro
+      - easyremote-data:/var/lib/easyremote
+    environment:
+      RUST_LOG: info
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8787/api/v1/healthz"]
+      interval: 30s
+      timeout: 3s
+      retries: 3
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "5"
+
+volumes:
+  easyremote-data:

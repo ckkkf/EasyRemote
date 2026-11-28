@@ -1,0 +1,118 @@
+# EasyRemote
+
+跨平台远程桌面与游戏串流平台：设备发现、P2P/中继连接、屏幕与音频串流、键鼠/触摸/手柄控制、
+文件传输、剪贴板同步、连接质量诊断。
+
+本项目不是 EasyTier / Sunshine / Moonlight 的界面拼装：网络、会话、密钥、文件与剪贴板
+都是本仓库自己的实现，编解码通过独立进程适配器接入，未来可替换为原生实现。
+
+## 当前状态（以代码与测试为准）
+
+| 能力 | 状态 | 证据 |
+|---|---|---|
+| 统一错误码 / ID / 配置 / 日志 | 已实现 | `crates/er-core`，19 项测试 |
+| 线协议（REST/WS/对端/媒体/文件/输入/剪贴板） | 已实现 | `crates/er-proto`，45 项测试 |
+| 设备身份、Noise 握手、记录层、票据、配对码、密钥存储 | 已实现 | `crates/er-crypto`，44 项测试 |
+| STUN、候选收集、路径健康、质量评分、中继客户端、可靠字节流、媒体分片/NACK/码率控制 | 已实现 | `crates/er-net`，42 项测试 |
+| 控制面：账号、设备、配对、会话、信令、UDP 中继、SQLite、审计 | 已实现 | `crates/er-server`，65 项测试 |
+| 采集/编码/解码（ffmpeg 进程适配，macOS 采集已验证） | 已实现（macOS 生产路径） | `crates/er-media`，94 项测试 |
+| 输入映射与注入（macOS 真实注入；Win/Linux 代码路径未在本机验证） | 部分验证 | `crates/er-input`，49 项测试 |
+| 文件传输（断点续传、哈希校验、路径沙箱、冲突策略） | 已实现 | `crates/er-files`，62 项测试 |
+| 剪贴板同步（文本、双向、回声抑制、权限） | 已实现 | `crates/er-clipboard`，29 项测试 |
+| 端到端会话（握手→输入→剪贴板→视频→文件） | 已实现 | `crates/er-agent/tests/session_e2e.rs` |
+| Web 控制台（设备、会话、文件、诊断、设置） | 已实现 | `apps/web`，52 项测试 + Playwright 冒烟 |
+| 桌面/移动原生外壳 | 未实现（计划） | 见 `docs/product/requirements.md` |
+
+> 全仓 `cargo test --workspace` 共 453 项通过；Web 端 52 项 vitest 通过。
+> 未在本机验证的能力（Windows/Linux 注入、iOS 解码、Android 主机）在文档与代码注释中均已标注，
+> 不作为已交付能力。
+
+## 架构一览
+
+```
+                 ┌───────────── 控制面 (HTTPS + WebSocket) ─────────────┐
+  账号/设备/配对 │  er-server: auth · devices · pairing · sessions · ws   │
+  会话授权/候选  │  SQLite · 审计日志 · UDP 中继 (opaque relay)           │
+                 └───────────────┬───────────────────────┬──────────────┘
+                                 │ 信令(候选/票据)        │ 中继(密文)
+   控制端 (er-agent) ◄──────────┴───────────────────────┴──────────► 主机端 (er-agent)
+        │  UDP: Noise 握手 → AEAD 控制流(可靠) + 视频/音频分片(不重传)   │
+        │  ───────────────────────────────────────────────────────────► │
+        │  er-input 注入 ← er-media 采集 → ffmpeg 编码 → 分片/NACK       │
+        │  er-files / er-clipboard 在会话帧上运行，权限逐会话授予        │
+```
+
+控制面只做认证、设备与授权；音视频走 P2P UDP，直连失败时由中继转发密文，
+中继没有会话密钥，无法读取屏幕、文件或剪贴板内容。
+
+## 仓库结构
+
+```
+crates/
+  er-core        id / 错误码 / 配置 / 日志 / 版本
+  er-proto       REST·WS·对端·媒体·文件·输入·剪贴板 线协议
+  er-crypto      Ed25519 身份、Noise XX、AEAD 记录层、票据、配对码、密钥文件
+  er-net         STUN、候选、路径健康、质量评分、可靠字节流、媒体传输、中继
+  er-media       采集/编码/解码（ffmpeg 子进程适配 + macOS 采集）
+  er-input       HID→平台键码映射、多屏几何、限速、注入后端
+  er-files       可续传文件传输（发送/接收/日志/校验/沙箱）
+  er-clipboard   文本剪贴板同步引擎 + 平台后端
+  er-server      控制面 + 中继（axum + SQLite）
+  er-agent       会话编排（握手、可靠控制流、媒体、输入/文件/剪贴板接入）
+  er-cli         命令行客户端与诊断工具
+apps/web         Web / 桌面控制台（Vite + React + TS）
+crates/er-agent/tests/session_e2e.rs   全链路集成测试
+deploy/          Docker Compose、示例配置
+docs/            research / architecture / product / operations
+```
+
+## 快速开始
+
+前置：Rust stable、Node 20+、ffmpeg（macOS: brew install ffmpeg）。
+
+```bash
+# 1. 全量测试
+cargo test --workspace
+
+# 2. 启动控制面
+cargo run -p er-server -- --config deploy/server.example.json
+curl -s localhost:8787/api/v1/healthz
+
+# 3. Web 控制台
+cd apps/web && npm ci && npm run dev   # http://127.0.0.1:5173
+
+# 4. 网络诊断（真实 STUN 与候选收集）
+cargo run -p er-cli -- diagnose
+```
+
+## 安全模型（摘要）
+
+* 设备身份 = Ed25519 签名密钥 + X25519 静态密钥，本地 0600 文件保存；
+* 每次会话由控制面签发短时票据，票据摘要作为 Noise XX 的 prologue，未授权会话无法完成握手；
+* 会话密钥由握手哈希 + 票据经 HKDF-SHA256 派生；控制流用显式递增计数器，
+  媒体用序号 + 1024 位重放窗口；视频与音频使用不同 nonce 前缀；
+* 文件接收端做路径沙箱、原子重命名与整文件 SHA-256 校验；
+* 剪贴板默认只读，远端写入需显式授权；
+* 中继只转发密文，日志脱敏，密钥不出现在日志中。
+
+详见 `docs/architecture/security.md` 与 `docs/architecture/decisions/`。
+
+## 已知限制
+
+* macOS 屏幕采集依赖屏幕录制权限；输入注入依赖辅助功能权限（缺失映射 ER-5001 / ER-8001）；
+* 编码/解码当前通过 ffmpeg 子进程（VideoToolbox/libx264），改码率会重启编码进程；
+* Windows/Linux 的采集与注入后端代码路径已写但未在本机验证；
+* Android 作为被控端只能观看（系统不向普通应用开放输入注入），iOS/Web 不作为被控端；
+* 桌面/移动原生外壳、系统托盘、开机自启仍属后续阶段；
+* EasyTier / Sunshine / Moonlight 的复用策略见 ADR-0007（V1 未嵌入，网络与串流为本仓库实现）。
+
+## 文档
+
+* 竞品与平台能力：`docs/research/`
+* 架构：`docs/architecture/`（决策记录在 `decisions/`）
+* 需求基线：`docs/product/requirements.md`
+* 部署运维：`docs/operations/deployment.md`
+
+## 许可
+
+Apache-2.0（本仓库代码）。第三方项目与编解码器许可边界见 ADR-0007。

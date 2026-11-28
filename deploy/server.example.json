@@ -1,0 +1,20 @@
+{
+  "bind": "127.0.0.1:8787",
+  "db_path": "data/easyremote.db",
+  "jwt_secret": "dev-only-jwt-secret-change-me-32-bytes",
+  "ticket_secret": "dev-only-ticket-secret-change-me-32-bytes",
+  "relay_bind": "0.0.0.0:3479",
+  "relay_endpoint": "127.0.0.1:3479",
+  "relay_enabled": true,
+  "session_ttl": 3600,
+  "ticket_ttl": 120,
+  "access_token_ttl": 900,
+  "refresh_token_ttl": 2592000,
+  "pairing_ttl": 300,
+  "require_approval": true,
+  "relay_allocation_ttl": 1800,
+  "relay_max_kbps": 0,
+  "heartbeat_ms": 15000,
+  "log_level": "info",
+  "log_json": false
+}

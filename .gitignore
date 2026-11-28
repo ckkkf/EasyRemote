@@ -1,0 +1,33 @@
+# Rust
+/target
+**/target
+*.dylib
+*.a
+/build
+/dist
+
+# Node / web
+**/node_modules
+/dist
+apps/web/test-results
+apps/web/playwright-report
+.vite
+*.local
+
+# Runtime data
+/data
+*.db
+*.db-wal
+*.db-shm
+
+# Local secrets and config
+deploy/server.prod.json
+*.pem
+*.key
+
+# Editors and OS
+.idea
+.vscode
+.DS_Store
+**/.DS_Store
+/tmp
