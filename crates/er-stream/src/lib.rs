@@ -134,3 +134,229 @@ mod tests {
         assert!(estimated_rtt_ms().is_none());
     }
 }
+
+// Connection lifecycle around moonlight-common-c.
+//
+// The library drives the GameStream protocol (RTSP handshake, RTP video/audio,
+// the control channel) on its own threads; we provide the server information,
+// the stream configuration and three callback sets.
+
+use std::os::raw::{c_char, c_int, c_void};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
+
+// The bindings live in this module, so the generated names are already in scope.
+
+/// Counters filled in by the library's threads.
+#[derive(Debug, Default)]
+pub struct ConnectionCounters {
+    pub video_units: AtomicU64,
+    pub video_bytes: AtomicU64,
+    pub audio_samples: AtomicU64,
+    pub keyframes: AtomicU64,
+    pub stage: AtomicI32,
+    pub terminated: AtomicBool,
+    pub last_error: AtomicI32,
+}
+
+static COUNTERS: ConnectionCounters = ConnectionCounters {
+    video_units: AtomicU64::new(0),
+    video_bytes: AtomicU64::new(0),
+    audio_samples: AtomicU64::new(0),
+    keyframes: AtomicU64::new(0),
+    stage: AtomicI32::new(0),
+    terminated: AtomicBool::new(false),
+    last_error: AtomicI32::new(0),
+};
+
+/// Snapshot of the counters for reporting.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ConnectionStats {
+    pub video_units: u64,
+    pub video_bytes: u64,
+    pub audio_samples: u64,
+    pub keyframes: u64,
+    pub stage: i32,
+    pub stage_label: String,
+    pub terminated: bool,
+    pub last_error: i32,
+}
+
+pub fn stats() -> ConnectionStats {
+    let stage = COUNTERS.stage.load(Ordering::Relaxed);
+    ConnectionStats {
+        video_units: COUNTERS.video_units.load(Ordering::Relaxed),
+        video_bytes: COUNTERS.video_bytes.load(Ordering::Relaxed),
+        audio_samples: COUNTERS.audio_samples.load(Ordering::Relaxed),
+        keyframes: COUNTERS.keyframes.load(Ordering::Relaxed),
+        stage,
+        stage_label: stage_name(stage),
+        terminated: COUNTERS.terminated.load(Ordering::Relaxed),
+        last_error: COUNTERS.last_error.load(Ordering::Relaxed),
+    }
+}
+
+pub fn reset_stats() {
+    COUNTERS.video_units.store(0, Ordering::Relaxed);
+    COUNTERS.video_bytes.store(0, Ordering::Relaxed);
+    COUNTERS.audio_samples.store(0, Ordering::Relaxed);
+    COUNTERS.keyframes.store(0, Ordering::Relaxed);
+    COUNTERS.terminated.store(false, Ordering::Relaxed);
+    COUNTERS.last_error.store(0, Ordering::Relaxed);
+}
+
+/// What the client needs to know about a host to connect.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServerTarget {
+    pub host: String,
+    /// RTSP control port (Sunshine derives it as base port + 21).
+    pub rtsp_port: u16,
+    pub app_version: String,
+    pub gfe_version: String,
+    pub codec_mode_support: i32,
+}
+
+impl ServerTarget {
+    pub fn new(host: impl Into<String>, rtsp_port: u16) -> Self {
+        Self {
+            host: host.into(),
+            rtsp_port,
+            app_version: "7.1.431.-1".to_string(),
+            gfe_version: "7.1.431.-1".to_string(),
+            codec_mode_support: 0,
+        }
+    }
+
+    pub fn rtsp_url(&self) -> String {
+        format!("rtsp://{}:{}", self.host, self.rtsp_port)
+    }
+}
+
+unsafe extern "C" fn on_stage_starting(stage: c_int) {
+    COUNTERS.stage.store(stage, Ordering::Relaxed);
+    tracing::info!(stage, name = %stage_name(stage), "connection stage starting");
+}
+
+unsafe extern "C" fn on_stage_complete(stage: c_int) {
+    COUNTERS.stage.store(stage, Ordering::Relaxed);
+    tracing::info!(stage, name = %stage_name(stage), "connection stage complete");
+}
+
+unsafe extern "C" fn on_stage_failed(stage: c_int, error: c_int) {
+    COUNTERS.last_error.store(error, Ordering::Relaxed);
+    tracing::error!(stage, error, "connection stage failed");
+}
+
+unsafe extern "C" fn on_terminated(error: c_int) {
+    COUNTERS.terminated.store(true, Ordering::Relaxed);
+    COUNTERS.last_error.store(error, Ordering::Relaxed);
+    tracing::info!(error, "connection terminated");
+}
+
+unsafe extern "C" fn on_log(format: *const c_char, _args: ...) {
+    if format.is_null() {
+        return;
+    }
+    // The library hands over a printf format string plus variadic arguments; the
+    // message itself is already emitted through the stage callbacks, so only the
+    // format string is recorded here.
+    let text = std::ffi::CStr::from_ptr(format).to_string_lossy();
+    tracing::debug!(target: "er_stream::lc", "{text}");
+}
+
+unsafe extern "C" fn on_video_setup(
+    _video_format: c_int,
+    _width: c_int,
+    _height: c_int,
+    _redraw_rate: c_int,
+    _context: *mut c_void,
+    _flags: c_int,
+) -> c_int {
+    0
+}
+unsafe extern "C" fn on_video_start() {}
+unsafe extern "C" fn on_video_stop() {}
+unsafe extern "C" fn on_video_cleanup() {}
+
+unsafe extern "C" fn on_submit_decode_unit(unit: PDECODE_UNIT) -> c_int {
+    if unit.is_null() {
+        return -1;
+    }
+    let unit = &*unit;
+    COUNTERS.video_units.fetch_add(1, Ordering::Relaxed);
+    COUNTERS.video_bytes.fetch_add(unit.fullLength.max(0) as u64, Ordering::Relaxed);
+    // frameType 1 is an IDR in the GameStream protocol.
+    if unit.frameType == 1 {
+        COUNTERS.keyframes.fetch_add(1, Ordering::Relaxed);
+    }
+    0
+}
+
+unsafe extern "C" fn on_audio_init(
+    _audio_configuration: c_int,
+    _opus_config: POPUS_MULTISTREAM_CONFIGURATION,
+    _context: *mut c_void,
+    _flags: c_int,
+) -> c_int {
+    0
+}
+unsafe extern "C" fn on_audio_start() {}
+unsafe extern "C" fn on_audio_stop() {}
+unsafe extern "C" fn on_audio_cleanup() {}
+unsafe extern "C" fn on_audio_sample(_data: *mut c_char, length: c_int) {
+    COUNTERS.audio_samples.fetch_add(length.max(0) as u64, Ordering::Relaxed);
+}
+
+/// Start a connection to the host. The library runs the protocol on its own
+/// threads; counters are updated from there.
+pub fn connect(target: &ServerTarget, config: &mut StreamConfig) -> Result<(), String> {
+    reset_stats();
+    let url = std::ffi::CString::new(target.rtsp_url()).map_err(|_| "rtsp url has a NUL")?;
+    let app = std::ffi::CString::new(target.app_version.clone()).map_err(|_| "version has a NUL")?;
+    let gfe = std::ffi::CString::new(target.gfe_version.clone()).map_err(|_| "version has a NUL")?;
+
+    unsafe {
+        let mut server: SERVER_INFORMATION = std::mem::zeroed();
+        LiInitializeServerInformation(&mut server);
+        server.address = url.as_ptr();
+        server.serverInfoAppVersion = app.as_ptr();
+        server.serverInfoGfeVersion = gfe.as_ptr();
+        server.serverCodecModeSupport = target.codec_mode_support;
+
+        let mut listener: CONNECTION_LISTENER_CALLBACKS = std::mem::zeroed();
+        LiInitializeConnectionCallbacks(&mut listener);
+        listener.stageStarting = Some(on_stage_starting);
+        listener.stageComplete = Some(on_stage_complete);
+        listener.stageFailed = Some(on_stage_failed);
+        listener.connectionTerminated = Some(on_terminated);
+        listener.logMessage = Some(on_log);
+
+        let mut video: DECODER_RENDERER_CALLBACKS = std::mem::zeroed();
+        LiInitializeVideoCallbacks(&mut video);
+        video.setup = Some(on_video_setup);
+        video.start = Some(on_video_start);
+        video.stop = Some(on_video_stop);
+        video.cleanup = Some(on_video_cleanup);
+        video.submitDecodeUnit = Some(on_submit_decode_unit);
+
+        let mut audio: AUDIO_RENDERER_CALLBACKS = std::mem::zeroed();
+        LiInitializeAudioCallbacks(&mut audio);
+        audio.init = Some(on_audio_init);
+        audio.start = Some(on_audio_start);
+        audio.stop = Some(on_audio_stop);
+        audio.cleanup = Some(on_audio_cleanup);
+        audio.decodeAndPlaySample = Some(on_audio_sample);
+
+        let rc = LiStartConnection(
+            &mut server,
+            config.raw_mut(),
+            &mut listener,
+            &mut video,
+            &mut audio,
+            std::ptr::null_mut(),
+            0,
+            std::ptr::null_mut(),
+            0,
+        );
+        if rc == 0 { Ok(()) } else { Err(format!("LiStartConnection failed with {rc}")) }
+    }
+}

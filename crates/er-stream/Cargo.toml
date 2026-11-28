@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 er-core = { workspace = true }
+tracing = { workspace = true }
 
 [build-dependencies]
 cc = "1"
