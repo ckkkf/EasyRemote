@@ -566,3 +566,203 @@ async fn real_server_drives_a_duplex_session() {
     std::fs::remove_dir_all(&receive_dir).ok();
     std::fs::remove_dir_all(&source_dir).ok();
 }
+
+/// A controller process that is killed never sends `End`. This test drives the
+/// same real control plane and the same real Noise/UDP session, then makes the
+/// controller go silent (its handle is dropped, so its runner stops sending)
+/// without any shutdown signal from the host's caller. The host runtime must
+/// bound the wait itself and report the idle timeout instead of hanging.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn host_bounds_the_session_when_the_controller_goes_silent() {
+    init_tracing();
+    let server = start_server().await;
+    let email = format!("idle-{}@example.com", Id128::generate().encode());
+
+    let mut owner = ControlClient::new(&server.http).expect("control client");
+    let pair: TokenPair = owner.register(&email, PASSWORD, "Idle Owner").await.expect("register");
+
+    let host_identity = DeviceIdentity::generate();
+    let controller_identity = DeviceIdentity::generate();
+
+    let mut host_admin = ControlClient::new(&server.http).expect("host admin");
+    host_admin.set_access_token(pair.access_token.clone());
+    let host_device: DeviceRegisterResponse = host_admin
+        .register_device(
+            "idle-host",
+            Capabilities::baseline(Platform::Macos),
+            &encode_public_key(&host_identity.public_key()),
+        )
+        .await
+        .expect("register host");
+
+    let mut controller_admin = ControlClient::new(&server.http).expect("controller admin");
+    controller_admin.set_access_token(pair.access_token.clone());
+    let controller_device: DeviceRegisterResponse = controller_admin
+        .register_device(
+            "idle-controller",
+            Capabilities::baseline(Platform::Macos),
+            &encode_public_key(&controller_identity.public_key()),
+        )
+        .await
+        .expect("register controller");
+
+    let mut host_signal = SignalClient::connect(
+        &server.ws,
+        host_device.device.id,
+        &host_device.device_token,
+    )
+    .await
+    .expect("host signalling");
+
+    let mut controller = ControlClient::new(&server.http).expect("controller");
+    controller.set_access_token(pair.access_token.clone());
+    controller.set_device_token(controller_device.device_token.clone());
+    let created = controller
+        .create_session(SessionCreateRequest {
+            target_device_id: host_device.device.id,
+            permissions: Some(full_permissions()),
+            mode: SessionMode::Control,
+            reason: Some("idle timeout e2e".to_string()),
+        })
+        .await
+        .expect("create session");
+    let session_id: SessionId = created.id;
+    let incoming = wait_for_incoming_session(&mut host_signal).await;
+    assert_eq!(incoming.id, session_id);
+
+    let mut host_device_client = ControlClient::new(&server.http).expect("host device client");
+    host_device_client.set_device_token(host_device.device_token.clone());
+    let approved = host_device_client
+        .approve_session(session_id, None)
+        .await
+        .expect("approve session");
+    let ticket = approved.ticket.clone().expect("approved session has a ticket");
+
+    let host_socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.expect("host udp"));
+    let controller_socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.expect("controller udp"));
+    let host_addr = host_socket.local_addr().expect("host addr");
+    let controller_addr = controller_socket.local_addr().expect("controller addr");
+    host_device_client
+        .submit_candidates(
+            session_id,
+            vec![CandidateDto {
+                kind: "host".into(),
+                address: host_addr.to_string(),
+                priority: 100,
+                protocol: "udp".into(),
+                related: None,
+            }],
+        )
+        .await
+        .expect("host candidates");
+    controller
+        .submit_candidates(
+            session_id,
+            vec![CandidateDto {
+                kind: "host".into(),
+                address: controller_addr.to_string(),
+                priority: 100,
+                protocol: "udp".into(),
+                related: None,
+            }],
+        )
+        .await
+        .expect("controller candidates");
+
+    let host_identity_for_task = host_identity.clone();
+    let controller_noise_public = controller_identity.noise_static_public();
+    let ticket_for_host = ticket.clone();
+    let host_establish = tokio::spawn(async move {
+        establish_host(
+            host_socket,
+            host_addr,
+            &host_identity_for_task,
+            Some(controller_noise_public),
+            &ticket_for_host,
+            SessionConfig::new(Role::Host, session_id, controller_addr),
+            None,
+            0,
+        )
+        .await
+    });
+    let (controller_handle, path) = establish_controller(
+        controller_socket.clone(),
+        controller_addr,
+        &[host_addr],
+        None,
+        &controller_identity,
+        Some(host_identity.noise_static_public()),
+        &ticket,
+        {
+            let mut cfg = SessionConfig::new(Role::Controller, session_id, host_addr);
+            cfg.handshake_timeout = Duration::from_secs(5);
+            cfg
+        },
+    )
+    .await
+    .expect("controller session");
+    assert_eq!(path, PathKind::Direct);
+    let host_session = host_establish
+        .await
+        .expect("host establish task")
+        .expect("host session");
+
+    // The controller is "killed": its handle is dropped, so no Hello, no ping
+    // and no End ever reaches the host. The socket stays bound, which is what a
+    // frozen peer looks like on the wire.
+    drop(controller_handle);
+
+    let capture = CaptureConfig {
+        width: 160,
+        height: 96,
+        fps: 10,
+        ..Default::default()
+    };
+    let encoder = EncoderConfig::new(160, 96, 10, 400);
+    let receive_dir = temp_dir("idle-receive");
+    let mut host_config = HostRuntimeConfig::new("idle-host", capture, encoder);
+    host_config.source = CaptureSourceKind::Synthetic;
+    host_config.receive_dir = receive_dir.clone();
+    host_config.idle_timeout = Some(Duration::from_millis(600));
+
+    let (host_shutdown_tx, host_shutdown_rx) = oneshot::channel();
+    let host_runtime = HostRuntime::<MemoryBackend, RecordingPoster>::new(
+        session_id,
+        host_config,
+        None,
+        None,
+    );
+    let started = Instant::now();
+    let task = tokio::spawn(host_runtime.run(host_session, host_shutdown_rx));
+
+    // No shutdown signal is sent: only the idle bound can end this session.
+    let report = tokio::time::timeout(Duration::from_secs(10), task)
+        .await
+        .expect("host task finished; the idle bound did not fire")
+        .expect("host task joins")
+        .expect("host report");
+    let elapsed = started.elapsed();
+    let _ = host_shutdown_tx.send(());
+
+    let closed = report.closed.clone().unwrap_or_default();
+    assert!(
+        closed.starts_with("idle-timeout"),
+        "host closed for an unexpected reason: {closed:?}"
+    );
+    assert!(
+        closed.contains("600ms"),
+        "the idle bound must report the configured budget: {closed:?}"
+    );
+    assert!(
+        elapsed >= Duration::from_millis(600) && elapsed < Duration::from_secs(8),
+        "idle bound fired after {elapsed:?}"
+    );
+    assert!(
+        !report.hello_acked,
+        "the silent controller must not have produced a HelloAck"
+    );
+    assert_eq!(report.files_received.len(), 0);
+    println!("idle e2e: closed={closed:?} elapsed={elapsed:?}");
+
+    std::fs::remove_dir_all(&receive_dir).ok();
+}

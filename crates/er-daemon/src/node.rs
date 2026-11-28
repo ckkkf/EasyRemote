@@ -46,6 +46,10 @@ pub struct NodeConfig {
     pub clipboard_allow_remote_write: bool,
     /// Controller: accept clipboard text from the host.
     pub clipboard_accept: bool,
+    /// Host: close the session when the controller has been silent this many
+    /// seconds. 0 disables the bound (not recommended: a killed controller
+    /// never sends `End`).
+    pub idle_timeout_secs: u64,
     pub capture_width: u32,
     pub capture_height: u32,
     pub capture_fps: u32,
@@ -76,6 +80,7 @@ impl Default for NodeConfig {
             clipboard_enabled: false,
             clipboard_allow_remote_write: false,
             clipboard_accept: true,
+            idle_timeout_secs: 45,
             capture_width: 1280,
             capture_height: 720,
             capture_fps: 30,
@@ -145,6 +150,12 @@ impl NodeConfig {
             return Err(EasyRemoteError::new(
                 ErrorCode::ConfigInvalid,
                 "bitrate_kbps must be at least 32",
+            ));
+        }
+        if self.idle_timeout_secs > 3600 {
+            return Err(EasyRemoteError::new(
+                ErrorCode::ConfigInvalid,
+                "idle_timeout_secs must be 0 (disabled) or at most 3600",
             ));
         }
         if self.data_dir.as_os_str().is_empty() {

@@ -51,6 +51,18 @@ enum Action {
     Run(std::path::PathBuf),
 }
 
+/// Map the configured silent-peer bound onto the runtime bound.
+///
+/// A configured 0 means "no bound"; the runtime takes Option<Duration>, so the
+/// two spellings stay explicit instead of a magic u64 that `0` has to explain.
+fn duplex_idle_timeout(config: &NodeConfig) -> Option<std::time::Duration> {
+    if config.idle_timeout_secs == 0 {
+        None
+    } else {
+        Some(std::time::Duration::from_secs(config.idle_timeout_secs))
+    }
+}
+
 /// Parse arguments exactly the way the usage block documents them. Returning a
 /// value instead of exiting keeps the dispatch testable.
 fn parse_args(args: &[String]) -> std::result::Result<Action, String> {
@@ -306,6 +318,10 @@ async fn run_session(
     host_config.max_frames = config.max_frames;
     host_config.permissions = approved.permissions;
     host_config.clipboard_poll = std::time::Duration::from_millis(500);
+    host_config.idle_timeout = duplex_idle_timeout(&config);
+    if host_config.idle_timeout.is_none() {
+        tracing::warn!("idle_timeout_secs = 0: a killed controller will leave this session open");
+    }
 
     let layout = single_display_layout(config.capture_width, config.capture_height);
     let input = match PlatformInputSession::platform(layout, default_input_policy()) {
@@ -445,6 +461,51 @@ mod tests {
         let missing = dir.join("absent.json");
         assert_eq!(
             NodeConfig::load(&missing).expect_err("absent").code,
+            ErrorCode::ConfigInvalid
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn idle_timeout_is_parsed_bounded_and_optional() {
+        let dir = temp_dir("idle-config");
+        // Missing key: the documented default keeps the bound on.
+        let defaulted = dir.join("default.json");
+        std::fs::write(
+            &defaulted,
+            r#"{"email":"a@b.c","password":"p","device_name":"h"}"#,
+        )
+        .expect("write default");
+        let config = NodeConfig::load(&defaulted).expect("defaults");
+        assert_eq!(
+            config.idle_timeout_secs, 45,
+            "a config without idle_timeout_secs must still bound a silent peer"
+        );
+        assert_eq!(
+            duplex_idle_timeout(&config),
+            Some(std::time::Duration::from_secs(45))
+        );
+
+        // 0 explicitly disables the bound (documented warning path).
+        let disabled = dir.join("disabled.json");
+        std::fs::write(
+            &disabled,
+            r#"{"email":"a@b.c","password":"p","device_name":"h","idle_timeout_secs":0}"#,
+        )
+        .expect("write disabled");
+        let config = NodeConfig::load(&disabled).expect("disabled bound");
+        assert_eq!(config.idle_timeout_secs, 0);
+        assert_eq!(duplex_idle_timeout(&config), None);
+
+        // An absurd bound is a configuration error, not a silent clamp.
+        let absurd = dir.join("absurd.json");
+        std::fs::write(
+            &absurd,
+            r#"{"email":"a@b.c","password":"p","device_name":"h","idle_timeout_secs":86400}"#,
+        )
+        .expect("write absurd");
+        assert_eq!(
+            NodeConfig::load(&absurd).expect_err("absurd bound").code,
             ErrorCode::ConfigInvalid
         );
         std::fs::remove_dir_all(&dir).ok();

@@ -45,6 +45,12 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::{mpsc, oneshot};
 
+/// Default silent-peer bound for [HostRuntimeConfig::idle_timeout].
+///
+/// The controller runtime pings once per second, so a healthy session crosses
+/// this only when the peer process is gone.
+pub const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(45);
+
 /// Where the host takes its frames from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -70,6 +76,14 @@ pub struct HostRuntimeConfig {
     pub permissions: SessionPermissions,
     /// Clipboard poll cadence.
     pub clipboard_poll: Duration,
+    /// Close the session when the peer has been completely silent this long.
+    ///
+    /// A normal close travels as a peer `End`, but a killed peer process never
+    /// sends one: without this bound the runtime would sit in its event loop
+    /// until the caller's shutdown signal, which in `er-hostd` only fires on
+    /// ctrl-c. `None` disables the bound for callers that supervise sessions
+    /// themselves.
+    pub idle_timeout: Option<Duration>,
     pub app_version: String,
 }
 
@@ -84,6 +98,7 @@ impl HostRuntimeConfig {
             max_frames: None,
             permissions: SessionPermissions::control(),
             clipboard_poll: Duration::from_millis(500),
+            idle_timeout: Some(DEFAULT_IDLE_TIMEOUT),
             app_version: er_core::version::APP_VERSION.to_string(),
         }
     }
@@ -245,13 +260,38 @@ impl<B: ClipboardBackend, P: EventPoster> HostRuntime<B, P> {
 
         // --- event loop -----------------------------------------------------
         let mut first_input_error: Option<String> = None;
+        let idle_timeout = self.config.idle_timeout;
+        let idle_budget = idle_timeout.unwrap_or_default();
+        // Any event from the peer - a control frame, a file frame, a ping -
+        // proves the session is alive. Nothing else does.
+        let mut last_peer_activity = Instant::now();
         loop {
+            let idle_deadline = last_peer_activity + idle_budget;
             tokio::select! {
                 _ = &mut shutdown => break,
+                _ = tokio::time::sleep_until(tokio::time::Instant::from_std(idle_deadline)), if idle_timeout.is_some() => {
+                    report.closed = Some(format!(
+                        "idle-timeout: no peer traffic for {}ms",
+                        idle_budget.as_millis()
+                    ));
+                    tracing::warn!(
+                        ms = idle_budget.as_millis() as u64,
+                        "host session idle timeout; the peer is gone"
+                    );
+                    break;
+                }
                 event = events.recv() => {
                     let event = match event {
-                        Some(event) => event,
-                        None => break,
+                        Some(event) => {
+                            last_peer_activity = Instant::now();
+                            event
+                        }
+                        None => {
+                            if report.closed.is_none() {
+                                report.closed = Some("session-channel-closed".to_string());
+                            }
+                            break;
+                        }
                     };
                     match event {
                         SessionEvent::Established { .. } => {}
