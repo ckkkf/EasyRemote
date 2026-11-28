@@ -52,3 +52,6 @@ dist/windows/
 
 # Vendored upstream sources (cloned by scripts/vendor_upstreams.sh)
 third_party/
+
+# Sunshine build tree
+build/
