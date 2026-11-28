@@ -510,3 +510,75 @@ async fn browser_upgrade_from_a_foreign_origin_is_rejected() {
         other => panic!("expected an HTTP 403, got {other:?}"),
     }
 }
+
+
+#[tokio::test]
+async fn auto_approved_session_still_reaches_the_host() {
+    // Regression: with require_approval = false the server approved the session
+    // itself but never told the host, so the host stayed idle, published no
+    // candidates and the controller timed out with ER-3001.
+    let mut cfg = support::config();
+    cfg.require_approval = false;
+    let state = er_server::AppState::new(cfg).await.expect("state");
+    let api = support::router(&state);
+    let addr = start_server(&state).await;
+
+    let pair = support::register_user(&api, "auto@example.com").await;
+    let host = support::register_device(
+        &api,
+        &pair.access_token,
+        "Auto Host",
+        er_proto::capability::Platform::Macos,
+    )
+    .await;
+    let controller = support::register_device(
+        &api,
+        &pair.access_token,
+        "Auto Controller",
+        er_proto::capability::Platform::Windows,
+    )
+    .await;
+
+    let mut host_socket = connect(addr, &host.device_token).await;
+    send_signal(&mut host_socket, &hello(host.device.id, &host.device_token)).await;
+    // Welcome plus the presence snapshot.
+    let _ = next_signal(&mut host_socket).await;
+    let _ = next_signal(&mut host_socket).await;
+
+    let (status, body) =
+        support::create_session(&api, &controller.device_token, &host.device, "control").await;
+    assert_eq!(status, StatusCode::CREATED, "create failed: {body}");
+    let session = support::session_from(body);
+    assert_eq!(
+        session.state,
+        SessionState::Approved,
+        "auto-approval must approve immediately"
+    );
+
+    // The host must still be told, otherwise nothing starts.
+    let mut seen_incoming = false;
+    for _ in 0..6 {
+        match next_signal(&mut host_socket).await {
+            SignalServerToClient::IncomingSession { session: got } => {
+                assert_eq!(got.id, session.id);
+                assert_eq!(got.state, SessionState::Approved);
+                // Auto-approval mints the ticket at creation, so it is already
+                // present here; the host may use it directly.
+                assert!(
+                    got.ticket.is_some(),
+                    "an auto-approved session must carry its ticket"
+                );
+                seen_incoming = true;
+                break;
+            }
+            // Session state broadcasts are expected alongside the notification.
+            SignalServerToClient::SessionState { .. } => continue,
+            _ => continue,
+        }
+    }
+    assert!(
+        seen_incoming,
+        "the host never received IncomingSession for an auto-approved session"
+    );
+}
+

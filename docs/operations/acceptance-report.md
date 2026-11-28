@@ -223,7 +223,8 @@ ssh -f -N -L 8787:127.0.0.1:8787 win
 
 ### 已知未通过项
 
-- 服务端 `require_approval=false` 时自动批准**不会**向主机推送 IncomingSession，
-  主机因此不发布候选、控制器超时（本次踩到，改用审批流程后正常）。这是待修的行为不一致。
+- ~~服务端 `require_approval=false` 时自动批准不会向主机推送 IncomingSession~~
+  **已修复**：服务端在两种模式下都会通知主机；主机遇到已批准的会话改为拉取而不是重复批准。
+  新增回归测试 `auto_approved_session_still_reaches_the_host`。
 - 主机发布的候选地址依赖本机接口；若两端不在同一虚拟网且打洞失败，需要中继可达。
 

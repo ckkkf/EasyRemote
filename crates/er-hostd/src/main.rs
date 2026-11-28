@@ -257,7 +257,14 @@ async fn run_session(
     device_id: er_core::ids::DeviceId,
 ) -> Result<()> {
     use er_daemon::duplex::CaptureSourceKind;
-    let approved = client.approve_session(session.id, None).await?;
+    // Auto-approval (server-side require_approval = false) delivers a session
+    // that is already Approved; approving again would be rejected with
+    // SessionAlreadyActive, so fetch the ticket instead.
+    let approved = if session.state == er_proto::api::SessionState::Approved {
+        client.get_session(session.id).await?
+    } else {
+        client.approve_session(session.id, None).await?
+    };
     let ticket = approved.ticket.clone().ok_or_else(|| {
         EasyRemoteError::new(
             ErrorCode::SessionExpired,

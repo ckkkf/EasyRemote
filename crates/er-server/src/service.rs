@@ -440,14 +440,19 @@ pub async fn create_session(
     )
     .await;
     let dto = session_dto(&record, now)?;
-    if session_state == SessionState::Pending {
-        state.hub.send(
-            host.id,
-            SignalServerToClient::IncomingSession {
-                session: dto.clone(),
-            },
-        );
-    } else {
+    // The host has to learn about the session in both modes: with
+    // require_approval it is asked to approve, and without it the session is
+    // already approved but the host still has to start capture, publish
+    // candidates and open the peer session. Skipping this notification in
+    // auto-approval mode left the host idle and the controller waiting for
+    // candidates until it timed out.
+    state.hub.send(
+        host.id,
+        SignalServerToClient::IncomingSession {
+            session: dto.clone(),
+        },
+    );
+    if session_state != SessionState::Pending {
         broadcast_state(state, &record);
     }
     Ok(dto)
