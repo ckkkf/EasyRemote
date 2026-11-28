@@ -47,6 +47,18 @@ use tokio::sync::oneshot;
 const PASSWORD: &str = "correct horse battery";
 const HEARTBEAT_MS: u64 = 1_000;
 
+/// Failures of this test are almost always liveness problems on one of the two
+/// runtimes, so a failing run prints the real timeline:
+/// `RUST_LOG=debug cargo test -p er-daemon --test e2e_duplex -- --nocapture`.
+fn init_tracing() {
+    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn"));
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_test_writer()
+        .try_init();
+}
+
 struct TestServer {
     http: String,
     ws: String,
@@ -176,6 +188,7 @@ async fn wait_clipboard_applied<B: er_clipboard::ClipboardBackend>(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn real_server_drives_a_duplex_session() {
+    init_tracing();
     let server = start_server().await;
     let email = format!("duplex-{}@example.com", Id128::generate().encode());
 

@@ -32,6 +32,13 @@ use std::time::{Duration, Instant};
 use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
 
+/// How long the runner keeps the socket alive after the caller dropped the
+/// handle, so the frames queued at that moment (a peer `End`) reach the wire and
+/// their ACKs come back.
+const CLOSE_FLUSH_TAIL: Duration = Duration::from_millis(250);
+/// Hard upper bound for the closing flush: a vanished peer must not pin the task.
+const CLOSE_FLUSH_MAX: Duration = Duration::from_millis(1500);
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Role {
     /// The device that requests control (initiator of the handshake).
@@ -645,6 +652,15 @@ impl SessionRunner {
         let mut tick = tokio::time::interval(Duration::from_millis(10));
         let started = Instant::now();
         let mut buf = vec![0u8; 4096];
+        // Dropping the handle closes every outbound channel at once. The frames
+        // still queued at that moment (a peer `End`, the last clipboard update)
+        // are only *enqueued* into the reliable sender by `control_rx`; the tick
+        // arm is what actually transmits them. Returning as soon as a channel
+        // reports `None` therefore drops them silently and the peer never learns
+        // the session ended. Closing is a flush phase instead: keep polling the
+        // sender (and answering ACKs) until the stream drained, bounded by a
+        // grace period so a dead peer cannot pin the task.
+        let mut closing: Option<Instant> = None;
         loop {
             tokio::select! {
                 incoming = self.socket.recv_from(&mut buf) => {
@@ -661,28 +677,33 @@ impl SessionRunner {
                         }
                     }
                 }
-                frame = self.control_rx.recv() => {
+                frame = self.control_rx.recv(), if closing.is_none() => {
                     match frame {
                         Some(frame) => match frame.encode() {
                             Ok(bytes) => self.reliable_out.enqueue(&bytes),
                             Err(e) => { let _ = self.event_tx.send(SessionEvent::PathError(e.to_string())).await; }
                         },
-                        None => return,
+                        None => {
+                            tracing::debug!("session caller closed the control channel; flushing");
+                            closing = Some(Instant::now());
+                        }
                     }
                 }
-                video = self.video_rx.recv() => {
+                video = self.video_rx.recv(), if closing.is_none() => {
                     match video {
                         Some((data, keyframe)) => {
                             if let Err(e) = self.media_out.send_frame(MediaKind::Video, &data, keyframe).await {
                                 let _ = self.event_tx.send(SessionEvent::PathError(e.to_string())).await;
                             }
                         }
-                        None => return,
+                        None => closing = Some(Instant::now()),
                     }
                 }
-                fb = self.feedback_rx.recv() => {
+                fb = self.feedback_rx.recv(), if closing.is_none() => {
                     if let Some(fb) = fb {
                         let _ = self.media_out.send_feedback(&fb).await;
+                    } else {
+                        closing = Some(Instant::now());
                     }
                 }
                 _ = tick.tick() => {
@@ -697,6 +718,17 @@ impl SessionRunner {
                         self.send_ack().await;
                     }
                     self.media_in.tick(started.elapsed().as_millis() as u64);
+                    if let Some(since) = closing {
+                        let drained = self.reliable_out.buffered() == 0;
+                        if (drained && since.elapsed() >= CLOSE_FLUSH_TAIL) || since.elapsed() >= CLOSE_FLUSH_MAX {
+                            tracing::debug!(
+                                pending_bytes = self.reliable_out.buffered(),
+                                ms = since.elapsed().as_millis() as u64,
+                                "session closed after the final flush"
+                            );
+                            return;
+                        }
+                    }
                 }
             }
         }

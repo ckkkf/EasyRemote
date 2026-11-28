@@ -400,6 +400,12 @@ impl<B: ClipboardBackend, P: EventPoster> HostRuntime<B, P> {
         if let Some(message) = first_input_error {
             tracing::debug!(message, "host input injection reported failures");
         }
+        tracing::debug!(
+            closed = report.closed.as_deref().unwrap_or("-"),
+            frames = report.video_frames_sent,
+            files = report.files_received.len(),
+            "host event loop ended; tearing the session down"
+        );
 
         // --- teardown -------------------------------------------------------
         stop.store(true, Ordering::Relaxed);
