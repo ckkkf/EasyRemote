@@ -36,6 +36,7 @@ use er_proto::api::{
 use er_proto::capability::{Capabilities, Platform, SessionPermissions};
 use er_proto::control::SignalServerToClient;
 use er_proto::input::{InputEvent, KeyCode};
+use er_server::relay::RelayService;
 use er_server::{app, AppState, ServerConfig};
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -62,17 +63,27 @@ fn init_tracing() {
 struct TestServer {
     http: String,
     ws: String,
+    /// Present only when the relay was enabled for this test; the same service
+    /// that forwards the datagrams is kept here so tests can read its counters.
+    relay: Option<Arc<RelayService>>,
+    _cleanup: Option<tokio::task::JoinHandle<()>>,
     _task: tokio::task::JoinHandle<()>,
 }
 
 async fn start_server() -> TestServer {
+    start_server_with_relay(false).await
+}
+
+/// Start the production router, optionally with the real UDP relay bound to a
+/// loopback port. The relay receive loop is spawned exactly as `main` does.
+async fn start_server_with_relay(relay_enabled: bool) -> TestServer {
     let config = ServerConfig {
         bind: "127.0.0.1:0".into(),
         db_path: ":memory:".into(),
         jwt_secret: "er-daemon-duplex-jwt-secret-0123456789".into(),
         ticket_secret: "er-daemon-duplex-ticket-secret-0123456789".into(),
         relay_bind: "127.0.0.1:0".into(),
-        relay_enabled: false,
+        relay_enabled,
         session_ttl: 600,
         ticket_ttl: 120,
         access_token_ttl: 900,
@@ -87,6 +98,13 @@ async fn start_server() -> TestServer {
         ..ServerConfig::default()
     };
     let state = AppState::new(config).await.expect("server state");
+    let relay = state.relay.clone();
+    let cleanup = if let Some(relay) = &relay {
+        tokio::spawn(Arc::clone(relay).run());
+        Some(relay.spawn_cleanup())
+    } else {
+        None
+    };
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind listener");
     let addr = listener.local_addr().expect("listener address");
     let router = app(state);
@@ -96,6 +114,8 @@ async fn start_server() -> TestServer {
     TestServer {
         http: format!("http://{addr}"),
         ws: format!("ws://{addr}/api/v1/ws"),
+        relay,
+        _cleanup: cleanup,
         _task: task,
     }
 }
@@ -766,3 +786,268 @@ async fn host_bounds_the_session_when_the_controller_goes_silent() {
 
     std::fs::remove_dir_all(&receive_dir).ok();
 }
+
+/// Forced-relay end-to-end: neither side is given a direct candidate. The only
+/// path is the real er-server UDP relay, whose receive loop forwards opaque
+/// datagrams between the host slot and the controller slot. The test asserts
+/// the session really took the relay path, that video still arrives (>= 5 real
+/// ffmpeg-decoded frames), and that a control message (key press) reaches the
+/// host. Nothing about the transport is mocked: the relay is the production
+/// `RelayService` bound to a loopback UDP port.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn forced_relay_carries_video_and_control() {
+    init_tracing();
+    let server = start_server_with_relay(true).await;
+    let relay = server.relay.clone().expect("relay service must be enabled");
+    let email = format!("relay-{}@example.com", Id128::generate().encode());
+
+    let mut owner = ControlClient::new(&server.http).expect("control client");
+    let pair: TokenPair = owner.register(&email, PASSWORD, "Relay Owner").await.expect("register");
+
+    let host_identity = DeviceIdentity::generate();
+    let controller_identity = DeviceIdentity::generate();
+
+    let mut host_admin = ControlClient::new(&server.http).expect("host admin");
+    host_admin.set_access_token(pair.access_token.clone());
+    let host_device: DeviceRegisterResponse = host_admin
+        .register_device(
+            "relay-host",
+            Capabilities::baseline(Platform::Macos),
+            &encode_public_key(&host_identity.public_key()),
+        )
+        .await
+        .expect("register host");
+
+    let mut controller_admin = ControlClient::new(&server.http).expect("controller admin");
+    controller_admin.set_access_token(pair.access_token.clone());
+    let controller_device: DeviceRegisterResponse = controller_admin
+        .register_device(
+            "relay-controller",
+            Capabilities::baseline(Platform::Macos),
+            &encode_public_key(&controller_identity.public_key()),
+        )
+        .await
+        .expect("register controller");
+
+    let mut host_signal = SignalClient::connect(
+        &server.ws,
+        host_device.device.id,
+        &host_device.device_token,
+    )
+    .await
+    .expect("host signalling");
+
+    let mut controller = ControlClient::new(&server.http).expect("controller");
+    controller.set_access_token(pair.access_token.clone());
+    controller.set_device_token(controller_device.device_token.clone());
+    let created = controller
+        .create_session(SessionCreateRequest {
+            target_device_id: host_device.device.id,
+            permissions: Some(full_permissions()),
+            mode: SessionMode::Control,
+            reason: Some("forced relay e2e".to_string()),
+        })
+        .await
+        .expect("create session");
+    let session_id: SessionId = created.id;
+    let incoming = wait_for_incoming_session(&mut host_signal).await;
+    assert_eq!(incoming.id, session_id);
+
+    let mut host_device_client = ControlClient::new(&server.http).expect("host device client");
+    host_device_client.set_device_token(host_device.device_token.clone());
+    let approved = host_device_client
+        .approve_session(session_id, None)
+        .await
+        .expect("approve session");
+    let ticket = approved.ticket.clone().expect("approved session has a ticket");
+
+    // Deliberately no candidate submission: a direct path must not exist.
+    let listed = controller
+        .list_candidates(session_id)
+        .await
+        .expect("candidate list");
+    assert!(
+        listed.candidates.is_empty(),
+        "forced relay test must not expose direct candidates: {:?}",
+        listed.candidates
+    );
+
+    let allocation = controller
+        .allocate_relay(session_id)
+        .await
+        .expect("relay allocation");
+    let relay_addr: SocketAddr = allocation.endpoint.parse().expect("relay endpoint address");
+    let relay_tag = allocation.tag;
+    assert_ne!(relay_tag, 0, "relay tag must be a real allocation");
+
+    let host_socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.expect("host udp"));
+    let controller_socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.expect("controller udp"));
+    let host_addr = host_socket.local_addr().expect("host addr");
+    let controller_addr = controller_socket.local_addr().expect("controller addr");
+
+    // Host: only the relay endpoint is known, and it announces itself to the
+    // relay first so that the allocation has a host slot to forward to.
+    let host_identity_for_task = host_identity.clone();
+    let controller_noise_public = controller_identity.noise_static_public();
+    let ticket_for_host = ticket.clone();
+    let host_establish = tokio::spawn(async move {
+        establish_host(
+            host_socket,
+            host_addr,
+            &host_identity_for_task,
+            Some(controller_noise_public),
+            &ticket_for_host,
+            {
+                let mut cfg = SessionConfig::new(Role::Host, session_id, relay_addr);
+                cfg.handshake_timeout = Duration::from_secs(10);
+                cfg
+            },
+            Some(relay_addr),
+            relay_tag,
+        )
+        .await
+    });
+
+    // Controller: an empty candidate list plus the relay allocation.
+    let (controller_peer, path) = establish_controller(
+        controller_socket,
+        controller_addr,
+        &[],
+        Some((relay_addr, relay_tag)),
+        &controller_identity,
+        Some(host_identity.noise_static_public()),
+        &ticket,
+        {
+            let mut cfg = SessionConfig::new(Role::Controller, session_id, relay_addr);
+            cfg.handshake_timeout = Duration::from_secs(10);
+            cfg
+        },
+    )
+    .await
+    .expect("controller session over relay");
+    assert_eq!(
+        path,
+        PathKind::Relay,
+        "with no candidates the session must take the relay path"
+    );
+    let host_peer = host_establish
+        .await
+        .expect("host establish task")
+        .expect("host session over relay");
+
+    let lease = relay
+        .lease_info(session_id, er_server::util::now_ms())
+        .expect("live relay lease");
+    assert!(lease.host_bound, "the host slot never bound to the relay");
+    assert!(
+        lease.controller_bound,
+        "the controller slot never bound to the relay"
+    );
+
+    // --- both production runtimes over the relayed session ------------------
+    let capture = CaptureConfig {
+        width: 160,
+        height: 96,
+        fps: 10,
+        ..Default::default()
+    };
+    let encoder = EncoderConfig::new(160, 96, 10, 400);
+    let receive_dir = temp_dir("relay-receive");
+    let mut host_config = HostRuntimeConfig::new("relay-host", capture, encoder);
+    host_config.source = CaptureSourceKind::Synthetic;
+    host_config.receive_dir = receive_dir.clone();
+    host_config.permissions = full_permissions();
+
+    let (host_shutdown_tx, host_shutdown_rx) = oneshot::channel();
+    let host_runtime = HostRuntime::<MemoryBackend, RecordingPoster>::new(
+        session_id,
+        host_config,
+        None,
+        None,
+    );
+    let host_task = tokio::spawn(host_runtime.run(host_peer, host_shutdown_rx));
+
+    let controller_runtime = ControllerRuntime::<MemoryBackend> {
+        session_id,
+        local_device: controller_device.device.id,
+        config: ControllerRuntimeConfig {
+            decoder: DecoderConfig::default(),
+            clipboard_poll: Duration::from_millis(50),
+            max_frames: None,
+            device_name: "relay-controller".into(),
+            requested: full_permissions(),
+        },
+        clipboard: None,
+    };
+    let controller_session = controller_runtime
+        .start(controller_peer)
+        .expect("controller runtime");
+
+    let stats = controller_session
+        .wait_for_decoded_frames(5, Duration::from_secs(30))
+        .await
+        .expect("decode over relay");
+    assert!(
+        stats.frames_received >= 5,
+        "only {} video frames crossed the relay",
+        stats.frames_received
+    );
+    assert!(
+        stats.frames_decoded >= 5,
+        "only {} frames decoded",
+        stats.frames_decoded
+    );
+
+    // One control message: a key press must reach the host through the relay.
+    controller_session
+        .send_input(InputEvent::Key {
+            code: KeyCode::new(0x04),
+            pressed: true,
+            modifiers: 0,
+        })
+        .await
+        .expect("key down over relay");
+    // Let the reliable control stream deliver it before the session closes.
+    tokio::time::sleep(Duration::from_millis(400)).await;
+
+    let controller_report = controller_session
+        .finish(Duration::from_secs(10))
+        .await
+        .expect("controller report");
+    let host_report = tokio::time::timeout(Duration::from_secs(20), host_task)
+        .await
+        .expect("host task finished")
+        .expect("host task joins")
+        .expect("host report");
+    let _ = host_shutdown_tx.send(());
+
+    assert!(controller_report.hello_acked, "controller never saw the HelloAck");
+    assert!(
+        host_report.input_events >= 1,
+        "the relayed key press never reached the host: {:?}",
+        host_report
+    );
+    assert!(
+        host_report.video_frames_sent >= 5,
+        "host sent only {} frames over the relay",
+        host_report.video_frames_sent
+    );
+    let forwarded = relay.stats().forwarded;
+    assert!(
+        forwarded > 0,
+        "the real UDP relay forwarded no datagrams; the test did not exercise it"
+    );
+
+    println!(
+        "forced relay e2e: path={path:?} tag={relay_tag} forwarded={} decoded={} received={} host_sent={} input={} closed={:?}",
+        forwarded,
+        controller_report.stats.frames_decoded,
+        controller_report.stats.frames_received,
+        host_report.video_frames_sent,
+        host_report.input_events,
+        host_report.closed
+    );
+
+    std::fs::remove_dir_all(&receive_dir).ok();
+}
+
