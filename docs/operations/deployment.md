@@ -3,7 +3,9 @@
 > 上游文档：[服务端架构](../architecture/server-architecture.md)（配置、状态机、中继）、[安全模型](../architecture/security.md)（密钥、票据）、[需求基线](../product/requirements.md)。
 > 本文面向"要把 EasyRemote 跑起来并长期维护"的人：本地开发、容器化、配置、升级回滚、备份、监控、故障排查、中继成本。
 >
-> 核实基准：2026-11-28 工作树。**重要**：仓库当前**没有** Dockerfile、docker-compose.yml、systemd unit、安装脚本或迁移工具；本文凡涉及这些的内容都标为"未实现（计划：…）"，并给出可直接落地的设计。
+> 核实基准：2026-11-28 工作树（提交 `5472c89` 之后）。**重要**：仓库现在**有** Dockerfile、docker-compose.yml、
+> systemd user unit 模板、launchd LaunchAgent 模板与 `deploy/install.sh`，但**没有任何签名或公证产物**：
+> 仓库里没有 Developer ID 证书，本机也从未执行过 `codesign` / `notarytool`。第 12 节把"已有"与"未做"分开写清楚。
 
 ## 目录
 
@@ -17,6 +19,9 @@
 - [8. 故障排查手册](#8-故障排查手册)
 - [9. 自建中继带宽成本估算](#9-自建中继带宽成本估算)
 - [10. 上线检查清单](#10-上线检查清单)
+- [11. 已知不一致](#11-已知不一致)
+- [12. 安装、签名与公证](#12-安装签名与公证)
+- [13. 本机自检与双机演练](#13-本机自检与双机演练)
 
 ---
 
@@ -26,10 +31,14 @@
 |---|---|---|
 | 构建（workspace） | ✅ 可用 | `cargo build --workspace`；CI 三平台（`.github/workflows/ci.yml`） |
 | 服务端二进制 | ✅ 可用 | `er-server --config <path>` |
-| 客户端二进制 | ❌ 不存在 | `er-cli` 只打印版本；无 agent 守护进程 |
+| 主机守护进程 `er-hostd` | ✅ 可用（同机双进程实测） | `er-hostd --config <path>`；`scripts/drill_two_hosts.sh` 实跑（见 13.2） |
+| 控制端 `er-control` | ✅ 可用（同机双进程实测） | `er-control --config <path> connect --device <id\|name>` |
+| 本机自检 `er-cli doctor` | ✅ 可用 | 权限/ffmpeg/STUN/控制面/中继逐项探测；见 13.1 |
 | Web 控制台 | ✅ 可构建 | `apps/web`（Vite + React），`npm run build` |
-| Dockerfile / compose | ❌ 未实现 | `deploy/` 下只有 `server.example.json` |
-| systemd / LaunchAgent unit | ❌ 未实现 | — |
+| Dockerfile / compose | ⚠️ 文件已提供、未构建验证 | `deploy/Dockerfile`、`deploy/docker-compose.yml`；本机未真正 `docker build` |
+| systemd / LaunchAgent unit | ⚠️ 模板已提供、未实跑 | `deploy/systemd/easyremote-host.service`（未在 Linux 上 enable）、`deploy/launchd/com.easyremote.hostd.plist`（`plutil -lint` 通过，未 bootstrap） |
+| 签名 / 公证 | ❌ 未做 | 无证书、无 notarytool 提交；见第 12 节 |
+| 安装脚本 | ✅ `deploy/install.sh` | 复制二进制 + 0600 配置模板；不签名 |
 | 数据库迁移工具 | ⚠️ 内置 | 启动时按 `PRAGMA user_version` 自动迁移（仅 v1） |
 | 指标导出 | ❌ 未实现 | 只有 `/healthz` 与 tracing 日志 |
 | 备份脚本 | ❌ 未实现 | 需手工（见第 6 节） |
@@ -602,7 +611,246 @@ journalctl -u easyremote -f | grep -E 'relay (allocation|slot|forward)'
 
 | 文档说法 | 代码事实 | 处理建议 |
 |---|---|---|
-| ADR-0003 提到 `deploy/docker-compose.yml` 单容器运行 | 该文件不存在 | 按本文 3.3 创建，或修正 ADR |
+| ADR-0003 提到 `deploy/docker-compose.yml` 单容器运行 | 文件现已存在（与本文 3.3 一致），但未做过 `docker build`/`docker compose up` 验证 | 发布前补一次真实构建，或把 ADR 措辞降为"设计" |
 | ADR-0001 提到 `crates/er-agent/tests/session_e2e.rs` 验证端到端 | 文件存在，但**没有**"6 平台客户端"与"安装包" | ADR 的"验证"段应限定为"库层回环验证" |
 | `er-proto/src/media.rs` 注释称密文由 `er-transport` 产生 | 无此 crate；实际是 `er-net::media_transport` | 修正注释 |
 | 客户端 `ClientConfig` 有 `probe_interval_ms`/`relay_fallback` 等字段 | 无代码读取 | 文档中标"预留"，或在实现选路后再宣称可配 |
+| 本文早先写 "没有 Dockerfile / compose / systemd / 安装脚本" | 现有 `deploy/Dockerfile`、`docker-compose.yml`、systemd unit、launchd plist、`install.sh` | 已在本轮修正第 1 节与第 12 节；镜像构建与 unit 加载仍未实跑 |
+
+---
+
+## 12. 安装、签名与公证
+
+### 12.1 deploy/install.sh（已实现，本机实测）
+
+只做两件事：把二进制复制到目标目录，写 0600 的配置模板。**不编译、不签名、不公证、不授予权限。**
+
+```bash
+./deploy/install.sh --prefix "$HOME/.local"          # macOS 还会渲染 LaunchAgent
+./deploy/install.sh --prefix /opt/easyremote --no-launchagent
+./deploy/install.sh --dry-run                        # 只打印将要做的事
+```
+
+默认值：`--from target/debug`、`--prefix $HOME/.local`、`--bindir $PREFIX/bin`、
+`--configdir $HOME/.config/easyremote`（给了 `--prefix` 时改为 `$PREFIX/etc/easyremote`，
+避免把凭据写进调用者真实 home）。
+
+本机实测（macOS 14，提交 `5472c89`）：
+
+```text
+EasyRemote install
+  binaries : target/debug -> /tmp/er-install-test/bin
+  configs  : /tmp/er-install-test/etc/easyremote (mode 0600)
+  installed .../bin/er-hostd   sha256=f7bba0a61d8dcd99...
+  installed .../bin/er-control sha256=3574357b927e744e...
+  installed .../bin/er-cli     sha256=250f8aa7f97824f2...
+  installed .../bin/er-server  sha256=e8a66894f57cf879...
+  wrote .../etc/easyremote/hostd.json (0600)
+  wrote .../etc/easyremote/control.json (0600)
+  wrote .../etc/easyremote/server.json (0600) - replace the dev secrets before use
+```
+
+校验：`stat -f '%Sp'` 显示三个配置均为 `-rw-------`；`hostd.json` 由
+`er-hostd --print-config` 生成，所以不会和配置结构漂移；已存在的文件**不覆盖**。
+
+### 12.2 systemd user unit（模板已提供，未在 Linux 实跑）
+
+`deploy/systemd/easyremote-host.service`：
+
+```bash
+systemctl --user daemon-reload
+systemctl --user enable --now easyremote-host.service
+systemctl --user status easyremote-host.service
+journalctl --user -u easyremote-host.service -f
+```
+
+要点：`Type=simple`、`Restart=on-failure` + `StartLimitBurst=5`（防崩溃循环）、
+`NoNewPrivileges=yes`、`PrivateTmp=yes`、`ReadWritePaths` 只放行数据目录与接收目录。
+**本机没有 Linux 环境，该 unit 从未被 systemd 加载过**；Linux 的采集/注入后端也未经真机验证，
+启动后采集与注入会返回 ER-5002 / ER-8001（见 known-gaps 第 2 节）。
+
+### 12.3 launchd LaunchAgent（模板已提供，未 bootstrap）
+
+`deploy/launchd/com.easyremote.hostd.plist`（占位符 `__BINDIR__` / `__CONFIGDIR__` 由
+install.sh 渲染）：
+
+```bash
+launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.easyremote.hostd.plist
+launchctl print     gui/$(id -u)/com.easyremote.hostd
+launchctl kickstart -k gui/$(id -u)/com.easyremote.hostd
+launchctl bootout   gui/$(id -u)/com.easyremote.hostd
+```
+
+`plutil -lint` 通过；**没有执行过 `bootstrap`**（本轮不改动用户登录项）。
+注意：TCC 权限授予的是"启动它的那个程序"，plist 本身不能预授权。
+
+### 12.4 签名与公证（未执行）
+
+事实：仓库没有 Developer ID Application 证书，也没有 App Store 分发计划；本机从未运行
+`codesign` / `notarytool`，`deploy/install.sh` 复制产物时也没有改写签名。
+对外分发前必须补做的步骤（**顺序不可颠倒**）：
+
+1. 准备证书：Apple Developer Program → Developer ID Application，导入登录钥匙串：
+   `security find-identity -v -p codesigning` 应列出 `Developer ID Application: <TEAM>`。
+2. 签名每个二进制（`er-hostd` / `er-control` / `er-cli` / `er-server`），hardened runtime + 时间戳：
+   ```bash
+   codesign --force --options runtime --timestamp      --sign "Developer ID Application: <TEAM> (<TEAMID>)"      target/release/er-hostd
+   codesign --verify --strict --verbose=2 target/release/er-hostd
+   ```
+3. 打包成 `.pkg`（或 dmg）后对**外层**签名：
+   `productsign --sign "Developer ID Installer: <TEAM>" in.pkg out.pkg`。
+4. 公证：`xcrun notarytool submit out.pkg --apple-id <id> --team-id <TEAMID> --password <app-specific>`，
+   等待 `status: Accepted`。
+5. 装订票据：`xcrun stapler staple out.pkg`，再用 `spctl -a -vvv -t install out.pkg` 复核。
+6. 权限说明：屏幕录制与辅助功能是 **TCC**，不是 entitlement；沙箱分发才需要
+   `com.apple.security.device.camera` 等 entitlement，本项目当前非沙箱，因此只依赖 TCC + 用户授权。
+7. 未签名产物的后果：从网络下载会被 Gatekeeper 隔离（`com.apple.quarantine`），
+   首次运行必须由用户在"系统设置 → 隐私与安全性"里手动放行；本仓库安装脚本只做本机复制，
+   不涉及下载，因此不会附加隔离属性。
+
+**结论：签名与公证状态 = 未完成。任何文档、release note 或安装包都不得声称已签名。**
+
+### 12.5 端口与权限
+
+| 端口 | 协议 | 用途 | 默认 | 暴露建议 |
+|---|---|---|---|---|
+| 8787 | TCP | 控制面 REST + WebSocket（`/api/v1/*`、`/api/v1/ws`） | `127.0.0.1:8787`（`bind`） | 只经 TLS 反代对公网开放 |
+| 3479 | UDP | 中继（opaque relay，按 allocation tag 转发密文） | `0.0.0.0:3479`（`relay_bind`） | 必须公网可达；不能走 HTTP 反代 |
+| 随机高位 | UDP | 节点媒体通道（Noise 握手 + 音视频 + 可靠控制流） | 每次会话 `bind_addr:0` | 出站 UDP 必须放行 |
+
+macOS 权限（每台当主机的机器）：
+
+1. 系统设置 → 隐私与安全性 → **屏幕录制**：勾选启动 `er-hostd` 的程序（终端 / launchd 宿主）；
+2. 系统设置 → 隐私与安全性 → **辅助功能**：同上，用于注入键鼠事件；
+3. **改完必须重启该程序**：TCC 不回溯生效；
+4. 自检：`er-cli doctor --json`，看 `screen_recording` / `accessibility` 两项。
+
+Linux（当主机，尚未验证）：X11 需要 `x11grab`；输入注入需要 `/dev/uinput` 权限
+（`video` 组或 udev 规则）；Wayland 的采集/注入当前没有实现路径。
+
+---
+
+## 13. 本机自检与双机演练
+
+### 13.1 `er-cli doctor`
+
+逐项检查本机能否真正当主机，每项给出 `ok` / `warn` / `error` 与依据：
+
+| 检查项 | 依据 | 判定 |
+|---|---|---|
+| `screen_recording` | `CGPreflightScreenCaptureAccess()`（macOS 真实 TCC 预检） | 未授权 = error（采集会失败） |
+| `accessibility` | `CGPreflightPostEventAccess()` | 未授权 = error（注入 ER-8001） |
+| `ffmpeg` | `ProbeReport::detect()` 真实执行 `ffmpeg -version/-encoders/-decoders` | 缺失 = error |
+| `h264_encoder` | 从真实编码器表里挑 `h264_videotoolbox` → `libx264`，并列出全部硬件编码器 | 无 H.264 = error |
+| `capture_devices` | `ffmpeg -f avfoundation -list_devices` 的真实输出 | 无屏幕设备 = warn |
+| `stun` | 新建 UDP 套接字发真实 RFC 5389 binding request，打印映射地址/RTT/可打洞判断 | 拿不到映射 = warn |
+| `control_plane` | 真实 `GET /api/v1/healthz` 与 `/version` | 不可达 = error；`database != ok` = warn |
+| `relay_udp` | 向 `--relay` 发真实数据报（tag=0、slot=HOST），有界等待回包 | ICMP refused = error；超时 = warn（中继对未知 tag 静默丢弃） |
+
+用法与退出码：
+
+```bash
+cargo run -p er-cli -- doctor                         # 文本
+cargo run -p er-cli -- doctor --json                  # 机器可读
+cargo run -p er-cli -- doctor --server http://127.0.0.1:8787   --relay 127.0.0.1:3479 --stun stun.l.google.com:19302 --bind 127.0.0.1 --timeout-ms 2000
+# 退出码：0 = 无 error（warn 允许）；1 = 至少一项 error
+```
+
+本机实测（2026-11-28，macOS 14 / M 系列，控制面用
+`deploy/server.example.json` 现场启动，`cargo run -p er-cli -- doctor --relay 127.0.0.1:3479`，退出码 0）：
+
+```text
+EasyRemote doctor (0.1.0 macos-aarch64)
+  [ok   ] screen_recording  屏幕录制权限已授予，可执行真实采集
+          - CGPreflightScreenCaptureAccess() = true
+  [ok   ] accessibility     辅助功能权限已授予，可注入真实键鼠事件
+          - CGPreflightPostEventAccess() = true
+  [ok   ] ffmpeg            ffmpeg 可用：ffmpeg version 9.0.2 ...
+          - path = /opt/homebrew/bin/ffmpeg
+          - encoders = 190, decoders = 527
+  [ok   ] h264_encoder      H.264 编码器可用：h264_videotoolbox（硬件）
+          - 硬件编码器: h264_videotoolbox, hevc_videotoolbox, prores_videotoolbox
+  [ok   ] capture_devices   ffmpeg 可枚举 1 个屏幕采集设备
+          - screen[0] Capture screen 0 (input_format=avfoundation)
+  [ok   ] stun              STUN 可达，公网映射 103.151.172.151:22002
+          - rtt = 67.6 ms；punchable = true（映射地址不同于本地地址）
+  [ok   ] control_plane     控制面健康，数据库可用
+          - GET http://127.0.0.1:8787/api/v1/healthz -> status=ok database=ok
+          - GET /api/v1/version -> latest=0.1.0 min_supported=0.1.0 protocol=1
+  [warn ] relay_udp         已发探针，1501 ms 内无回包
+          - endpoint = 127.0.0.1:3479；probe = 28 字节（tag=0 slot=HOST）
+          - 无回包是预期行为：中继收到未知 tag 时静默丢弃，不回显
+summary: 7 ok, 1 warn, 0 error (overall warn)
+```
+
+同一次演练脚本内部又跑了一遍（`--json`，控制面换成 drill 自己起的那套）：
+`7 ok, 1 warn, 0 error`、退出码 0，其中 `relay_udp` 的 warn 同样来自"中继不回应未知 tag"。
+
+`relay_udp` 的 warn 是**设计预期**：中继只在同一 allocation 的两个 slot 之间转发，
+收到未知 tag 时静默丢弃，不回显。因此 doctor 把"无回包"判为 warn，"ICMP port unreachable"
+（端口真的没开）才判 error。要证明中继真的能转发，需要一次真实 allocation（见 13.2）。
+
+单独运行、控制面未启动时的实测（同一台机器）：
+
+```text
+control_plane  error  无法访问 http://127.0.0.1:8787/api/v1/healthz（ER-3001: cannot reach the control plane）
+summary: 6 ok, 1 warn, 1 error (overall error)，exit=1
+```
+
+### 13.2 `scripts/drill_two_hosts.sh`（本机实测通过）
+
+```bash
+./scripts/drill_two_hosts.sh            # 默认要求 >= 10 帧
+./scripts/drill_two_hosts.sh --frames 20
+```
+
+脚本做这些事（全部真实组件，无 mock）：
+
+1. `cargo build -p er-server -p er-hostd -p er-control -p er-cli`（debug；本机禁止 release 构建）；
+2. 选两个**不同的本机地址**：主机优先 `127.0.0.2`，控制器 `127.0.0.1`；
+   macOS 默认没有 lo0 别名，普通用户 `bind(127.0.0.2)` 会得到 `EADDRNOTAVAIL`，
+   脚本会尝试 `sudo -n ifconfig lo0 alias`，失败则退回主接口地址（192.168.x.x），
+   **并把原因原文写进报告**；
+3. 用 `openssl rand` 生成 jwt/ticket 密钥，随机 TCP/UDP 端口启动真实 `er-server`；
+   等待 `/api/v1/healthz` 为 ok；
+4. 注册一次性账号（curl），分别写两份配置：`bind_addr` 不同、`data_dir` 完全独立；
+5. 启动 `er-hostd`（`capture_source: platform`），等 `signalling connected`；
+6. 用这套控制面跑一次 `er-cli doctor --json`（顺带验证 doctor 在真实控制面上为绿）；
+7. 用 `er-control connect --device drill-host --clipboard ... --type ... --send-file ...` 跑通会话；
+8. 解析主机打印的报告 JSON 与控制器日志，断言后打印摘要。
+
+本机实测摘要（2026-11-28，提交 `9f91cfd` 之后）：
+
+```text
+EasyRemote two-host drill
+  addresses          host=192.168.1.192 controller=127.0.0.1
+                     127.0.0.2 is not bindable here (sudo: a password is required); using the primary interface address instead
+  control plane      http://127.0.0.1:65077 (healthz ok)
+  relay              127.0.0.1:54997/udp (real er-server relay)
+  data dirs          target/drill/latest/host/data, target/drill/latest/control/data (no shared state)
+  path type          direct P2P
+  frames decoded     10 (expected >= 10)
+  host frames sent   160
+  rtt                rtt=16.12ms
+  capture source     platform
+  file               file: verified 262144 bytes
+                     sha256 sent=b879c9bf4eb069b897725c7f2380d93926e351b494cacec515f9792ef32be6e0
+                     sha256 recv=b879c9bf4eb069b897725c7f2380d93926e351b494cacec515f9792ef32be6e0
+  clipboard          updates=1 applied=0
+                     (local write disabled: clipboard_allow_remote_write=false)
+  session closed by  controller-finished
+  doctor             exit=0, 7 ok, 1 warn, 0 error
+  RESULT             PASS
+```
+
+产物：`target/drill/latest/`（`server.log` / `hostd.log` / `control.log` / `doctor.json` / `host_report.json` / `summary.txt`）。
+断言失败时脚本退出码 1 并打印 `FAIL:` 行；环境不满足（二进制缺失、控制面起不来）退出码 2。
+
+边界（必须和 13.1 一起读）：
+
+* 这是**一台机器上的两个进程**：地址不同、数据目录不同，但共享内核与同一个网络栈；
+  它不能替代"两台物理设备 + 跨 NAT"的验收（known-gaps G10/G11）；
+* 屏幕权限缺失时主机自动降级为 synthetic，报告里 `capture_source=synthetic` 且
+  `capture_fallback` 写明 ER 码与原因；脚本把该行原样打印，不会把降级当成真实采集；
+* 剪贴板只验证"控制器的文本到达主机"（`clipboard_updates=1`），
+  因为 `clipboard_allow_remote_write=false` 时主机不会改写本机剪贴板（脚本刻意不污染用户剪贴板）。

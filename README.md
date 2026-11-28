@@ -23,10 +23,13 @@
 | 主机守护进程 `er-hostd`（注册→批准→候选→建连→采集推流→注入→收文件） | 已实现（同机双进程验证） | `crates/er-hostd`，配置/身份/令牌单测 4 项 |
 | 控制端 `er-control`（登录→建会话→等批准→选路→解码统计→输入/剪贴板/文件） | 已实现（同机双进程验证） | `crates/er-control`，命令分发/配置/身份单测 4 项 |
 | 双端集成测试（真实 er-server + 两端 runtime，不 mock 传输） | 已实现 | `crates/er-daemon/tests/e2e_duplex.rs`：直连（握手→10 帧解码→输入→文件 sha256→剪贴板）、强制中继（零直连候选，647 个中继数据报→8 帧→1 输入）、对端静默时的主机会话空闲超时 |
+| 本机自检 `er-cli doctor`（权限 / 编码器 / 采集设备 / STUN / 控制面 / 中继） | 已实现 | 真实 API：`CGPreflightScreenCaptureAccess`、`CGPreflightPostEventAccess`、`ffmpeg` 探测、RFC 5389 binding、`/healthz`+`/version`、UDP 探针；本机实测 7 ok / 1 warn / 0 error，10 项单测 |
+| 双机演练脚本（两个独立 data dir + 两个本地地址 + 真实控制面） | 已实现（同机双进程，本机实测 PASS） | `scripts/drill_two_hosts.sh`：direct P2P、10 帧解码、rtt 16.12 ms、文件 sha256 一致、剪贴板 1 条；跨物理设备未验（known-gaps G10/G11） |
+| 发行资产（systemd unit / launchd plist / install.sh） | 模板已提供，签名未做 | `deploy/`；见 `docs/operations/deployment.md` 第 12 节（签名与公证**未执行**） |
 | Web 控制台（设备、会话、文件、诊断、设置） | 已实现 | `apps/web`，52 项测试 + Playwright 冒烟 |
 | 桌面/移动原生外壳 | 未实现（计划） | 见 `docs/product/requirements.md` |
 
-> 全仓 `cargo test --workspace` 共 484 项通过、0 失败（5 项忽略：平台/权限相关，含需屏幕录制
+> 全仓 `cargo test --workspace` 共 501 项通过、0 失败（5 项忽略：平台/权限相关，含需屏幕录制
 > 权限的真实采集用例）；Web 端 52 项 vitest 通过。
 > 未在本机验证的能力（Windows/Linux 注入、iOS 解码、Android 主机）在文档与代码注释中均已标注，
 > 不作为已交付能力。双端 e2e 的直连与强制中继都走真实控制面与真实 UDP 中继；自动化用例的采集
@@ -72,7 +75,7 @@ crates/
 apps/web         Web / 桌面控制台（Vite + React + TS）
 crates/er-agent/tests/session_e2e.rs   会话层集成测试
 crates/er-daemon/tests/e2e_duplex.rs   双端集成测试（真实控制面 + 两个运行时）
-deploy/          Docker Compose、示例配置
+deploy/          Docker Compose、示例配置、systemd unit、launchd plist、install.sh
 docs/            research / architecture / product / operations
 ```
 
@@ -84,19 +87,28 @@ docs/            research / architecture / product / operations
 # 1. 全量测试
 cargo test --workspace
 
-# 2. 真实屏幕采集复验（macOS，需要屏幕录制权限；自动化用例标 #[ignore]）
+# 2. 本机自检（真实权限/编码器/STUN/控制面/中继；有 error 时退出码 1）
+cargo run -p er-cli -- doctor --json
+
+# 3. 真实屏幕采集复验（macOS，需要屏幕录制权限；自动化用例标 #[ignore]）
 ./scripts/verify_real_capture.sh
 
-# 3. 启动控制面
+# 4. 双机演练（真实 er-server + 两个独立 data dir + 两个本地地址，自动打印诊断摘要）
+./scripts/drill_two_hosts.sh
+
+# 5. 启动控制面
 cargo run -p er-server -- --config deploy/server.example.json
 curl -s localhost:8787/api/v1/healthz
 
-# 4. Web 控制台
+# 6. Web 控制台
 cd apps/web && npm ci && npm run dev   # http://127.0.0.1:5173
 
-# 5. 网络诊断（真实 STUN 与候选收集）与自检
+# 7. 网络诊断（真实 STUN 与候选收集）与自检
 cargo run -p er-cli -- diagnose
 cargo run -p er-cli -- selftest
+
+# 8. 本机安装（复制二进制 + 0600 配置模板；不签名）
+./deploy/install.sh --prefix "$HOME/.local"
 ```
 
 ## 双端运行（同一台机器或两台机器）
@@ -115,7 +127,12 @@ cargo run -p er-control -- --config /tmp/control.json connect --device host-name
 ```
 
 主机的批准策略来自配置（`auto_approve`）；剪贴板默认只读，远端写入需
-`clipboard_allow_remote_write = true`。双端集成测试（真实控制面 + 两个运行时）：
+`clipboard_allow_remote_write = true`。两个节点在同一台机器上时用配置项 `bind_addr`
+把它们钉到不同的本地 IP（演练脚本就是这么做的，否则两个进程可能抢同一个套接字）。
+上线前先各跑一次 `er-cli doctor`：它会真实检查屏幕录制/辅助功能权限、ffmpeg 与硬件编码器、
+采集设备、STUN 映射、控制面 `/healthz`+`/version` 与中继 UDP 可达性。
+
+双端集成测试（真实控制面 + 两个运行时）：
 
 ```bash
 cargo test -p er-daemon --test e2e_duplex -- --nocapture
@@ -136,6 +153,10 @@ cargo test -p er-daemon --test e2e_duplex -- --nocapture
 ## 已知限制
 
 * macOS 屏幕采集依赖屏幕录制权限；输入注入依赖辅助功能权限（缺失映射 ER-5001 / ER-8001）；
+  采集失败时主机会降级为 synthetic 并把原因写进会话报告（`capture_fallback`），不会谎报真实采集；
+* **跨机器真人验收仍未完成**：所有双端证据都在一台机器上（不同地址/数据目录），需要两台物理设备
+  复验 NAT 穿透、跨网中继与真实注入手感（known-gaps G10/G11）；
+* 发行资产（systemd/launchd/install.sh）只是模板与复制脚本：**未签名、未公证**；
 * 编码/解码当前通过 ffmpeg 子进程（VideoToolbox/libx264），改码率会重启编码进程；
 * Windows/Linux 的采集与注入后端代码路径已写但未在本机验证；
 * Android 作为被控端只能观看（系统不向普通应用开放输入注入），iOS/Web 不作为被控端；

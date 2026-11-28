@@ -88,3 +88,24 @@
   * 剩余（未完成，需下一轮）：真实输入注入仍未在辅助功能权限下复验（G8 剩余部分）；
     双机/跨网中继与 NAT 穿透未复验（G10）；真实桌面端到端（er-hostd + er-control 双进程）未在本轮重跑。
 
+
+- 轮次 3（第四个 worker，2026-11-28；发行与验收工程）：
+  * `er-cli doctor`（提交 `e1527af`）：真实探测 8 项——屏幕录制 `CGPreflightScreenCaptureAccess`、
+    辅助功能 `CGPreflightPostEventAccess`、ffmpeg 版本/编码器（190 encoders）、首选 H.264
+    （h264_videotoolbox，硬件）、avfoundation 屏幕设备（screen[0] Capture screen 0）、STUN 真实
+    binding（映射 103.151.172.151:22002，rtt 67.6 ms，punchable）、控制面 `/healthz`+`/version`、
+    中继 UDP 探针（未知 tag 无回包 = warn，ICMP refused = error）。支持 `--json`；有 error 才退出 1。
+    纯逻辑 10 项单测（状态折叠、参数校验、编码器分类、health/relay 判定、STUN host:port 解析）。
+  * 采集降级（提交 `ddbf975`）：平台采集失败不再打死媒体线程，改为 synthetic 并把 ER 码写入
+    `HostReport.capture_fallback`（`capture_source` 记实际源）；`NodeConfig.bind_addr` 让同机两节点
+    绑不同本地 IP；`dial_candidates` 只对通配套接字补 127.0.0.1。7 项新单测。
+  * 双机演练（提交 `9f91cfd`）：`scripts/drill_two_hosts.sh` 本机实测 PASS——两个独立 data dir、
+    主机 192.168.1.192 / 控制器 127.0.0.1（127.0.0.2 无 lo0 别名不可 bind，原因写进报告）、
+    真实 er-server（随机端口+随机密钥）、direct P2P、10 帧解码、rtt 16.12 ms、262144 字节
+    sha256 一致、剪贴板 1 条到达、主机发出 160 帧（真实平台采集）。
+  * 发行资产（提交 `5472c89`）：`deploy/systemd/easyremote-host.service`、
+    `deploy/launchd/com.easyremote.hostd.plist`（plutil 通过）、`deploy/install.sh`（本机实测：
+    4 个二进制 + 3 份 0600 配置模板）。**签名与公证未做**，步骤写进部署文档第 12 节。
+  * 全仓 `cargo test --workspace` 501 passed / 0 failed / 5 ignored。
+  * 剩余（下一轮）：两物理设备跨网验收（G10/G11）、真实辅助功能注入的人工验证、Linux 上
+    systemd unit 实跑、发布签名流程（需证书/Apple ID，属外部依赖）。
