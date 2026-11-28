@@ -21,7 +21,7 @@
 - [10. 上线检查清单](#10-上线检查清单)
 - [11. 已知不一致](#11-已知不一致)
 - [12. 安装、签名与公证](#12-安装签名与公证)
-- [13. 本机自检与双机演练](#13-本机自检与双机演练)
+- [13. 本机自检、双机演练与验收报告](#13-本机自检双机演练与验收报告)
 
 ---
 
@@ -34,6 +34,7 @@
 | 主机守护进程 `er-hostd` | ✅ 可用（同机双进程实测） | `er-hostd --config <path>`；`scripts/drill_two_hosts.sh` 实跑（见 13.2） |
 | 控制端 `er-control` | ✅ 可用（同机双进程实测） | `er-control --config <path> connect --device <id\|name>` |
 | 本机自检 `er-cli doctor` | ✅ 可用 | 权限/ffmpeg/STUN/控制面/中继逐项探测；见 13.1 |
+| 一键本机验收 `scripts/acceptance.sh` + `er-cli acceptance-report` | ✅ 可用（本机实测 PASS） | doctor → selftest → drill → 报告；覆盖写 `docs/operations/acceptance-report.md`，见 13.3 |
 | Web 控制台 | ✅ 可构建 | `apps/web`（Vite + React），`npm run build` |
 | Dockerfile / compose | ⚠️ 文件已提供、未构建验证 | `deploy/Dockerfile`、`deploy/docker-compose.yml`；本机未真正 `docker build` |
 | systemd / LaunchAgent unit | ⚠️ 模板已提供、未实跑 | `deploy/systemd/easyremote-host.service`（未在 Linux 上 enable）、`deploy/launchd/com.easyremote.hostd.plist`（`plutil -lint` 通过，未 bootstrap） |
@@ -730,7 +731,7 @@ Linux（当主机，尚未验证）：X11 需要 `x11grab`；输入注入需要 
 
 ---
 
-## 13. 本机自检与双机演练
+## 13. 本机自检、双机演练与验收报告
 
 ### 13.1 `er-cli doctor`
 
@@ -844,7 +845,10 @@ EasyRemote two-host drill
   RESULT             PASS
 ```
 
-产物：`target/drill/latest/`（`server.log` / `hostd.log` / `control.log` / `doctor.json` / `host_report.json` / `summary.txt`）。
+产物：`target/drill/latest/`（`server.log` / `hostd.log` / `control.log` / `doctor.json` /
+`host_report.json` / `summary.txt` / `drill.json`）。其中 `drill.json` 是给
+`er-cli acceptance-report --drill-dir <dir>` 读的机器可读摘要（字段见 13.3），
+只是把日志里已经提取到的事实写成 JSON，不引入任何新数字。
 断言失败时脚本退出码 1 并打印 `FAIL:` 行；环境不满足（二进制缺失、控制面起不来）退出码 2。
 
 边界（必须和 13.1 一起读）：
@@ -855,3 +859,83 @@ EasyRemote two-host drill
   `capture_fallback` 写明 ER 码与原因；脚本把该行原样打印，不会把降级当成真实采集；
 * 剪贴板只验证"控制器的文本到达主机"（`clipboard_updates=1`），
   因为 `clipboard_allow_remote_write=false` 时主机不会改写本机剪贴板（脚本刻意不污染用户剪贴板）。
+
+### 13.3 一键本机验收与验收报告（本机实测 PASS）
+
+```bash
+./scripts/acceptance.sh                 # doctor -> selftest -> drill -> 报告
+./scripts/acceptance.sh --frames 30     # 提高演练的解码帧数下限
+```
+
+脚本按顺序做五件事，任何一步都不 mock：
+
+1. ```cargo build -q -p er-server -p er-hostd -p er-control -p er-cli```（debug）；
+2. 用随机 TCP/UDP 端口与 ```openssl rand``` 生成的两把密钥启动真实 er-server，等 ```/api/v1/healthz``` 为 ok；
+3. ```er-cli doctor --json --server <URL> --relay <HOST:PORT>```，产物进 ```target/acceptance/doctor.json```；
+4. ```er-cli selftest --json```（回环会话），产物进 ```target/acceptance/selftest.json```；
+5. ```scripts/drill_two_hosts.sh```（两个独立 data dir + 真实 hostd/control），产物进 ```target/drill/latest/```；
+6. ```er-cli acceptance-report``` 把上面三份产物折叠成报告。
+
+```bash
+# 单独跑报告生成器（可复用任意一次运行的产物）
+er-cli acceptance-report \
+  --doctor-json target/acceptance/doctor.json \
+  --selftest-json target/acceptance/selftest.json \
+  --drill-dir target/drill/latest \
+  --md docs/operations/acceptance-report.md \
+  --json-out target/acceptance/acceptance.json
+
+# 不提供产物时：对应项标 SKIPPED 并写原因，绝不当作通过
+er-cli acceptance-report --no-doctor --no-selftest --json
+```
+
+参数：
+
+| 参数 | 作用 |
+| --- | --- |
+| ```--md PATH``` | 写 Markdown 报告（父目录自动创建；acceptance.sh 覆盖写 docs/operations/acceptance-report.md） |
+| ```--json-out PATH``` | 写 JSON 报告（schema = "easyremote.acceptance-report"，schema_version = 1） |
+| ```--drill-dir DIR``` | 读 DIR/drill.json；缺文件或解析失败 = 该节 SKIPPED 并写明路径与原因 |
+| ```--doctor-json PATH``` / ```--selftest-json PATH``` | 复用已有产物，不重新探测 |
+| ```--no-doctor``` / ```--no-selftest``` | 显式跳过（与上面的复用参数互斥） |
+| ```--json``` | 只打印 JSON |
+| ```--server``` / ```--stun``` / ```--relay``` / ```--timeout-ms``` | 没有 ```--doctor-json``` 时转发给 doctor |
+
+退出码：0 通过、1 有项失败、2 有项被跳过（跳过不是通过）。```scripts/acceptance.sh``` 直接
+采用该退出码。
+
+报告包含：本机环境（主机名/系统/CPU/工具链/仓库/提交/分支/工作区是否干净/时间戳）、doctor
+逐项结果与证据、selftest 指标、双机演练关键指标（拓扑、路径类型、解码帧数、主机发出帧、
+RTT、采集源、文件大小与收发 sha256、剪贴板 updates/applied、会话结束原因），以及
+"跨网（两物理设备）"一行——这一行**恒为 SKIPPED**，因为一台机器不可能产出跨网结论。
+两机操作与判定标准见 [跨网验收手册](cross-network-acceptance.md)。
+
+```drill.json``` 的字段（全部来自本次运行的日志，不新造数字）：
+
+```json
+{
+  "schema": 1,
+  "kind": "easyremote.drill",
+  "topology": "single-machine-two-process",
+  "host_address": "192.168.1.192",
+  "controller_address": "127.0.0.1",
+  "control_plane": "http://127.0.0.1:53538",
+  "relay": "127.0.0.1:58866/udp",
+  "path_kind": "direct P2P",
+  "frames_decoded": 10,
+  "expected_frames": 10,
+  "host_frames_sent": 159,
+  "rtt_ms": 14.02,
+  "capture_source": "platform",
+  "capture_fallback": null,
+  "file_bytes": 262144,
+  "file_sha256_sent": "12485e24...",
+  "file_sha256_received": "12485e24...",
+  "file_verified": true,
+  "clipboard_updates": 1,
+  "clipboard_applied": 0,
+  "clipboard_text_bytes": 26,
+  "session_closed_by": "controller-finished",
+  "result": "PASS"
+}
+```

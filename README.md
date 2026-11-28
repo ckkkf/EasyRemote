@@ -25,6 +25,7 @@
 | 双端集成测试（真实 er-server + 两端 runtime，不 mock 传输） | 已实现 | `crates/er-daemon/tests/e2e_duplex.rs`：直连（握手→10 帧解码→输入→文件 sha256→剪贴板）、强制中继（零直连候选，647 个中继数据报→8 帧→1 输入）、对端静默时的主机会话空闲超时 |
 | 本机自检 `er-cli doctor`（权限 / 编码器 / 采集设备 / STUN / 控制面 / 中继） | 已实现 | 真实 API：`CGPreflightScreenCaptureAccess`、`CGPreflightPostEventAccess`、`ffmpeg` 探测、RFC 5389 binding、`/healthz`+`/version`、UDP 探针；本机实测 7 ok / 1 warn / 0 error，10 项单测 |
 | 双机演练脚本（两个独立 data dir + 两个本地地址 + 真实控制面） | 已实现（同机双进程，本机实测 PASS） | `scripts/drill_two_hosts.sh`：direct P2P、10 帧解码、rtt 16.12 ms、文件 sha256 一致、剪贴板 1 条；跨物理设备未验（known-gaps G10/G11） |
+| 验收报告 `er-cli acceptance-report` + `scripts/acceptance.sh` | 已实现（本机实测 PASS，报告已生成） | 聚合 doctor 逐项、selftest、双机演练（路径类型/帧数/RTT/sha256/剪贴板）、当前 commit 与机器信息，输出 `docs/operations/acceptance-report.md` + JSON；无产物项标 SKIPPED 并写原因，跨网项恒为 SKIPPED（需两台物理设备）；12 项纯聚合单测 |
 | 发行资产（systemd unit / launchd plist / install.sh） | 模板已提供，签名未做 | `deploy/`；见 `docs/operations/deployment.md` 第 12 节（签名与公证**未执行**） |
 | Web 控制台（设备、会话、文件、诊断、设置） | 已实现 | `apps/web`，52 项测试 + Playwright 冒烟 |
 | 桌面/移动原生外壳 | 未实现（计划） | 见 `docs/product/requirements.md` |
@@ -96,6 +97,11 @@ cargo run -p er-cli -- doctor --json
 # 4. 双机演练（真实 er-server + 两个独立 data dir + 两个本地地址，自动打印诊断摘要）
 ./scripts/drill_two_hosts.sh
 
+# 4b. 一条命令跑完本机验收（doctor → selftest → 双机演练 → 报告）
+#     覆盖写 docs/operations/acceptance-report.md，JSON 落在 target/acceptance/；
+#     任一项失败即非零退出（1 失败 / 2 有跳过）
+./scripts/acceptance.sh
+
 # 5. 启动控制面
 cargo run -p er-server -- --config deploy/server.example.json
 curl -s localhost:8787/api/v1/healthz
@@ -155,7 +161,8 @@ cargo test -p er-daemon --test e2e_duplex -- --nocapture
 * macOS 屏幕采集依赖屏幕录制权限；输入注入依赖辅助功能权限（缺失映射 ER-5001 / ER-8001）；
   采集失败时主机会降级为 synthetic 并把原因写进会话报告（`capture_fallback`），不会谎报真实采集；
 * **跨机器真人验收仍未完成**：所有双端证据都在一台机器上（不同地址/数据目录），需要两台物理设备
-  复验 NAT 穿透、跨网中继与真实注入手感（known-gaps G10/G11）；
+  复验 NAT 穿透、跨网中继与真实注入手感（known-gaps G10/G11）；`er-cli acceptance-report` 的
+  跨网一行因此恒为 SKIPPED，两机操作与判定标准见 `docs/operations/cross-network-acceptance.md`；
 * 发行资产（systemd/launchd/install.sh）只是模板与复制脚本：**未签名、未公证**；
 * 编码/解码当前通过 ffmpeg 子进程（VideoToolbox/libx264），改码率会重启编码进程；
 * Windows/Linux 的采集与注入后端代码路径已写但未在本机验证；
@@ -169,6 +176,9 @@ cargo test -p er-daemon --test e2e_duplex -- --nocapture
 * 架构：`docs/architecture/`（决策记录在 `decisions/`）
 * 需求基线：`docs/product/requirements.md`
 * 部署运维：`docs/operations/deployment.md`
+* 验收：`docs/operations/acceptance-report.md`（`scripts/acceptance.sh` 覆盖生成，不要手改）
+* 两物理设备跨网验收手册：`docs/operations/cross-network-acceptance.md`（NAT/中继/防火墙排障 +
+  必须以真实公网结果为准的结论清单）
 
 ## 许可
 
