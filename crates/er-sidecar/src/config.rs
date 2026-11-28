@@ -39,6 +39,10 @@ pub struct SidecarConfig {
     pub rpc_port: u16,
     /// How long to wait for the virtual interface to appear.
     pub startup_timeout_ms: u64,
+    /// Listener endpoints. Empty means "let EasyTier use its defaults"
+    /// (tcp/udp 11010), which conflicts with an EasyTier GUI that is already
+    /// running; a bundled deployment should pick its own ports.
+    pub listeners: Vec<String>,
     /// Extra arguments appended verbatim (advanced users only).
     pub extra_args: Vec<String>,
     /// CIDR used to recognise an already running EasyTier network.
@@ -57,6 +61,7 @@ impl Default for SidecarConfig {
             ipv4: None,
             rpc_port: 15_888,
             startup_timeout_ms: 15_000,
+            listeners: vec!["tcp://0.0.0.0:11020".to_string(), "udp://0.0.0.0:11020".to_string()],
             extra_args: Vec::new(),
             network_cidr: "10.126.126.0/24".to_string(),
             reuse_existing: true,
@@ -115,6 +120,10 @@ impl SidecarConfig {
             args.push(ip.clone());
         } else {
             args.push("--dhcp".to_string());
+        }
+        for listener in &self.listeners {
+            args.push("--listeners".to_string());
+            args.push(listener.clone());
         }
         args.push("--rpc-portal".to_string());
         args.push(format!("127.0.0.1:{}", self.rpc_port));
@@ -197,6 +206,14 @@ mod tests {
         assert!(args.windows(2).any(|w| w[0] == "-p"));
         assert!(args.windows(2).any(|w| w[0] == "--ipv4" && w[1] == "10.126.126.9"));
         assert!(args.windows(2).any(|w| w[0] == "--rpc-portal" && w[1] == "127.0.0.1:15888"));
+        // The bundled sidecar must not fight the EasyTier GUI over port 11010.
+        let listeners: Vec<&String> = args
+            .windows(2)
+            .filter(|w| w[0] == "--listeners")
+            .map(|w| &w[1])
+            .collect();
+        assert_eq!(listeners.len(), 2);
+        assert!(listeners.iter().all(|l| l.contains(":11020")));
         assert!(!args.contains(&"--dhcp".to_string()));
     }
 

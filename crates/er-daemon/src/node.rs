@@ -12,6 +12,7 @@
 
 use er_agent::control::ControlClient;
 use er_core::error::{EasyRemoteError, ErrorCode, Result};
+use er_sidecar::SidecarConfig;
 use er_core::ids::DeviceId;
 use er_crypto::identity::{encode_public_key, DeviceIdentity};
 use er_proto::api::{CandidateDto, DeviceDto};
@@ -76,6 +77,11 @@ pub struct NodeConfig {
     /// announces itself as Platform::Web. Turning this off means browser
     /// sessions can no longer show a picture (they can still manage devices).
     pub web_media: bool,
+    /// Start the bundled EasyTier sidecar so peers on different NATs can reach
+    /// this node without the user configuring any network.
+    pub sidecar_enabled: bool,
+    /// Sidecar settings (network name/secret, rendezvous peers, listeners).
+    pub sidecar: SidecarConfig,
 }
 
 impl Default for NodeConfig {
@@ -105,6 +111,8 @@ impl Default for NodeConfig {
             stun_servers: Vec::new(),
             bind_addr: None,
             web_media: true,
+            sidecar_enabled: false,
+            sidecar: SidecarConfig::default(),
         }
     }
 }

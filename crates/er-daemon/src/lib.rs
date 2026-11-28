@@ -11,6 +11,7 @@
 //! binaries in a later step.
 
 pub mod duplex;
+pub mod network;
 pub mod node;
 pub mod web_host;
 

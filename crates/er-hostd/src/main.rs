@@ -141,6 +141,12 @@ async fn run(config_path: &str) -> Result<()> {
             format!("cannot create {}: {err}", config.receive_dir.display()),
         )
     })?;
+    // Optional virtual network. A failure here is reported and the daemon keeps
+    // running: direct paths and the control-plane relay do not depend on it.
+    let (_sidecar, network) =
+        er_daemon::network::start_if_enabled(config.sidecar_enabled, &config.sidecar).await;
+    tracing::info!("{}", network.summary());
+
     let identity = DeviceIdentity::load_or_create(config.identity_path()).map_err(|err| {
         EasyRemoteError::new(ErrorCode::InternalStorage, "cannot load the device identity")
             .with_detail(format!("{err}"))
