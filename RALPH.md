@@ -109,3 +109,30 @@
   * 全仓 `cargo test --workspace` 501 passed / 0 failed / 5 ignored。
   * 剩余（下一轮）：两物理设备跨网验收（G10/G11）、真实辅助功能注入的人工验证、Linux 上
     systemd unit 实跑、发布签名流程（需证书/Apple ID，属外部依赖）。
+
+- 轮次 4（第五个 worker，2026-11-28；验收工程：报告 / 一键脚本 / 跨网手册）：
+  * 验收报告生成器（提交 `df952fe`）：新增 `er-cli acceptance-report`（crates/er-cli/src/acceptance.rs）。
+    输入三份产物（doctor JSON、selftest JSON、演练目录的 drill.json），输出 Markdown + JSON：
+    环境（主机/系统/CPU/工具链/仓库/提交/分支/工作区/UTC+本地时间戳）、doctor 逐项与证据、
+    selftest 指标、演练关键指标（拓扑/路径类型/解码帧数/主机发出帧/RTT/采集源/文件大小与收发
+    sha256/剪贴板 updates+applied/关闭原因）、以及"跨网（两物理设备）"一行——**恒为 SKIPPED**
+    并写明原因，不接受本机证据替代。无产物的项一律 SKIPPED + 原因，绝不当作通过。
+    退出码 0 通过 / 1 失败 / 2 有跳过。聚合逻辑纯函数化，13 项单测用固定输入断言表格行与结论
+    （UTC 转换、sha 不一致、帧数不足、SKIPPED 序列化、git 脏树判定忽略自身输出）。
+    doctor 的报告类型补 `Deserialize` 以便复用演练期间的 doctor 产物。
+  * 一键脚本（提交 `58bdb20`）：新增 `scripts/acceptance.sh`——构建 → 真实 er-server（随机端口/密钥）→
+    doctor → selftest → `drill_two_hosts.sh` → acceptance-report，覆盖写
+    `docs/operations/acceptance-report.md` + `target/acceptance/acceptance.json`，退出码即报告判定。
+    `drill_two_hosts.sh` 新增 `drill.json`（只把已从真实日志解析出的数值写成 JSON，不新造数字）。
+    本机两次实测 PASS（第二次生成提交里的报告）：doctor 7 ok/1 warn/0 error、selftest 文件
+    262144 B 校验一致、drill direct P2P 10 帧 rtt 15.10 ms、收发 sha256 一致、剪贴板 1 条。
+  * 跨网手册（提交 `2f926d4`）：`docs/operations/cross-network-acceptance.md`——前置条件（端口/relay_endpoint/
+    权限）、hostd 与 control 的完整命令序列、12 项逐项判定标准 + 期望输出片段、NAT/中继/防火墙/
+    TCC 排障表、证据归档方式，以及"必须以真实公网结果为准"的清单（NAT 穿透、对称 NAT 降级、
+    公网中继、跨网 RTT、防火墙策略、真实采集画面、真实注入语义、长时间稳定性、链路中断恢复）。
+    README / deployment（新增 13.3）/ known-gaps G11 同步指向它。
+  * 验收报告归档（提交 `19e5dc3`）：docs/operations/acceptance-report.md 为脚本生成的实测报告。
+  * 全仓 `cargo test --workspace`：513 passed / 0 failed / 5 ignored（较上轮 501 新增 12 项）。
+  * 未完成（下一轮）：两台物理设备的跨网实跑（G10/G11，需外部硬件与公网控制面）；真实辅助功能
+    注入的手工复验；Linux 上 systemd unit 实跑；发布签名/公证（需证书，属外部依赖）。
+
