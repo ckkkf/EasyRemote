@@ -836,6 +836,16 @@ fn civil_from_days(days_since_epoch: i64) -> (i64, u32, u32) {
     (if month <= 2 { year + 1 } else { year }, month, day)
 }
 
+/// Like command_output, but an empty result is meaningful (a clean working tree
+/// prints nothing), so only a failed run yields None.
+fn command_output_allow_empty(program: &str, args: &[&str]) -> Option<String> {
+    let output = Command::new(program).args(args).output().ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&output.stdout).trim().to_string())
+}
+
 fn command_output(program: &str, args: &[&str]) -> Option<String> {
     let output = Command::new(program).args(args).output().ok()?;
     if !output.status.success() {
@@ -907,7 +917,9 @@ pub fn collect_git() -> GitState {
     let subject = command_output("git", &["log", "-1", "--pretty=%s"]).unwrap_or_default();
     let branch = command_output("git", &["rev-parse", "--abbrev-ref", "HEAD"])
         .unwrap_or_else(|| "unknown".to_string());
-    let dirty = command_output("git", &["status", "--porcelain"])
+    // A clean tree prints nothing, so an empty answer must not read as "git
+    // failed" and flip the report to dirty.
+    let dirty = command_output_allow_empty("git", &["status", "--porcelain"])
         .map(|text| dirty_from_status(&text))
         .unwrap_or(true);
     GitState {
