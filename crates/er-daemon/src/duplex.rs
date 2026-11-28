@@ -577,12 +577,18 @@ fn open_source(kind: CaptureSourceKind, cfg: CaptureConfig) -> Result<Box<dyn Fr
             {
                 Ok(Box::new(er_media::capture::macos_ffmpeg::MacFfmpegCapture::open(cfg)?))
             }
-            #[cfg(not(target_os = "macos"))]
+            #[cfg(target_os = "windows")]
+            {
+                Ok(Box::new(
+                    er_media::capture::windows_ffmpeg::WindowsFfmpegCapture::open(cfg)?,
+                ))
+            }
+            #[cfg(not(any(target_os = "macos", target_os = "windows")))]
             {
                 let _ = cfg;
                 Err(EasyRemoteError::new(
                     ErrorCode::MediaCaptureUnavailable,
-                    "platform capture is only implemented on macOS in this build",
+                    "platform capture is only implemented on macOS and Windows in this build",
                 ))
             }
         }

@@ -15,9 +15,7 @@ use er_clipboard::{ClipboardSync, PlatformBackend, SyncConfig};
 use er_core::error::{EasyRemoteError, ErrorCode, Result};
 use er_crypto::identity::DeviceIdentity;
 use er_daemon::duplex::{ControllerRuntime, ControllerRuntimeConfig};
-use er_daemon::node::{
-    dial_candidates, ensure_device, find_device, parse_endpoint, peer_addresses, NodeConfig,
-};
+use er_daemon::node::{ensure_device, find_device, parse_endpoint, peer_addresses, NodeConfig};
 use er_media::decode::DecoderConfig;
 use er_proto::api::{
     SessionCreateRequest, SessionDto, SessionMode, SessionState,
@@ -253,7 +251,15 @@ async fn connect(config: &NodeConfig, args: &[String]) -> Result<()> {
         .local_addr()
         .map_err(|err| EasyRemoteError::new(ErrorCode::NetNoCandidatePair, err.to_string()))?;
     client
-        .submit_candidates(created.id, dial_candidates(local))
+        .submit_candidates(
+            created.id,
+            er_daemon::node::session_candidates(
+                &socket,
+                &config.stun_servers,
+                Duration::from_millis(1500),
+            )
+            .await,
+        )
         .await?;
     let peers = wait_for_peers(&mut client, created.id, local, Duration::from_secs(15)).await?;
     tracing::info!(count = peers.len(), local = %local, "peer candidates learned");

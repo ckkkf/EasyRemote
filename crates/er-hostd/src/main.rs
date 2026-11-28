@@ -22,9 +22,7 @@ use er_crypto::identity::DeviceIdentity;
 use er_daemon::duplex::{
     default_input_policy, single_display_layout, HostRuntime, HostRuntimeConfig,
 };
-use er_daemon::node::{
-    dial_candidates, ensure_device, write_session_report, NodeConfig, StoredDevice,
-};
+use er_daemon::node::{ensure_device, write_session_report, NodeConfig, StoredDevice};
 use er_daemon::web_host::{run_web_host, WebHostConfig, WebHostInbound, WebHostOutbound};
 use er_input::{InputSession, PlatformInputSession, PlatformPoster};
 use er_media::capture::CaptureConfig;
@@ -163,9 +161,13 @@ async fn run(config_path: &str) -> Result<()> {
         size = format_args!("{}x{}@{}", config.capture_width, config.capture_height, config.capture_fps),
         "media configuration"
     );
-    if !cfg!(target_os = "macos") {
+    // Both production backends are platform gated: capture is ffmpeg avfoundation
+    // on macOS and ffmpeg gdigrab on Windows, input is CGEventPost or SendInput.
+    // Any other target answers the session but reports ER codes for those
+    // channels, which is worth a warning at start-up.
+    if !cfg!(any(target_os = "macos", target_os = "windows")) {
         tracing::warn!(
-            "platform capture and input injection are only implemented on macOS in this build; \
+            "platform capture and input injection are implemented on macOS and Windows only; \
              the session will answer but those channels report ER codes"
         );
     }
@@ -262,7 +264,15 @@ async fn run_session(
         .local_addr()
         .map_err(|err| EasyRemoteError::new(ErrorCode::NetNoCandidatePair, err.to_string()))?;
     client
-        .submit_candidates(session.id, dial_candidates(local))
+        .submit_candidates(
+            session.id,
+            er_daemon::node::session_candidates(
+                &socket,
+                &config.stun_servers,
+                std::time::Duration::from_millis(1500),
+            )
+            .await,
+        )
         .await?;
 
     let relay = match client.allocate_relay(session.id).await {

@@ -212,11 +212,37 @@ pub struct StunResult {
     pub rtt: Duration,
 }
 
-/// Parse a "stun:host:port" or "host:port" server string.
+/// Parse a "stun:host:port" or "host:port" server string that already carries a
+/// numeric address.
 pub fn parse_server(input: &str) -> Result<SocketAddr> {
     let trimmed = input.trim().strip_prefix("stun:").unwrap_or(input.trim());
     trimmed.parse::<SocketAddr>().map_err(|_| {
         EasyRemoteError::new(ErrorCode::NetStunTimeout, format!("invalid STUN server {input}"))
+    })
+}
+
+/// Resolve a configured STUN server to one socket address.
+///
+/// Configuration and the documentation both spell the default as a host name
+/// ("stun.l.google.com:19302"), so a numeric-only parser rejects every default
+/// deployment; this resolves the name over the system resolver and keeps the
+/// numeric form as a fast path.
+pub async fn resolve_server(input: &str) -> Result<SocketAddr> {
+    let trimmed = input.trim().strip_prefix("stun:").unwrap_or(input.trim());
+    if let Ok(addr) = trimmed.parse::<SocketAddr>() {
+        return Ok(addr);
+    }
+    let mut resolved = tokio::net::lookup_host(trimmed).await.map_err(|_| {
+        EasyRemoteError::new(
+            ErrorCode::NetStunTimeout,
+            format!("cannot resolve STUN server {input}"),
+        )
+    })?;
+    resolved.next().ok_or_else(|| {
+        EasyRemoteError::new(
+            ErrorCode::NetStunTimeout,
+            format!("cannot resolve STUN server {input}"),
+        )
     })
 }
 
@@ -286,7 +312,7 @@ pub async fn query_any(
     }
     let mut last = None;
     for server in servers {
-        match parse_server(server) {
+        match resolve_server(server).await {
             Ok(addr) => match query(socket, addr, timeout, 2).await {
                 Ok(result) => return Ok(result),
                 Err(err) => last = Some(err),
@@ -420,6 +446,38 @@ mod tests {
         assert_eq!(parse_server("stun:1.2.3.4:3478").unwrap(), "1.2.3.4:3478".parse().unwrap());
         assert_eq!(parse_server("1.2.3.4:3478").unwrap(), "1.2.3.4:3478".parse().unwrap());
         assert!(parse_server("nonsense").is_err());
+    }
+
+    #[tokio::test]
+    async fn resolve_server_accepts_numeric_and_named_servers() {
+        // Numeric fast path, with and without the stun: prefix.
+        assert_eq!(
+            resolve_server("198.18.1.89:19302").await.expect("numeric"),
+            "198.18.1.89:19302".parse::<SocketAddr>().unwrap()
+        );
+        assert_eq!(
+            resolve_server("stun:198.18.1.89:19302")
+                .await
+                .expect("prefixed"),
+            "198.18.1.89:19302".parse::<SocketAddr>().unwrap()
+        );
+        // A host name is resolved: every documented default is spelled as a
+        // name, so rejecting it would break the default configuration.
+        let localhost = resolve_server("localhost:3478").await;
+        match localhost {
+            Ok(addr) => assert_eq!(addr.port(), 3478),
+            // A resolver that is unavailable is not a parsing failure; the
+            // error must still be a timeout-shaped one.
+            Err(err) => assert_eq!(err.code, ErrorCode::NetStunTimeout),
+        }
+        // An entry without a port cannot be resolved into a socket address.
+        // (Whether an unknown *name* fails depends on the resolver: some
+        // networks answer every A query with a wildcard address, so that case
+        // is deliberately not asserted here.)
+        let err = resolve_server("stun.l.google.com")
+            .await
+            .expect_err("a server without a port is an error");
+        assert_eq!(err.code, ErrorCode::NetStunTimeout);
     }
 
     #[tokio::test]

@@ -378,6 +378,50 @@ pub fn dial_candidates(socket_addr: SocketAddr) -> Vec<CandidateDto> {
     candidates
 }
 
+
+/// Candidates published for a bound media socket: host candidates plus the STUN
+/// server-reflexive mapping learned over that same socket.
+///
+/// The mapping matters across networks: on a LAN the host candidates suffice,
+/// but between two machines behind different NATs only the server-reflexive
+/// address can be dialled, and querying STUN over the media socket keeps the
+/// NAT binding that the peer's probes will hit. When no STUN server is
+/// configured the published list is exactly what [`dial_candidates`] returned
+/// before, so single-machine and LAN runs are unaffected.
+pub async fn session_candidates(
+    socket: &tokio::net::UdpSocket,
+    stun_servers: &[String],
+    timeout: std::time::Duration,
+) -> Vec<CandidateDto> {
+    let Ok(local) = socket.local_addr() else {
+        tracing::warn!("cannot read the media socket address; publishing no candidates");
+        return Vec::new();
+    };
+    let mut candidates = dial_candidates(local);
+    if stun_servers.is_empty() {
+        return candidates;
+    }
+    match er_net::candidate::gather(socket, stun_servers, timeout).await {
+        Ok(gathered) => {
+            for candidate in gathered {
+                if candidate.kind != er_net::candidate::CandidateKind::ServerReflexive {
+                    continue;
+                }
+                let address = candidate.address.to_string();
+                if candidates.iter().any(|existing| existing.address == address) {
+                    continue;
+                }
+                candidates.push(candidate.to_dto());
+            }
+        }
+        Err(err) => {
+            // A failed STUN query is not fatal: LAN and relay paths remain.
+            tracing::warn!(error = %err, "STUN gathering failed; publishing host candidates only");
+        }
+    }
+    candidates
+}
+
 /// Peer addresses from a merged candidate list, excluding our own socket.
 pub fn peer_addresses(candidates: &[CandidateDto], own: SocketAddr) -> Vec<SocketAddr> {
     let mut out = Vec::new();
@@ -455,6 +499,20 @@ mod tests {
         let list = dial_candidates(pinned);
         assert_eq!(list.len(), 1, "a pinned socket advertises only itself: {list:?}");
         assert_eq!(list[0].address, "127.0.0.2:40000");
+    }
+
+    /// Without STUN servers the published list must be exactly what the local
+    /// socket implies: no extra query, no behaviour change for LAN runs.
+    #[tokio::test]
+    async fn session_candidates_without_stun_match_the_host_candidates() {
+        let socket = bind_media_socket(Some(IpAddr::V4(Ipv4Addr::LOCALHOST)))
+            .await
+            .expect("bind loopback");
+        let local = socket.local_addr().expect("local addr");
+        let published =
+            session_candidates(&socket, &[], std::time::Duration::from_millis(10)).await;
+        assert_eq!(published, dial_candidates(local));
+        assert!(published.iter().all(|candidate| candidate.kind == "host"));
     }
 
     #[tokio::test]
