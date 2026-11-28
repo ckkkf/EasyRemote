@@ -3,9 +3,9 @@
 本文件由 er-cli acceptance-report 自动生成，不要手工编辑。所有数字来自本次运行的采集产物；
 没有可用产物的一律标为 SKIPPED 并写明原因，scripts/acceptance.sh 会覆盖写本文件。
 
-- 生成时间：2026-11-28T09:42:12Z（本地 2026-11-28T17:42:12+0800）
+- 生成时间：2026-11-28T09:43:56Z（本地 2026-11-28T17:43:56+0800）
 - 版本：EasyRemote 0.1.0（macos-aarch64）
-- 提交：2f926d4 docs: cross-network acceptance manual and acceptance tooling references
+- 提交：de06e4c fix(cli): a clean working tree must not be reported as dirty
 - 分支：main
 
 ## 总览
@@ -13,8 +13,8 @@
 | 项 | 结果 | 依据 |
 | --- | --- | --- |
 | doctor | PASS | 8 项：7 ok / 1 warn / 0 error |
-| selftest | PASS | 握手 35 ms；视频 1 帧；文件 262144 字节（sha256 一致）；回环 rtt 1.43 ms |
-| 双机演练 | PASS | direct P2P；解码 10 帧（期望 ≥ 10）；rtt 15.10 ms；文件 262144 字节（sha256 一致）；剪贴板 1 条 |
+| selftest | PASS | 握手 35 ms；视频 1 帧；文件 262144 字节（sha256 一致）；回环 rtt 1.59 ms |
+| 双机演练 | PASS | direct P2P；解码 10 帧（期望 ≥ 10）；rtt 15.14 ms；文件 262144 字节（sha256 一致）；剪贴板 1 条 |
 | 跨网（两物理设备） | SKIPPED | 需要两台物理设备分别位于不同网络（真实公网/NAT 穿越与中继降级）；本命令只聚合单机证据，回环或同机双进程的结果不能替代跨网结论 |
 
 ## 环境
@@ -26,7 +26,7 @@
 | CPU | Apple M4 |
 | 工具链 | rustc 1.100.0 (0ef1bc386 2026-11-09) |
 | 仓库 | /Users/ckkk/dev/code/EasyRemote |
-| 提交 | 2f926d486cfa1990fc7341198af68a7b7a0f9c47 |
+| 提交 | de06e4ca676dbca0c95e184fe922626b74051b5a |
 | 分支 | main |
 | 工作区 | 干净 |
 
@@ -39,11 +39,11 @@
 | 3 | ffmpeg | ok | ffmpeg 可用：ffmpeg version 9.0.2 Copyright (c) 2000-2026 the FFmpeg developers |
 | 4 | h264_encoder | ok | H.264 编码器可用：h264_videotoolbox（硬件） |
 | 5 | capture_devices | ok | ffmpeg 可枚举 1 个屏幕采集设备 |
-| 6 | stun | ok | STUN 可达，公网映射 103.151.172.151:61685 |
+| 6 | stun | ok | STUN 可达，公网映射 103.151.172.151:63761 |
 | 7 | control_plane | ok | 控制面健康，数据库可用 |
 | 8 | relay_udp | warn | 已发探针，2001 ms 内无回包 |
 
-合计：7 ok / 1 warn / 0 error；控制面 http://127.0.0.1:57102，STUN stun.l.google.com:19302，中继 127.0.0.1:62576。
+合计：7 ok / 1 warn / 0 error；控制面 http://127.0.0.1:57557，STUN stun.l.google.com:19302，中继 127.0.0.1:65207。
 
 证据：
 
@@ -64,18 +64,18 @@
   - 屏幕设备 1 个，摄像头 0 个，麦克风 0 个
   - screen[0] Capture screen 0 (input_format=avfoundation)
 - stun
-  - local = 0.0.0.0:65109
+  - local = 0.0.0.0:60124
   - server = 198.18.1.89:19302
-  - mapped = 103.151.172.151:61685
-  - rtt = 67.7 ms
+  - mapped = 103.151.172.151:63761
+  - rtt = 65.5 ms
   - punchable = true（映射地址不同于本地地址）
 - control_plane
-  - GET http://127.0.0.1:57102/api/v1/healthz -> status=ok database=ok
-  - server version = 0.1.0, uptime = 1 s
+  - GET http://127.0.0.1:57557/api/v1/healthz -> status=ok database=ok
+  - server version = 0.1.0, uptime = 0 s
   - GET /api/v1/version -> latest=0.1.0 min_supported=0.1.0 protocol=1
 - relay_udp
-  - endpoint = 127.0.0.1:62576
-  - local = 127.0.0.1:54428
+  - endpoint = 127.0.0.1:65207
+  - local = 127.0.0.1:57815
   - probe = 28 字节（tag=0 slot=HOST，中继会当作未知 tag 丢弃）
   - outcome = TimedOut { elapsed_ms: 2001 }
   - 无回包是预期行为：中继收到未知 tag 时静默丢弃，不回显；要证明转发可用需要一次真实 allocation
@@ -87,10 +87,10 @@
 | --- | --- |
 | Noise 握手 | 通过（35 ms） |
 | 输入事件 | 1 ms |
-| 剪贴板 | 30 字节（9 ms） |
+| 剪贴板 | 30 字节（10 ms） |
 | 视频分片 | 1 帧 / 65541 字节 |
 | 文件传输 | 262144 字节；61 ms；4196.7 KiB/s；sha256 一致 |
-| 回环 rtt | 1.43 ms / jitter 0.00 ms |
+| 回环 rtt | 1.59 ms / jitter 0.00 ms |
 
 ## 双机演练关键指标
 
@@ -102,11 +102,11 @@
 | 路径类型 | direct P2P |
 | 解码帧数 | 10（期望 ≥ 10） |
 | 主机发出帧 | 159 |
-| RTT | 15.10 ms |
+| RTT | 15.14 ms |
 | 采集源 | platform |
 | 文件 | 262144 字节（sha256 一致） |
-| sha256 发送 | db44931ed29fbcbda4dca540808e6455d625aafb5fee4dad8b0822513d29f70d |
-| sha256 接收 | db44931ed29fbcbda4dca540808e6455d625aafb5fee4dad8b0822513d29f70d |
+| sha256 发送 | 116e8b21c83bed14d1930e339b0d3e39074dbe780998c45d786304248ed4ac21 |
+| sha256 接收 | 116e8b21c83bed14d1930e339b0d3e39074dbe780998c45d786304248ed4ac21 |
 | 剪贴板 | updates=1 applied=0（26 字节） |
 | 会话结束原因 | controller-finished |
 | 脚本判定 | PASS |
