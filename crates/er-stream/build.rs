@@ -1,5 +1,5 @@
 //! Compiles moonlight-common-c (and its enet / nanors submodules) into this
-//! crate, so the GameStream client protocol is part of the EasyRemote build.
+//! crate and generates Rust bindings from its public headers.
 
 use std::path::PathBuf;
 
@@ -19,8 +19,8 @@ fn c_files(dir: &PathBuf) -> Vec<PathBuf> {
 }
 
 fn main() {
-    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../third_party/moonlight-common-c");
+    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let root = manifest.join("../../third_party/moonlight-common-c");
     if !root.join("src").exists() {
         panic!("moonlight-common-c is not vendored; run scripts/vendor_upstreams.sh");
     }
@@ -36,36 +36,42 @@ fn main() {
         .warnings(false)
         .flag_if_supported("-Wno-everything");
 
-    // OpenSSL lives in the Homebrew prefix on macOS.
-    if let Ok(prefix) = std::env::var("OPENSSL_PREFIX") {
-        build.include(format!("{prefix}/include"));
-    } else if std::path::Path::new("/opt/homebrew/include/openssl/evp.h").exists() {
+    if std::path::Path::new("/opt/homebrew/include/openssl/evp.h").exists() {
         build.include("/opt/homebrew/include");
     }
 
     let mut count = 0;
-    for file in c_files(&root.join("src")) {
-        build.file(&file);
-        count += 1;
-    }
-    for file in c_files(&root.join("nanors")) {
-        build.file(&file);
-        count += 1;
-    }
-    for file in c_files(&root.join("nanors/deps/obl")) {
-        build.file(&file);
-        count += 1;
-    }
-    for file in c_files(&root.join("enet")) {
-        build.file(&file);
-        count += 1;
+    for dir in ["src", "nanors", "nanors/deps/obl", "enet"] {
+        for file in c_files(&root.join(dir)) {
+            build.file(&file);
+            count += 1;
+        }
     }
     build.compile("moonlight_common");
+
+    // Bindings: generated from the real header so struct layouts always match
+    // the compiled library instead of being hand-transcribed.
+    let bindings = bindgen::Builder::default()
+        .header(root.join("src/Limelight.h").to_string_lossy().to_string())
+        .clang_arg(format!("-I{}", root.join("src").display()))
+        .clang_arg(format!("-I{}", root.join("enet/include").display()))
+        .clang_arg("-DUSE_OPENSSL")
+        .allowlist_function("Li.*")
+        .allowlist_type("(STREAM_CONFIGURATION|CONNECTION_LISTENER_CALLBACKS|DECODER_RENDERER_CALLBACKS|AUDIO_RENDERER_CALLBACKS|SERVER_INFORMATION|PSTREAM_CONFIGURATION|PCONNECTION_LISTENER_CALLBACKS|PDECODER_RENDERER_CALLBACKS|PAUDIO_RENDERER_CALLBACKS|PSERVER_INFORMATION|LI_.*|VIDEO_FORMAT_.*|AUDIO_CONFIGURATION|PDECODER_ATTRIBUTE|SOCKADDR.*)")
+        .allowlist_var("LI_.*")
+        .layout_tests(false)
+        .generate_comments(false)
+        .generate()
+        .expect("bindgen failed; is libclang available?");
+    let out = PathBuf::from(std::env::var("OUT_DIR").unwrap());
+    bindings
+        .write_to_file(out.join("bindings.rs"))
+        .expect("cannot write bindings");
 
     if std::path::Path::new("/opt/homebrew/lib").exists() {
         println!("cargo:rustc-link-search=native=/opt/homebrew/lib");
     }
     println!("cargo:rustc-link-lib=dylib=crypto");
     println!("cargo:rerun-if-changed=build.rs");
-    println!("cargo:warning=compiled {count} C files from moonlight-common-c");
+    println!("cargo:warning=compiled {count} C files and generated bindings");
 }
