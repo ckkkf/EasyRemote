@@ -819,7 +819,8 @@ summary: 6 ok, 1 warn, 1 error (overall error)，exit=1
 7. 用 `er-control connect --device drill-host --clipboard ... --type ... --send-file ...` 跑通会话；
 8. 解析主机打印的报告 JSON 与控制器日志，断言后打印摘要。
 
-本机实测摘要（2026-11-28，提交 `9f91cfd` 之后）：
+本机实测摘要（2026-11-28，提交 `9f91cfd` 之后；下面是某一次运行的原样输出，
+重复运行会因计时/采集抖动有小幅变化——帧数下限、sha256 一致、RESULT PASS 是断言，不会变）：
 
 ```text
 EasyRemote two-host drill
