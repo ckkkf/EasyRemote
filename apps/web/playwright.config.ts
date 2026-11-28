@@ -5,6 +5,9 @@ import { defineConfig, devices } from "@playwright/test";
 // this machine and the disk budget is tight.
 export default defineConfig({
   testDir: "./e2e",
+  // Starts one real er-server (temporary SQLite, random HTTP and relay ports)
+  // for the browser integration test and stops it when the run ends.
+  globalSetup: "./e2e/global-setup.ts",
   outputDir: "./test-results/artifacts",
   timeout: 30_000,
   expect: { timeout: 7_000 },

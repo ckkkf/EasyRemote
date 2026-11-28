@@ -78,8 +78,13 @@ export const sessionsApi = {
     http.get<CandidateListDto>(`/sessions/${enc(id)}/candidates`),
   submitCandidates: (id: Id, body: CandidateSubmitRequest) =>
     http.post<CandidateListDto>(`/sessions/${enc(id)}/candidates`, body),
-  /** TODO(api): relay allocation is also delivered over the WebSocket. */
-  relay: (id: Id) => http.get<RelayAllocation>(`/sessions/${enc(id)}/relay`),
+  /**
+   * Allocation mutates server state (a new relay tag is reserved and both
+   * peers are notified), so the route is POST, matching
+   * crates/er-server/src/routes/mod.rs. The same allocation also arrives over
+   * the WebSocket as SignalServerToClient::Relay.
+   */
+  relay: (id: Id) => http.post<RelayAllocation>(`/sessions/${enc(id)}/relay`),
   history: (query: SessionHistoryQuery = {}) => {
     const params = new URLSearchParams();
     if (query.limit !== undefined) params.set("limit", String(query.limit));

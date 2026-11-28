@@ -12,6 +12,7 @@
 // Plain-text JSON frames are also accepted so that a future proxy or a browser
 // fallback can speak the same message set without the binary envelope.
 
+import { apiBaseUrl } from "./http";
 import type { SignalClientToServer, SignalServerToClient } from "./types";
 
 export const FRAME_MAGIC = [0x45, 0x52] as const;
@@ -131,11 +132,24 @@ interface PendingPing {
 const DEFAULT_HEARTBEAT_MS = 15_000;
 const MAX_RECONNECT_DELAY_MS = 10_000;
 
-/** Build the signalling URL for the current origin (dev proxy aware). */
-export function defaultSignalUrl(): string {
-  if (typeof window === "undefined") return "/api/v1/ws";
+/**
+ * Build the signalling URL from the configured API base.
+ *
+ * With the default relative base the socket goes to the page origin (the Vite
+ * dev proxy forwards it). An absolute base (runtime override or production
+ * split origin) must produce a socket on that same host, otherwise the console
+ * would signal to the static host instead of the control plane.
+ */
+export function defaultSignalUrl(baseUrl: string = apiBaseUrl()): string {
+  const base = baseUrl.replace(/\/+$/, "");
+  if (/^https?:\/\//i.test(base)) {
+    const parsed = new URL(base);
+    const scheme = parsed.protocol === "https:" ? "wss" : "ws";
+    return `${scheme}://${parsed.host}${parsed.pathname.replace(/\/+$/, "")}/ws`;
+  }
+  if (typeof window === "undefined") return `${base || "/api/v1"}/ws`;
   const scheme = window.location.protocol === "https:" ? "wss" : "ws";
-  return `${scheme}://${window.location.host}/api/v1/ws`;
+  return `${scheme}://${window.location.host}${base}/ws`;
 }
 
 export class SignalSocket {

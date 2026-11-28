@@ -138,6 +138,7 @@ describe("session state machine", () => {
       computePathHint([hostCandidate], {
         endpoint: "relay.example.com:3478",
         token: "t",
+        tag: 1,
         expires_at: 1,
         max_kbps: 0,
       }),
