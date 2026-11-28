@@ -77,6 +77,12 @@ pub struct NodeConfig {
     /// announces itself as Platform::Web. Turning this off means browser
     /// sessions can no longer show a picture (they can still manage devices).
     pub web_media: bool,
+    /// Optional PIN a controller must submit before it may control this host.
+    ///
+    /// Empty disables the gate. Watching (video) is allowed before the PIN; only
+    /// input is refused, so a viewer can confirm they reached the right machine
+    /// before typing the code the host user reads out.
+    pub session_pin: String,
     /// How long the host keeps the session open for a controller to join after
     /// it approves. A browser needs a few seconds to load the console and open
     /// the media bridge, so 10 s was far too short; the default is 60 s.
@@ -115,6 +121,7 @@ impl Default for NodeConfig {
             stun_servers: Vec::new(),
             bind_addr: None,
             web_media: true,
+            session_pin: String::new(),
             browser_join_timeout_secs: 60,
             sidecar_enabled: false,
             sidecar: SidecarConfig::default(),
@@ -171,6 +178,16 @@ impl NodeConfig {
             return Err(EasyRemoteError::new(
                 ErrorCode::ConfigInvalid,
                 "capture_fps outside 1..=120",
+            ));
+        }
+        if !self.session_pin.is_empty()
+            && (self.session_pin.len() < 4
+                || self.session_pin.len() > 12
+                || !self.session_pin.chars().all(|c| c.is_ascii_digit()))
+        {
+            return Err(EasyRemoteError::new(
+                ErrorCode::ConfigInvalid,
+                "session_pin must be 4..=12 ASCII digits (or empty to disable)",
             ));
         }
         if !(5..=600).contains(&self.browser_join_timeout_secs) {

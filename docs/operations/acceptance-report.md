@@ -356,3 +356,30 @@ e2e 已把"点击画布 + 按键 → 桥接 input_events > 0"写成断言，随�
 **仍未做**：中继数据面不校验 `rly1` 令牌，只依赖 32 位 tag 与源地址绑定；
 要校验得改数据报格式（两端同时升级），已记录为待办。
 
+
+### 会话 PIN（2026-11-28 夜，新增）
+
+协议里早就有 `PinRequired / PinSubmit / PinResult`，但主机和客户端都没实现，等于空转。
+现在：
+
+- 主机配置 `session_pin`（4–12 位数字，留空即关闭）在主机侧校验——PIN 的意义是
+  "控制端的人被主机旁的人口头告知了码"，控制面无法验证这件事；
+- **看画面不需要 PIN，只有输入需要**：先确认连对了机器，再输码；
+- 连错 3 次直接结束会话（`End{{reason: too many wrong PIN attempts}}`）；
+- 浏览器端在 HelloAck / PinRequired 后显示输入框，失败显示剩余次数，通过后提示可操作。
+
+实测（Windows 主机，浏览器控制）：
+
+```
+after join pinState = required        pin input visible = 1
+after wrong pin = rejected attempts 2
+after right pin = verified
+```
+
+主机会话报告：`"pin_required": true, "pin_verified": true`。
+该机上 `input_injected=0 / input_failures=5`——这是 SSH 非交互会话没有桌面导致的
+SendInput 失败，与之前采集失败同源，不是 PIN 逻辑问题。
+
+**未做**：`er-control` 还没有 `--pin` 参数（浏览器端已完整）；PIN 仅用于 Web 媒体回退路径，
+UDP 原生路径尚未接入同一门控。
+

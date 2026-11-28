@@ -579,6 +579,7 @@ async fn run_web_session(
     web_config.idle_timeout = duplex_idle_timeout(&config);
     let (input, input_reason) = build_platform_input(config);
     web_config.input_unavailable_reason = input_reason;
+    web_config.session_pin = config.session_pin.clone();
 
     tracing::info!(
         session = %session.id,

@@ -52,6 +52,10 @@ export interface MediaStats {
   codec: string;
   /** Input events this client actually sent (diagnostic; never a guess). */
   inputsSent: number;
+  /** Session PIN gate as reported by the host. */
+  pinState: "none" | "required" | "verified" | "rejected";
+  /** Attempts the host says are left after a rejection. */
+  pinAttemptsLeft: number;
   status: "idle" | "connecting" | "waiting-keyframe" | "streaming" | "error" | "unsupported";
   error: string | null;
 }
@@ -70,6 +74,8 @@ export function emptyStats(): MediaStats {
     bitrateKbps: 0,
     codec: "",
     inputsSent: 0,
+    pinState: "none",
+    pinAttemptsLeft: 0,
     status: "idle",
     error: null,
   };
@@ -319,6 +325,10 @@ export class MediaBridge {
       this.onSignal(frame.payload);
       return;
     }
+    if (frame.kind === KIND_CONTROL) {
+      this.onControl(frame.payload);
+      return;
+    }
     if (frame.kind !== KIND_VIDEO) return;
     const video = parseWsVideoHeader(frame.payload);
     if (!video) return;
@@ -351,6 +361,51 @@ export class MediaBridge {
       this.update({ error: String(err) });
       this.resetDecoder();
     }
+  }
+
+  /** Host-side peer messages that matter to the viewer (PIN gate, end). */
+  private onControl(payload: Uint8Array): void {
+    let message: { type?: string; requires_pin?: boolean; ok?: boolean; attempts_left?: number; reason?: string };
+    try {
+      message = JSON.parse(new TextDecoder().decode(payload)) as typeof message;
+    } catch {
+      return;
+    }
+    switch (message.type) {
+      case "hello_ack":
+        if (message.requires_pin) {
+          this.update({ pinState: "required", pinAttemptsLeft: 3 });
+        }
+        break;
+      case "pin_required":
+        this.update({
+          pinState: "required",
+          pinAttemptsLeft: message.attempts_left ?? 3,
+        });
+        break;
+      case "pin_result":
+        if (message.ok) {
+          this.update({ pinState: "verified" });
+        } else {
+          this.update({
+            pinState: "rejected",
+            pinAttemptsLeft: message.attempts_left ?? 0,
+          });
+        }
+        break;
+      case "end":
+        this.update({ status: "error", error: message.reason ?? "主机结束了会话" });
+        break;
+      default:
+        break;
+    }
+  }
+
+  /** Submit the session PIN to the host. */
+  submitPin(pin: string): void {
+    if (!this.socket || this.socket.readyState !== WebSocket.OPEN) return;
+    const payload = new TextEncoder().encode(JSON.stringify({ type: "pin_submit", pin }));
+    this.socket.send(encodeFrame(KIND_CONTROL, payload));
   }
 
   /**

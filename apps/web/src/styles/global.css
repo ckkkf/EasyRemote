@@ -2722,3 +2722,29 @@ textarea.input {
   font-variant-numeric: tabular-nums;
 }
 
+
+.remote__pin {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  font-size: 13px;
+}
+.remote__pin input {
+  background: #0b0d12;
+  border: 1px solid var(--border, #232838);
+  border-radius: var(--radius-sm);
+  color: inherit;
+  padding: 6px 10px;
+  width: 200px;
+}
+.remote__pin button {
+  border: 1px solid var(--accent, #5b8cff);
+  background: var(--accent-soft, rgba(91, 140, 255, 0.14));
+  color: inherit;
+  border-radius: var(--radius-sm);
+  padding: 6px 14px;
+  cursor: pointer;
+}
+.remote__pin-error { color: var(--danger, #ff7085); }
+.remote__pin-ok { font-size: 12px; color: var(--success, #43d6a0); margin: 0; }
+

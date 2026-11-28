@@ -28,6 +28,7 @@ export function RemoteCanvas({ sessionId, deviceId, deviceToken, active }: Remot
   const bridgeRef = useRef<MediaBridge | null>(null);
   const [stats, setStats] = useState<MediaStats>(emptyStats);
   const [supported] = useState(() => MediaBridge.isSupported());
+  const [pin, setPin] = useState("");
 
   useEffect(() => {
     if (!active || !supported) return undefined;
@@ -197,6 +198,37 @@ export function RemoteCanvas({ sessionId, deviceId, deviceToken, active }: Remot
           </div>
         ) : null}
       </div>
+
+      {stats.pinState === "required" || stats.pinState === "rejected" ? (
+        <form
+          className="remote__pin"
+          onSubmit={(event) => {
+            event.preventDefault();
+            if (pin.trim().length === 0) return;
+            bridgeRef.current?.submitPin(pin.trim());
+            setPin("");
+          }}
+        >
+          <label htmlFor="remote-pin">会话 PIN</label>
+          <input
+            id="remote-pin"
+            inputMode="numeric"
+            autoComplete="off"
+            value={pin}
+            onChange={(event) => setPin(event.target.value)}
+            placeholder="输入主机屏幕上显示的 PIN"
+          />
+          <button type="submit">验证</button>
+          {stats.pinState === "rejected" ? (
+            <span className="remote__pin-error">
+              PIN 不正确，剩余 {stats.pinAttemptsLeft} 次
+            </span>
+          ) : null}
+        </form>
+      ) : null}
+      {stats.pinState === "verified" ? (
+        <p className="remote__pin-ok">PIN 已通过，可以操作远程桌面</p>
+      ) : null}
 
       <footer className="remote__foot">
         <span>已解码 {stats.framesDecoded} 帧</span>

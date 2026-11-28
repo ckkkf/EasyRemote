@@ -52,6 +52,12 @@ pub struct WebHostConfig {
     pub idle_timeout: Option<Duration>,
     /// Why no input backend is attached (None when one is).
     pub input_unavailable_reason: Option<String>,
+    /// Optional PIN the controller must submit before input is injected.
+    ///
+    /// Enforced here rather than on the server: the PIN proves the person at the
+    /// controller was told the code by the person at the host, which the control
+    /// plane cannot verify.
+    pub session_pin: String,
 }
 
 impl WebHostConfig {
@@ -66,6 +72,7 @@ impl WebHostConfig {
             app_version: er_core::version::APP_VERSION.to_string(),
             idle_timeout: Some(DEFAULT_WEB_IDLE_TIMEOUT),
             input_unavailable_reason: None,
+            session_pin: String::new(),
         }
     }
 
@@ -137,6 +144,12 @@ pub struct WebHostReport {
     pub input_events: u64,
     pub input_injected: u64,
     pub input_failures: u64,
+    /// True when the host asked for a PIN before accepting input.
+    pub pin_required: bool,
+    /// True once a correct PIN arrived.
+    pub pin_verified: bool,
+    /// Input events refused because no valid PIN had been submitted yet.
+    pub input_rejected_pin: u64,
     /// Set when events arrived but no backend could inject them.
     pub input_skipped_reason: Option<String>,
     pub capture_source: CaptureSourceKind,
@@ -166,6 +179,10 @@ pub async fn run_web_host<P: EventPoster>(
         session_id: session_id.to_string(),
         ..WebHostReport::default()
     };
+    // PIN gate: set once from configuration, then tracked per session.
+    let pin_required = !config.session_pin.is_empty();
+    let mut pin_verified = false;
+    let mut pin_attempts: u8 = 3;
 
     // --- media thread -------------------------------------------------------
     let stop = Arc::new(AtomicBool::new(false));
@@ -264,16 +281,69 @@ pub async fn run_web_host<P: EventPoster>(
                                 granted: grant_permissions(config.permissions, requested),
                                 displays,
                                 video: config.video_profile(),
-                                requires_pin: false,
+                                requires_pin: pin_required,
                             };
                             if outbound.send(WebHostOutbound::Control(ack)).await.is_err() {
                                 report.closed = Some("media bridge closed".to_string());
                                 break;
                             }
                             report.hello_acked = true;
+                            if pin_required {
+                                report.pin_required = true;
+                                let challenge = PeerMessage::PinRequired {
+                                    attempts_left: pin_attempts,
+                                };
+                                if outbound.send(WebHostOutbound::Control(challenge)).await.is_err() {
+                                    report.closed = Some("media bridge closed".to_string());
+                                    break;
+                                }
+                            }
+                        }
+                        PeerMessage::PinSubmit { pin } => {
+                            if !pin_required {
+                                // Nothing to verify; answering keeps the peer from
+                                // waiting for a result that will never come.
+                                let result = PeerMessage::PinResult { ok: true, attempts_left: 0 };
+                                let _ = outbound.send(WebHostOutbound::Control(result)).await;
+                                continue;
+                            }
+                            if pin_verified {
+                                let result = PeerMessage::PinResult { ok: true, attempts_left: pin_attempts };
+                                let _ = outbound.send(WebHostOutbound::Control(result)).await;
+                                continue;
+                            }
+                            let ok = constant_time_eq(pin.as_bytes(), config.session_pin.as_bytes());
+                            if ok {
+                                pin_verified = true;
+                                report.pin_verified = true;
+                                let result = PeerMessage::PinResult { ok: true, attempts_left: pin_attempts };
+                                if outbound.send(WebHostOutbound::Control(result)).await.is_err() {
+                                    report.closed = Some("media bridge closed".to_string());
+                                    break;
+                                }
+                                tracing::info!("controller supplied the correct session PIN");
+                            } else {
+                                pin_attempts = pin_attempts.saturating_sub(1);
+                                let result = PeerMessage::PinResult { ok: false, attempts_left: pin_attempts };
+                                let _ = outbound.send(WebHostOutbound::Control(result)).await;
+                                tracing::warn!(attempts_left = pin_attempts, "wrong session PIN");
+                                if pin_attempts == 0 {
+                                    let end = PeerMessage::End {
+                                        reason: "too many wrong PIN attempts".to_string(),
+                                    };
+                                    let _ = outbound.send(WebHostOutbound::Control(end)).await;
+                                    report.closed = Some("too many wrong PIN attempts".to_string());
+                                    break;
+                                }
+                            }
                         }
                         PeerMessage::Input { event } => {
                             report.input_events += 1;
+                            if pin_required && !pin_verified {
+                                // Watching is allowed before the PIN; controlling is not.
+                                report.input_rejected_pin += 1;
+                                continue;
+                            }
                             match input.as_mut() {
                                 Some(input) => match input.inject(&event) {
                                     Ok(()) => report.input_injected += 1,
@@ -372,6 +442,18 @@ pub async fn run_web_host<P: EventPoster>(
 }
 
 /// Permissions the host grants: never more than it allows or the peer asked for.
+/// Compare two secrets without leaking the matching prefix length.
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
 pub fn grant_permissions(
     host: SessionPermissions,
     requested: SessionPermissions,
@@ -672,6 +754,115 @@ mod tests {
 
     /// The synthetic source must really produce encoded access units that carry
     /// the fallback header; a placeholder would fail here.
+    #[tokio::test]
+    async fn input_is_refused_until_the_session_pin_is_accepted() {
+        let (poster, _posted) = RecordingPoster::new();
+        let (in_tx, in_rx) = mpsc::channel(8);
+        let (out_tx, out_rx) = mpsc::channel(8);
+        let mut config = web_config();
+        config.session_pin = "4821".to_string();
+        let handle = tokio::spawn(run_web_host(
+            SessionId::generate(),
+            config,
+            in_rx,
+            out_tx,
+            Some(input_session(poster)),
+        ));
+
+        in_tx
+            .send(WebHostInbound::Message(PeerMessage::Hello {
+                protocol_version: 1,
+                device_name: "browser".into(),
+                platform: er_proto::capability::Platform::Web,
+                app_version: "0.1.0".into(),
+                capabilities: er_proto::capability::Capabilities::baseline(
+                    er_proto::capability::Platform::Web,
+                ),
+                requested: er_proto::capability::SessionPermissions::control(),
+            }))
+            .await
+            .expect("hello");
+
+        // Input before the PIN must not reach the poster.
+        in_tx
+            .send(WebHostInbound::Message(PeerMessage::Input {
+                event: er_proto::input::InputEvent::Key {
+                    code: er_proto::input::KeyCode::new(0x04),
+                    pressed: true,
+                    modifiers: 0,
+                },
+            }))
+            .await
+            .expect("blocked input");
+
+        in_tx
+            .send(WebHostInbound::Message(PeerMessage::PinSubmit {
+                pin: "0000".into(),
+            }))
+            .await
+            .expect("wrong pin");
+
+        in_tx
+            .send(WebHostInbound::Message(PeerMessage::PinSubmit {
+                pin: "4821".into(),
+            }))
+            .await
+            .expect("right pin");
+        in_tx
+            .send(WebHostInbound::Message(PeerMessage::Input {
+                event: er_proto::input::InputEvent::Key {
+                    code: er_proto::input::KeyCode::new(0x05),
+                    pressed: true,
+                    modifiers: 0,
+                },
+            }))
+            .await
+            .expect("allowed input");
+
+        in_tx.send(WebHostInbound::Closed("bye".into())).await.expect("close");
+        let _ = drain_until_finish(out_rx).await;
+        let report = handle.await.expect("runtime finishes");
+
+        assert!(report.pin_required, "the host must ask for the PIN");
+        assert!(report.pin_verified, "the correct PIN must be accepted");
+        assert_eq!(report.input_events, 2);
+        assert_eq!(report.input_rejected_pin, 1, "input before the PIN is refused");
+        assert_eq!(report.input_injected, 1, "only the unlocked event is injected");
+    }
+
+    #[tokio::test]
+    async fn a_wrong_pin_three_times_ends_the_session() {
+        let (poster, _posted) = RecordingPoster::new();
+        let (in_tx, in_rx) = mpsc::channel(8);
+        let (out_tx, out_rx) = mpsc::channel(8);
+        let mut config = web_config();
+        config.session_pin = "1357".to_string();
+        let handle = tokio::spawn(run_web_host(
+            SessionId::generate(),
+            config,
+            in_rx,
+            out_tx,
+            Some(input_session(poster)),
+        ));
+        for _ in 0..3 {
+            in_tx
+                .send(WebHostInbound::Message(PeerMessage::PinSubmit {
+                    pin: "9999".into(),
+                }))
+                .await
+                .expect("wrong pin");
+        }
+        let _ = drain_until_finish(out_rx).await;
+        let report = handle.await.expect("runtime finishes");
+        assert!(!report.pin_verified);
+        assert_eq!(report.input_injected, 0);
+        assert!(
+            report.closed.as_deref().unwrap_or("").contains("PIN"),
+            "the session must end with a PIN reason: {:?}",
+            report.closed
+        );
+    }
+
     #[tokio::test]
     async fn synthetic_capture_produces_headed_annexb_frames() {
         let (in_tx, in_rx) = mpsc::channel(8);
