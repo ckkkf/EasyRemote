@@ -31,8 +31,22 @@ pub const MEDIA_HEADER_LEN: usize = 20;
 pub const MAX_DATAGRAM: usize = 1200;
 /// Maximum fragments per access unit.
 pub const MAX_FRAGMENTS: u16 = 4096;
-/// Reassembly timeout for an access unit.
+/// Floor for the reassembly budget of an access unit.
 pub const REASSEMBLY_TIMEOUT_MS: u64 = 250;
+/// Additional reassembly budget per fragment.
+///
+/// The fixed 250 ms floor fits a P-frame, but a keyframe at screen resolution
+/// is two orders of magnitude larger: 1646x926 at ~2 Mbit/s is routinely
+/// 100-250 fragments and takes several hundred milliseconds to arrive. A flat
+/// timeout therefore expires exactly the access units a decoder cannot live
+/// without while small P-frames reassemble fine - the receiver reports frames
+/// but zero keyframes. The budget grows with the fragment count instead.
+pub const REASSEMBLY_PER_FRAGMENT_MS: u64 = 20;
+
+/// How long a partially received access unit may wait for its fragments.
+pub fn reassembly_budget_ms(fragment_count: u16) -> u64 {
+    REASSEMBLY_TIMEOUT_MS.max(fragment_count as u64 * REASSEMBLY_PER_FRAGMENT_MS)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -244,11 +258,12 @@ impl FrameAssembler {
         None
     }
 
-    /// Drop frames that are older than the reassembly timeout.
+    /// Drop frames that are older than their reassembly budget.
     pub fn expire(&mut self, now_ms: u64) -> usize {
         let before = self.frames.len();
-        let timeout = REASSEMBLY_TIMEOUT_MS;
-        self.frames.retain(|_, f| now_ms.saturating_sub(f.first_seen_ms) <= timeout);
+        self.frames.retain(|_, f| {
+            now_ms.saturating_sub(f.first_seen_ms) <= reassembly_budget_ms(f.expected)
+        });
         let expired = before - self.frames.len();
         self.dropped += expired as u64;
         expired
@@ -382,6 +397,42 @@ mod tests {
         assert_eq!(assembler.expire(10 + REASSEMBLY_TIMEOUT_MS + 1), 1);
         assert_eq!(assembler.dropped(), 1);
         assert_eq!(assembler.pending(), 0);
+    }
+
+    /// A keyframe-sized access unit must not be dropped while its fragments are
+    /// still arriving: that is how a receiver ends up with frames but no IDR.
+    #[test]
+    fn large_access_units_get_a_longer_reassembly_budget() {
+        let data = vec![7u8; 60 * 1000]; // 60 fragments
+        let fragments = fragment_frame(11, &data, 1000, 0, 1, MediaKind::Video);
+        assert_eq!(fragments.len(), 60);
+        let mut assembler = FrameAssembler::new();
+        let (first_header, first_payload) = &fragments[0];
+        assert!(assembler.push(first_header, first_payload, 0, true).is_none());
+
+        // 300 ms: past the flat floor, inside the per-fragment budget.
+        assert_eq!(assembler.expire(300), 0);
+        assert_eq!(assembler.pending(), 1);
+        for (header, payload) in &fragments[1..] {
+            if let Some(frame) = assembler.push(header, payload, 300, false) {
+                assert_eq!(frame.data.len(), data.len());
+                assert!(frame.keyframe, "the keyframe flag is kept");
+                return;
+            }
+        }
+        panic!("the frame never completed");
+    }
+
+    #[test]
+    fn a_stalled_large_frame_still_expires() {
+        let data = vec![0u8; 20 * 1000]; // 20 fragments -> 400 ms budget
+        let fragments = fragment_frame(12, &data, 1000, 0, 1, MediaKind::Video);
+        let mut assembler = FrameAssembler::new();
+        let (header, payload) = &fragments[0];
+        assembler.push(header, payload, 0, true);
+        let budget = reassembly_budget_ms(fragments.len() as u16);
+        assert_eq!(budget, (fragments.len() as u64) * REASSEMBLY_PER_FRAGMENT_MS);
+        assert_eq!(assembler.expire(budget + 1), 1);
     }
 
     #[test]

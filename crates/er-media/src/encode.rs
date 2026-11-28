@@ -22,7 +22,7 @@
 //! than [MAX_PENDING_FRAMES] are in flight and reports ER-5005 instead of
 //! buffering unbounded memory.
 
-use crate::annexb::{AccessUnit, AccessUnitAssembler, AnnexBScanner};
+use crate::annexb::{AccessUnit, AccessUnitAssembler, AnnexBScanner, ParameterSets};
 use crate::backends::ProbeReport;
 use crate::error::Stage;
 use crate::frame::{EncodedFrame, PixelFormat, VideoFrame};
@@ -202,6 +202,14 @@ pub trait Encoder: Send {
     /// Change the target bitrate. Returns the frames flushed from the previous
     /// encoder instance (the implementation restarts ffmpeg).
     fn set_bitrate(&mut self, bitrate_kbps: u32) -> Result<Vec<EncodedFrame>>;
+    /// Force the next encoded picture to be an IDR that carries SPS/PPS.
+    ///
+    /// Called when a controller joins or its decoder was reset and asks for a
+    /// keyframe. Encoders that cannot be asked return no frames; the caller then
+    /// waits for the natural GOP boundary.
+    fn force_keyframe(&mut self) -> Result<Vec<EncodedFrame>> {
+        Ok(Vec::new())
+    }
     fn config(&self) -> &EncoderConfig;
     fn metrics(&self) -> EncoderMetricsSnapshot;
 }
@@ -221,6 +229,8 @@ pub struct FfmpegEncoder {
     rx: Receiver<Vec<u8>>,
     reader: Option<JoinHandle<()>>,
     assembler: AccessUnitAssembler,
+    /// Most recent SPS/PPS, repeated in front of every IDR.
+    params: ParameterSets,
     pending: VecDeque<SubmittedFrame>,
     ready: VecDeque<EncodedFrame>,
     metrics: EncoderMetrics,
@@ -252,6 +262,7 @@ impl FfmpegEncoder {
             rx,
             reader: Some(reader),
             assembler: AccessUnitAssembler::new(),
+            params: ParameterSets::new(),
             pending: VecDeque::new(),
             ready: VecDeque::new(),
             last_pts_us: 0,
@@ -347,7 +358,16 @@ impl FfmpegEncoder {
         command
     }
 
-    fn finish_access_unit(&mut self, unit: AccessUnit) -> EncodedFrame {
+    fn finish_access_unit(&mut self, mut unit: AccessUnit) -> EncodedFrame {
+        // Make every keyframe self-contained: a receiver that joins at this IDR
+        // must be able to start decoding, and a hardware encoder may have sent
+        // SPS/PPS only once (or in a unit of their own).
+        if unit.keyframe && self.params.ensure_present(&mut unit) {
+            tracing::debug!(
+                nal_types = ?unit.nal_types,
+                "repeated SPS/PPS in front of an IDR"
+            );
+        }
         let submitted = self.pending.pop_front();
         let pts_us = submitted
             .as_ref()
@@ -372,6 +392,11 @@ impl FfmpegEncoder {
         loop {
             match self.rx.try_recv() {
                 Ok(nal) => {
+                    // Observe at NAL level, not per access unit: the assembler
+                    // drops a parameter-set-only unit (no picture), and some
+                    // encoders - VideoToolbox, for one - emit SPS/PPS that way.
+                    // Learning them here is what makes every IDR self-contained.
+                    self.params.observe(&nal);
                     if let Some(unit) = self.assembler.push(&nal) {
                         frames.push(self.finish_access_unit(unit));
                     }
@@ -387,6 +412,7 @@ impl FfmpegEncoder {
     fn wait_for_output(&mut self) -> Result<()> {
         match self.rx.recv_timeout(Duration::from_millis(200)) {
             Ok(nal) => {
+                self.params.observe(&nal);
                 if let Some(unit) = self.assembler.push(&nal) {
                     let frame = self.finish_access_unit(unit);
                     self.ready.push_back(frame);
@@ -498,6 +524,7 @@ impl Encoder for FfmpegEncoder {
         loop {
             match self.rx.recv_timeout(Duration::from_millis(200)) {
                 Ok(nal) => {
+                    self.params.observe(&nal);
                     if let Some(unit) = self.assembler.push(&nal) {
                         frames.push(self.finish_access_unit(unit));
                     }
@@ -557,11 +584,46 @@ impl Encoder for FfmpegEncoder {
         self.rx = rx;
         self.reader = Some(reader);
         self.assembler.reset();
+        self.params.clear();
         self.pending.clear();
         self.flushed = false;
         self.metrics.record_restart();
         tracing::info!(bitrate_kbps, "encoder restarted with a new bitrate");
         Ok(tail)
+    }
+
+    /// Restart the child so the next stream begins with a self-contained IDR.
+    ///
+    /// ffmpeg has no runtime control channel over a pipe: neither x264 nor
+    /// VideoToolbox can be asked for an IDR mid-stream from the writing side.
+    /// A fresh session is the only way to guarantee one. The partial access
+    /// unit in flight is discarded on purpose - the receiver keeps showing the
+    /// last decoded picture until the new IDR arrives, which is exactly what a
+    /// keyframe request is for.
+    fn force_keyframe(&mut self) -> Result<Vec<EncodedFrame>> {
+        if self.flushed {
+            return Err(EasyRemoteError::new(
+                ErrorCode::MediaEncoderFailed,
+                "encoder was already flushed",
+            ));
+        }
+        self.stdin = None;
+        self.process.kill();
+        if let Some(reader) = self.reader.take() {
+            let _ = reader.join();
+        }
+        let (process, stdin, rx, reader) = Self::start(&self.ffmpeg, &self.cfg)?;
+        self.process = process;
+        self.stdin = Some(stdin);
+        self.rx = rx;
+        self.reader = Some(reader);
+        self.assembler.reset();
+        self.params.clear();
+        self.pending.clear();
+        self.ready.clear();
+        self.metrics.record_restart();
+        tracing::info!("encoder restarted to force an IDR for a keyframe request");
+        Ok(Vec::new())
     }
 
     fn config(&self) -> &EncoderConfig {

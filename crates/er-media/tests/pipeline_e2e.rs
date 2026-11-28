@@ -6,6 +6,7 @@
 //! codec.
 
 use er_core::error::ErrorCode;
+use er_media::annexb::{nal_type, serialize_nals, split_annexb};
 use er_media::audio::{
     AudioConfig, AudioDecoder, AudioEncoder, FfmpegAudioDecoder, FfmpegAudioEncoder,
 };
@@ -109,6 +110,143 @@ fn synthetic_30_frames_encode_decode_roundtrip() {
         elapsed < Duration::from_secs(30),
         "roundtrip took {elapsed:?}"
     );
+}
+
+/// The protocol contract a receiver depends on: every IDR must be decodeable on
+/// its own, so SPS and PPS have to precede the IDR slice in the same access unit.
+/// x264 can be told to repeat them, hardware encoders often do not; the encoder
+/// wrapper caches the pair and rewrites the access unit either way.
+#[test]
+fn every_idr_carries_sps_and_pps() {
+    let cfg = EncoderConfig {
+        gop: 5,
+        ..software_encoder_config()
+    };
+    let (encoded, _) = encode_frames(cfg, 16);
+    let keyframes: Vec<&EncodedFrame> = encoded.iter().filter(|frame| frame.keyframe).collect();
+    assert!(
+        keyframes.len() >= 3,
+        "only {} keyframes in 16 frames at gop=5",
+        keyframes.len()
+    );
+    for (index, frame) in keyframes.iter().enumerate() {
+        let types: Vec<u8> = split_annexb(&frame.data)
+            .iter()
+            .map(|nal| nal_type(nal))
+            .collect();
+        let sps = types.iter().position(|kind| *kind == 7);
+        let pps = types.iter().position(|kind| *kind == 8);
+        let idr = types
+            .iter()
+            .position(|kind| *kind == 5)
+            .unwrap_or_else(|| panic!("keyframe #{index} has no IDR slice: {types:?}"));
+        let sps = sps.unwrap_or_else(|| panic!("keyframe #{index} has no SPS: {types:?}"));
+        let pps = pps.unwrap_or_else(|| panic!("keyframe #{index} has no PPS: {types:?}"));
+        assert!(
+            sps < idr && pps < idr,
+            "keyframe #{index} must carry SPS/PPS before the IDR: {types:?}"
+        );
+    }
+}
+
+/// A controller that joins while the host is mid-GOP receives P-frames only.
+/// The decoder must not feed ffmpeg without a keyframe, and it must recover the
+/// moment a self-contained IDR arrives - that is what the host sends in answer
+/// to a RequestKeyframe.
+#[test]
+fn decoder_joins_mid_gop_and_recovers_on_the_next_idr() {
+    let cfg = EncoderConfig {
+        gop: 5,
+        ..software_encoder_config()
+    };
+    let (encoded, _) = encode_frames(cfg, 16);
+    let second_key = encoded
+        .iter()
+        .enumerate()
+        .find(|(index, frame)| *index > 0 && frame.keyframe)
+        .map(|(index, _)| index)
+        .expect("a second keyframe in the stream");
+    assert!(second_key >= 2, "the stream needs a GOP before the join");
+
+    let mut decoder = FfmpegDecoder::new(DecoderConfig::default()).expect("decoder");
+    // Everything from just after the first IDR: no SPS/PPS, no reference frame.
+    for chunk in &encoded[1..second_key] {
+        let pictures = decoder.push_data(&chunk.data).expect("push");
+        assert!(
+            pictures.is_empty(),
+            "a P-frame must not decode before a keyframe"
+        );
+    }
+    assert!(decoder.awaiting_keyframe());
+    assert_eq!(
+        decoder.skipped_before_keyframe(),
+        (second_key - 1) as u64,
+        "every pre-keyframe picture is counted as dropped"
+    );
+
+    // The host answers the keyframe request: from here on the stream is fed to
+    // ffmpeg again. flush() is the deterministic drain point - ffmpeg holds the
+    // tail of a pipe-fed stream until EOF, so counting pictures before it would
+    // measure the demuxer, not this decoder.
+    let mut frames = decoder.push_data(&encoded[second_key].data).expect("push idr");
+    assert!(!decoder.awaiting_keyframe());
+    for chunk in &encoded[second_key + 1..] {
+        frames.extend(decoder.push_data(&chunk.data).expect("push after idr"));
+    }
+    frames.extend(decoder.flush().expect("flush"));
+    assert!(
+        !frames.is_empty(),
+        "the injected IDR did not decode: recovery never happened"
+    );
+    assert_eq!((frames[0].width, frames[0].height), (WIDTH, HEIGHT));
+    assert!(
+        frames.len() >= encoded.len() - second_key - 1,
+        "decoded {} pictures, expected at least {}",
+        frames.len(),
+        encoded.len() - second_key - 1
+    );
+}
+
+/// A keyframe whose SPS/PPS were lost must still decode: the decoder caches the
+/// pair and replays it in front of the keyframe before ffmpeg sees it.
+#[test]
+fn decoder_replays_cached_parameter_sets_for_a_keyframe_that_lost_them() {
+    let cfg = EncoderConfig {
+        gop: 4,
+        ..software_encoder_config()
+    };
+    let (encoded, _) = encode_frames(cfg, 9);
+    let second_key = encoded
+        .iter()
+        .enumerate()
+        .find(|(index, frame)| *index > 0 && frame.keyframe)
+        .map(|(index, _)| index)
+        .expect("second keyframe");
+
+    let mut decoder = FfmpegDecoder::new(DecoderConfig::default()).expect("decoder");
+    for chunk in &encoded[..second_key] {
+        decoder.push_data(&chunk.data).expect("push");
+    }
+
+    // Strip SPS/PPS from the keyframe, as a lossy hop or a non-repeating encoder
+    // would leave it.
+    let nals: Vec<Vec<u8>> = split_annexb(&encoded[second_key].data)
+        .into_iter()
+        .filter(|nal| !matches!(nal_type(nal), 7 | 8))
+        .collect();
+    let stripped = serialize_nals(&nals);
+    assert!(!nals.iter().any(|nal| matches!(nal_type(nal), 7 | 8)));
+
+    let mut frames = decoder.push_data(&stripped).expect("push stripped idr");
+    for chunk in &encoded[second_key + 1..] {
+        frames.extend(decoder.push_data(&chunk.data).expect("push"));
+    }
+    frames.extend(decoder.flush().expect("flush"));
+    assert!(
+        !frames.is_empty(),
+        "the cached SPS/PPS were not replayed in front of the keyframe"
+    );
+    assert_eq!((frames[0].width, frames[0].height), (WIDTH, HEIGHT));
 }
 
 #[test]

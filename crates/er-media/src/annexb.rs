@@ -295,6 +295,149 @@ fn nal_starts_new_access_unit(unit_type: u8, nal: &[u8]) -> bool {
     matches!(unit_type, 6 | 7 | 8 | 9 | 13..=18)
 }
 
+/// NAL types present in a complete Annex-B buffer, start codes included.
+///
+/// Unlike the incremental scanner, this carries no state between calls, so it
+/// sees the last NAL of a chunk too. Access-unit decisions ("does this chunk
+/// carry an IDR?") must not depend on the next chunk having arrived yet.
+pub fn nal_types_in(data: &[u8]) -> Vec<u8> {
+    let mut types = Vec::new();
+    let mut index = 0;
+    while index + 3 < data.len() {
+        if data[index] == 0 && data[index + 1] == 0 {
+            let (nal_index, advanced) = if data[index + 2] == 1 {
+                (index + 3, 3)
+            } else if data[index + 2] == 0 && data[index + 3] == 1 {
+                (index + 4, 4)
+            } else {
+                index += 1;
+                continue;
+            };
+            if let Some(byte) = data.get(nal_index) {
+                types.push(byte & 0x1f);
+            }
+            index += advanced;
+            continue;
+        }
+        index += 1;
+    }
+    types
+}
+
+/// Whether a buffer contains a NAL unit of the requested type.
+pub fn contains_nal_type(data: &[u8], wanted: u8) -> bool {
+    nal_types_in(data).contains(&wanted)
+}
+
+/// Serialise NAL units as an Annex-B buffer with 4-byte start codes.
+pub fn serialize_nals(nals: &[Vec<u8>]) -> Vec<u8> {
+    let mut data = Vec::with_capacity(nals.iter().map(|nal| nal.len() + 4).sum());
+    for nal in nals {
+        data.extend_from_slice(&START_CODE);
+        data.extend_from_slice(nal);
+    }
+    data
+}
+
+/// The most recent SPS/PPS pair seen on a stream.
+///
+/// H.264 decoders cannot start without the parameter sets, and they are only
+/// guaranteed to be present on the keyframe that begins the stream. ffmpeg
+/// repeats them in front of every IDR only when the encoder is asked to
+/// (`repeat-headers` for x264); hardware encoders may emit them once. Caching
+/// the pair here serves both ends of the pipe:
+///
+/// * the encoder prepends it to every IDR, so a receiver that joins at any
+///   keyframe is self-contained;
+/// * the decoder frames a keyframe whose SPS/PPS were lost in transit, and can
+///   tell "no parameter sets yet" apart from "no picture yet".
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct ParameterSets {
+    sps: Option<Vec<u8>>,
+    pps: Option<Vec<u8>>,
+}
+
+impl ParameterSets {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Record a NAL if it is an SPS or a PPS.
+    pub fn observe(&mut self, nal: &[u8]) {
+        match nal_type(nal) {
+            nal_type::SPS => self.sps = Some(nal.to_vec()),
+            nal_type::PPS => self.pps = Some(nal.to_vec()),
+            _ => {}
+        }
+    }
+
+    pub fn is_complete(&self) -> bool {
+        self.sps.is_some() && self.pps.is_some()
+    }
+
+    pub fn sps(&self) -> Option<&[u8]> {
+        self.sps.as_deref()
+    }
+
+    pub fn pps(&self) -> Option<&[u8]> {
+        self.pps.as_deref()
+    }
+
+    pub fn clear(&mut self) {
+        self.sps = None;
+        self.pps = None;
+    }
+
+    /// Annex-B bytes for a keyframe: SPS then PPS, skipping the one already
+    /// present in the unit.
+    pub fn prefix_for(&self, has_sps: bool, has_pps: bool) -> Option<Vec<u8>> {
+        let mut out = Vec::new();
+        if !has_sps {
+            let sps = self.sps.as_ref()?;
+            out.extend_from_slice(&START_CODE);
+            out.extend_from_slice(sps);
+        }
+        if !has_pps {
+            let pps = self.pps.as_ref()?;
+            out.extend_from_slice(&START_CODE);
+            out.extend_from_slice(pps);
+        }
+        if out.is_empty() {
+            None
+        } else {
+            Some(out)
+        }
+    }
+
+    /// Add the cached parameter sets in front of an access unit that lacks them.
+    ///
+    /// Returns true when the unit was rewritten. The caller decides whether the
+    /// unit is a keyframe; this only touches the bytes and the NAL type list.
+    pub fn ensure_present(&self, unit: &mut AccessUnit) -> bool {
+        let has_sps = unit.nal_types.contains(&nal_type::SPS);
+        let has_pps = unit.nal_types.contains(&nal_type::PPS);
+        if has_sps && has_pps {
+            return false;
+        }
+        let Some(prefix) = self.prefix_for(has_sps, has_pps) else {
+            return false;
+        };
+        let mut data = prefix;
+        data.extend_from_slice(&unit.data);
+        unit.data = data;
+        let mut types = Vec::with_capacity(unit.nal_types.len() + 2);
+        if !has_sps {
+            types.push(nal_type::SPS);
+        }
+        if !has_pps {
+            types.push(nal_type::PPS);
+        }
+        types.extend(unit.nal_types.iter().copied());
+        unit.nal_types = types;
+        true
+    }
+}
+
 /// Split a complete Annex-B buffer into NAL units (testing / tooling helper).
 pub fn split_annexb(data: &[u8]) -> Vec<Vec<u8>> {
     let mut scanner = AnnexBScanner::new();
@@ -417,6 +560,70 @@ mod tests {
             "buffer grew to {}",
             scanner.buf.len()
         );
+    }
+
+    fn keyframe_unit() -> AccessUnit {
+        let mut assembler = AccessUnitAssembler::new();
+        assembler.push(&[0x65, 0x80, 0x01]);
+        assembler
+            .push(&[0x41, 0x80])
+            .expect("the next picture completes the IDR")
+    }
+
+    #[test]
+    fn parameter_sets_are_prepended_to_a_keyframe_that_lacks_them() {
+        let mut sets = ParameterSets::new();
+        sets.observe(&[0x67, 0x64, 0x00, 0x1f]);
+        sets.observe(&[0x68, 0xeb, 0xe3]);
+        assert!(sets.is_complete());
+
+        let mut unit = keyframe_unit();
+        assert!(sets.ensure_present(&mut unit));
+        assert_eq!(unit.nal_types, vec![7, 8, 5]);
+        assert_eq!(
+            unit.data,
+            vec![
+                0, 0, 0, 1, 0x67, 0x64, 0x00, 0x1f, // SPS
+                0, 0, 0, 1, 0x68, 0xeb, 0xe3, // PPS
+                0, 0, 0, 1, 0x65, 0x80, 0x01, // IDR
+            ]
+        );
+        // A second call is a no-op.
+        assert!(!sets.ensure_present(&mut unit));
+        assert_eq!(unit.nal_types, vec![7, 8, 5]);
+    }
+
+    #[test]
+    fn only_the_missing_parameter_set_is_inserted() {
+        let mut sets = ParameterSets::new();
+        sets.observe(&[0x67, 0x11]);
+        sets.observe(&[0x68, 0x22]);
+        let mut unit = keyframe_unit();
+        // Pretend the SPS survived and only the PPS was lost.
+        unit.data = vec![0, 0, 0, 1, 0x67, 0x11, 0, 0, 0, 1, 0x65, 0x80];
+        unit.nal_types = vec![7, 5];
+        assert!(sets.ensure_present(&mut unit));
+        // Only the PPS was missing, so only the PPS is inserted.
+        assert_eq!(unit.nal_types, vec![8, 7, 5]);
+        assert_eq!(&unit.data[..9], &[0, 0, 0, 1, 0x68, 0x22, 0, 0, 0]);
+    }
+
+    #[test]
+    fn an_incomplete_cache_never_rewrites_a_unit() {
+        let mut sets = ParameterSets::new();
+        sets.observe(&[0x67, 0x11]); // SPS only
+        let mut unit = keyframe_unit();
+        let before = unit.clone();
+        assert!(!sets.ensure_present(&mut unit));
+        assert_eq!(unit, before);
+        assert!(!ParameterSets::default().is_complete());
+    }
+
+    #[test]
+    fn parameter_sets_round_trip_through_annexb_serialisation() {
+        let nals = vec![vec![0x67, 0x01], vec![0x68, 0x02]];
+        let serialised = serialize_nals(&nals);
+        assert_eq!(split_annexb(&serialised), nals);
     }
 
     #[test]

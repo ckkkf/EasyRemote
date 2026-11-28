@@ -24,15 +24,25 @@
 //! new SPS announces a different resolution. Both paths are exercised by the
 //! integration tests.
 //!
+//! ## Joining mid-stream
+//!
+//! A controller may start receiving in the middle of a GOP (the host was
+//! already encoding) or its ffmpeg child may have been restarted. Until the
+//! first IDR arrives, pictures cannot be decoded: there is no SPS to describe
+//! the geometry and no reference frame. The decoder therefore stages the
+//! incoming NAL units, caches any SPS/PPS it sees, and only starts feeding
+//! ffmpeg once it has a keyframe plus a complete parameter-set pair. Everything
+//! before that is dropped and counted in `skipped_before_keyframe`; the caller
+//! asks the host for a fresh IDR (`PeerMessage::RequestKeyframe`) instead of
+//! waiting for the natural GOP boundary, which can be seconds away.
+//!
 //! ## Limits
 //!
-//! * the stream must begin with SPS/PPS (a keyframe); mid-GOP joins cannot be
-//!   framed without the parameter sets;
 //! * only H.264 is supported as input;
 //! * NV12 output is supported, but BGRA is the default because it matches the
 //!   capture and encoder formats.
 
-use crate::annexb::{nal_type, AnnexBScanner};
+use crate::annexb::{nal_type, AnnexBScanner, ParameterSets};
 use crate::error::Stage;
 use crate::frame::{PixelFormat, VideoFrame};
 use crate::h264::parse_sps;
@@ -251,6 +261,12 @@ pub struct FfmpegDecoder {
     reader: Option<JoinHandle<()>>,
     scanner: AnnexBScanner,
     dims: Option<(u32, u32)>,
+    /// SPS/PPS seen so far, replayed in front of a keyframe that lost them.
+    params: ParameterSets,
+    /// True once a keyframe with complete parameter sets was fed to ffmpeg.
+    synced: bool,
+    /// Pictures dropped because no keyframe had arrived yet.
+    skipped_before_keyframe: u64,
     metrics: EncoderMetrics,
     flushed: bool,
 }
@@ -284,8 +300,21 @@ impl FfmpegDecoder {
             reader: Some(started.reader),
             scanner: AnnexBScanner::new(),
             dims: None,
+            params: ParameterSets::new(),
+            synced: false,
+            skipped_before_keyframe: 0,
             flushed: false,
         })
+    }
+
+    /// True while the decoder waits for a keyframe (start, or after a reset).
+    pub fn awaiting_keyframe(&self) -> bool {
+        !self.synced
+    }
+
+    /// Pictures dropped because they arrived before the first keyframe.
+    pub fn skipped_before_keyframe(&self) -> u64 {
+        self.skipped_before_keyframe
     }
 
     fn start(ffmpeg: &Path, cfg: &DecoderConfig) -> Result<StartedDecoder> {
@@ -360,9 +389,9 @@ impl FfmpegDecoder {
     }
 
     /// Keep the reader's geometry in sync with the stream.
-    fn apply_stream_headers(&mut self, data: &[u8]) -> Result<()> {
-        for nal in self.scanner.push(data) {
-            if nal_type(&nal) != crate::annexb::nal_type::SPS {
+    fn apply_stream_headers(&mut self, nals: &[Vec<u8>]) -> Result<()> {
+        for nal in nals {
+            if nal_type(nal) != crate::annexb::nal_type::SPS {
                 continue;
             }
             let info = match parse_sps(&nal) {
@@ -383,6 +412,8 @@ impl FfmpegDecoder {
                     "resolution change detected, restarting the decoder"
                 );
                 self.restart()?;
+                // The new stream starts a new GOP: wait for its keyframe.
+                self.params.clear();
             }
             self.dims = Some(announced);
             self.shared.set_dims(info.width, info.height);
@@ -420,6 +451,8 @@ impl FfmpegDecoder {
         self.shared = started.shared;
         self.scanner.reset();
         self.dims = None;
+        self.params.clear();
+        self.synced = false;
         self.flushed = false;
         self.metrics.record_restart();
         Ok(())
@@ -485,9 +518,51 @@ impl Decoder for FfmpegDecoder {
         if data.is_empty() {
             return Ok(Vec::new());
         }
-        self.apply_stream_headers(data)?;
+        let scanned = self.scanner.push(data);
+        self.apply_stream_headers(&scanned)?;
+        // The incremental scanner withholds the last NAL of a chunk until the
+        // next one arrives, so it cannot answer "is there an IDR here?" on its
+        // own. The stateless scan does, and it also sees parameter sets that
+        // arrived in a chunk of their own.
+        for nal in &scanned {
+            self.params.observe(nal);
+        }
+        let has_idr = crate::annexb::contains_nal_type(data, crate::annexb::nal_type::IDR_SLICE);
+        if !self.synced {
+            // Nothing can be decoded before a keyframe that carries the
+            // parameter sets: ffmpeg would either wait forever or fail. Drop the
+            // picture and let the caller request an IDR.
+            if !has_idr || !self.params.is_complete() {
+                self.skipped_before_keyframe += 1;
+                tracing::debug!(
+                    has_idr,
+                    parameter_sets = self.params.is_complete(),
+                    "decoder is waiting for a keyframe; dropping an access unit"
+                );
+                return Ok(Vec::new());
+            }
+            self.synced = true;
+        }
+
+        // A keyframe whose SPS/PPS were lost (or never repeated by the encoder)
+        // is made self-contained from the cache before ffmpeg sees it.
+        let payload = if has_idr {
+            let has_sps = crate::annexb::contains_nal_type(data, crate::annexb::nal_type::SPS);
+            let has_pps = crate::annexb::contains_nal_type(data, crate::annexb::nal_type::PPS);
+            match self.params.prefix_for(has_sps, has_pps) {
+                Some(prefix) => {
+                    let mut buf = prefix;
+                    buf.extend_from_slice(data);
+                    tracing::debug!("replayed cached SPS/PPS in front of a keyframe");
+                    std::borrow::Cow::Owned(buf)
+                }
+                None => std::borrow::Cow::Borrowed(data),
+            }
+        } else {
+            std::borrow::Cow::Borrowed(data)
+        };
         let write_result = match self.stdin.as_mut() {
-            Some(stdin) => stdin.write_all(data),
+            Some(stdin) => stdin.write_all(&payload),
             None => {
                 return Err(EasyRemoteError::new(
                     ErrorCode::MediaDecoderFailed,
@@ -500,7 +575,7 @@ impl Decoder for FfmpegDecoder {
                 .process
                 .pipe_error(&format!("rejected input ({})", err.kind())));
         }
-        self.metrics.record_input(data.len() as u64);
+        self.metrics.record_input(payload.len() as u64);
         Ok(self.drain())
     }
 
