@@ -222,6 +222,26 @@ impl std::fmt::Debug for ChildProcess {
 mod tests {
     use super::*;
 
+    /// A shell invocation with the platform's own interpreter.
+    ///
+    /// The scripts below only use syntax both shells accept (echo, a redirect to
+    /// stderr, a non-zero exit code), so the same assertions run on Windows and
+    /// on Unix instead of silently skipping one platform.
+    fn shell(script: &str) -> Command {
+        #[cfg(windows)]
+        {
+            let mut command = Command::new("cmd");
+            command.arg("/C").arg(script);
+            command
+        }
+        #[cfg(not(windows))]
+        {
+            let mut command = Command::new("/bin/sh");
+            command.arg("-c").arg(script);
+            command
+        }
+    }
+
     #[test]
     fn stderr_tail_is_bounded() {
         let mut tail = StderrTail::default();
@@ -254,10 +274,11 @@ mod tests {
 
     #[test]
     fn stderr_is_drained_and_classified() {
-        let mut command = Command::new("/bin/sh");
-        command
-            .arg("-c")
-            .arg("echo 'Unknown encoder h264_magic' >&2; exit 3");
+        // cmd joins commands with &, sh with ; (where & would background them).
+        #[cfg(windows)]
+        let command = shell("echo Unknown encoder h264_magic 1>&2 & exit 3");
+        #[cfg(not(windows))]
+        let command = shell("echo Unknown encoder h264_magic >&2; exit 3");
         let mut process = ChildProcess::spawn(command, Stage::VideoEncoder, None).unwrap();
         let status = process.wait().unwrap();
         assert_eq!(status.code(), Some(3));
@@ -270,8 +291,10 @@ mod tests {
 
     #[test]
     fn ensure_running_detects_immediate_exit() {
-        let mut command = Command::new("/bin/sh");
-        command.arg("-c").arg("echo 'boom' >&2; exit 1");
+        #[cfg(windows)]
+        let command = shell("echo boom 1>&2 & exit 1");
+        #[cfg(not(windows))]
+        let command = shell("echo boom >&2; exit 1");
         let mut process = ChildProcess::spawn(command, Stage::Capture, None).unwrap();
         let err = process
             .ensure_running(Duration::from_millis(500))
@@ -281,8 +304,11 @@ mod tests {
 
     #[test]
     fn ensure_running_returns_for_live_process() {
-        let mut command = Command::new("/bin/sh");
-        command.arg("-c").arg("sleep 1");
+        // A child that stays alive for longer than the grace period.
+        #[cfg(windows)]
+        let command = shell("ping -n 3 127.0.0.1 >NUL");
+        #[cfg(not(windows))]
+        let command = shell("sleep 1");
         let mut process = ChildProcess::spawn(command, Stage::Capture, None).unwrap();
         process.ensure_running(Duration::from_millis(60)).unwrap();
     }
@@ -291,10 +317,11 @@ mod tests {
     fn stderr_hook_sees_lines() {
         let seen = Arc::new(Mutex::new(Vec::new()));
         let seen_clone = Arc::clone(&seen);
-        let mut command = Command::new("/bin/sh");
-        command
-            .arg("-c")
-            .arg("echo pts_time:0.5 >&2; echo pts_time:1.5 >&2");
+        // Two lines from one child: the hook must see both, in order.
+        #[cfg(windows)]
+        let command = shell("echo pts_time:0.5 1>&2 & echo pts_time:1.5 1>&2");
+        #[cfg(not(windows))]
+        let command = shell("echo pts_time:0.5 >&2; echo pts_time:1.5 >&2");
         let mut process = ChildProcess::spawn(
             command,
             Stage::VideoDecoder,

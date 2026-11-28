@@ -577,6 +577,7 @@ mod tests {
 
     #[cfg(target_os = "windows")]
     #[test]
+    #[ignore = "writes the real Windows clipboard; the clipboard is session scoped, so run it from an interactive session with --ignored"]
     fn real_clipboard_roundtrips_through_powershell() {
         let backend = WindowsClipboardBackend::new();
         let payload = "easyremote-windows-clipboard-测试";
