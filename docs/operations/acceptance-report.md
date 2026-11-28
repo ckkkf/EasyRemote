@@ -269,3 +269,34 @@ ssh -f -N -L 8787:127.0.0.1:8787 win
 （该机是 SSH/非交互会话，gdigrab 拿不到桌面），主机降级为 synthetic 源后浏览器仍未收到帧。
 需要查：降级后是否真的推流、以及桥接是否把帧转发出去。
 
+
+### Web 观看：已打通（2026-11-28 夜）
+
+**根因**：桥接发送路径把"媒体头 + 数据"直接写进 WebSocket，没有套 ER 帧容器；
+服务端 `Frame::decode` 因此失败并记 "dropped a malformed frame"，
+浏览器一个字节都收不到。补上容器后立刻出画。
+
+**实测证据**（Windows 主机 → macOS 上的 Chrome，经 ssh 隧道）：
+
+```
+framesReceived=259  framesDecoded=254  keyframes=5
+width=1280 height=720  frameIntervalMs=41.1 (≈24fps)  bitrateKbps=879
+codec=avc1.4d401f  decodeErrors=0  status=streaming
+```
+
+**可重复验证**：`apps/web/e2e/remote-media.spec.ts`（需要环境变量指向真实主机）
+在本次运行中通过：
+
+```
+ER_E2E_SERVER=http://127.0.0.1:8788 ER_E2E_HOST=win-acc2 \
+ER_E2E_EMAIL=acc2@example.com ER_E2E_PASSWORD=... \
+npx playwright test remote-media --project=desktop-chrome
+→ 1 passed (4.0s)，解码 2 帧，1280x720，status=streaming
+```
+
+**注意**：该主机当前是 SSH 非交互会话，平台采集起不来（ER-5002），
+所以画面来自 synthetic 源——链路（编码→桥接→WebCodecs→canvas）是真实的，
+像素内容不是真实桌面。真桌面需要交互式登录会话。
+
+**仍存在的限制**：主机同一时刻只处理一个会话；等待浏览器加入只有 10 秒。
+

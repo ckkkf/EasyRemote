@@ -441,7 +441,19 @@ async fn run_bridge_pump(
             command = out_rx.recv() => {
                 match command {
                     Some(BridgeCommand::Frame { payload, accounted }) => {
-                        if send_binary(&mut sink, payload).await.is_err() {
+                        // The bridge (and the browser) speak ER frame containers;
+                        // the channel hands over the bare media payload. Sending
+                        // it unwrapped made the server log "dropped a malformed
+                        // frame" and the viewer saw nothing at all.
+                        let framed = match Frame::new(FrameKind::Video, payload).encode() {
+                            Ok(bytes) => bytes,
+                            Err(err) => {
+                                tracing::warn!(error = %err.message, "cannot frame a ws media access unit");
+                                channel.release(accounted);
+                                continue;
+                            }
+                        };
+                        if send_binary(&mut sink, framed.to_vec()).await.is_err() {
                             channel.release(accounted);
                             let _ = event_tx.send(MediaBridgeEvent::Closed("bridge write failed".into())).await;
                             return;

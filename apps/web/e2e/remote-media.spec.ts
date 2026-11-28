@@ -23,7 +23,9 @@ const password = process.env.ER_E2E_PASSWORD ?? "Sup3rSecret!";
 const skip = !server || !hostName || !email;
 
 test.describe("remote media", () => {
-  test.skip(skip, "set ER_E2E_SERVER and ER_E2E_HOST to run against a live host");
+  test.skip(skip, "set ER_E2E_SERVER, ER_E2E_HOST and ER_E2E_EMAIL to run against a live host");
+  // A real host has to capture, encode and push frames through the bridge.
+  test.setTimeout(120_000);
 
   test("browser decodes live frames from the host", async ({ page, request }) => {
     const registered = await request.post(`${server}/api/v1/auth/login`, {
@@ -85,19 +87,9 @@ test.describe("remote media", () => {
     expect(created.ok(), await created.text()).toBeTruthy();
     const session = (await created.json()) as { id: string; state: string };
 
-    // The host approves on its own (auto_approve) and starts publishing.
-    await expect
-      .poll(
-        async () => {
-          const state = await request.get(`${server}/api/v1/sessions/${session.id}`, {
-            headers: { authorization: `Bearer ${device.device_token}` },
-          });
-          const body = (await state.json()) as { state: string };
-          return body.state;
-        },
-        { timeout: 30_000, intervals: [500] },
-      )
-      .toMatch(/approved|active/);
+    // Open the page first: it polls the session state and joins the bridge the
+    // moment the host approves. Waiting for approval here instead would burn the
+    // host's join window and the test would race the daemon.
 
     // Seed the console's storage so the page opens directly on the session.
     await page.addInitScript(
