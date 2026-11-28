@@ -6,6 +6,7 @@
 //! handled by er-hostd / er-control and the web console; this binary
 //! deliberately does not pretend to have them.
 
+mod acceptance;
 mod doctor;
 
 use er_core::error::{EasyRemoteError, ErrorCode, Result};
@@ -22,6 +23,10 @@ const USAGE: &str = "EasyRemote {version}
                     [--relay HOST:PORT] [--bind IP] [--ffmpeg PATH]
                     [--timeout-ms N]
   easyremote selftest [--size-kb N] [--json]
+  easyremote acceptance-report [--md PATH] [--json-out PATH] [--drill-dir DIR]
+                    [--doctor-json PATH] [--selftest-json PATH]
+                    [--no-doctor] [--no-selftest] [--json]
+                    [--server URL] [--stun HOST:PORT] [--relay HOST:PORT]
 
 说明:
   diagnose   真实查询 STUN、枚举本机候选地址，并打印可直连性判断
@@ -31,6 +36,12 @@ const USAGE: &str = "EasyRemote {version}
              ok/warn/error 与依据；有 error 时退出码为 1
   selftest   在本机回环上跑一次完整会话：Noise 握手、输入、剪贴板、
              视频分片、可靠控制流上的文件传输，并报告每步耗时
+  acceptance-report
+             把 doctor、selftest 与双机演练产物聚合成一份 Markdown + JSON 验收
+             报告：doctor 逐项、selftest 指标、演练的路径类型/帧数/RTT/sha256/
+             剪贴板、当前 commit 与机器信息。没有产物的项标 SKIPPED 并写明原因
+             （跨网项永远 SKIPPED：需要两台物理设备）。退出码 0 通过、1 有失败、
+             2 有跳过
 ";
 
 fn main() {
@@ -65,6 +76,7 @@ async fn run(args: Vec<String>) -> Result<i32> {
         "diagnose" => diagnose(&flags).await.map(|()| 0),
         "doctor" => doctor::run_command(&flags).await,
         "selftest" => selftest(&flags).await.map(|()| 0),
+        "acceptance-report" => acceptance::run_command(&flags).await,
         "help" | "--help" | "-h" => {
             println!("{}", USAGE.replace("{version}", er_core::version::APP_VERSION));
             Ok(0)

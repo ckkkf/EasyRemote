@@ -21,7 +21,7 @@ use er_core::error::{EasyRemoteError, ErrorCode, Result};
 use er_media::backends::{DeviceKind, ProbeReport};
 use er_net::relay::{encode_datagram, slot, RelayHeader};
 use er_net::stun;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -35,7 +35,7 @@ pub const DEFAULT_STUN: &str = "stun.l.google.com:19302";
 pub const DEFAULT_TIMEOUT_MS: u64 = 1500;
 
 /// Outcome of one check.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Status {
     Ok,
@@ -69,7 +69,10 @@ impl std::fmt::Display for Status {
 }
 
 /// One check: a verdict plus the evidence that produced it.
-#[derive(Debug, Clone, Serialize)]
+///
+/// Deserialisable so acceptance-report can replay a doctor run recorded during
+/// a drill instead of probing a control plane that has already stopped.
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Check {
     /// Stable machine-readable identifier.
     pub name: String,
@@ -102,7 +105,7 @@ impl Check {
 }
 
 /// Counts per status plus the worst status seen.
-#[derive(Debug, Clone, Copy, Serialize)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub struct Summary {
     pub ok: usize,
     pub warn: usize,
@@ -133,7 +136,7 @@ impl Summary {
 }
 
 /// The whole doctor run.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DoctorReport {
     pub version: String,
     pub platform: String,
