@@ -228,8 +228,16 @@ fn resolve_ffmpeg(explicit: Option<&Path>) -> Option<PathBuf> {
         };
     }
     let paths = std::env::var_os("PATH")?;
+    // Windows binaries carry the extension, so the bare name never exists and a
+    // lookup that only tried "ffmpeg" would report "not found" on a machine that
+    // has ffmpeg installed.
+    const NAMES: &[&str] = if cfg!(windows) {
+        &["ffmpeg.exe", "ffmpeg"]
+    } else {
+        &["ffmpeg"]
+    };
     std::env::split_paths(&paths)
-        .map(|dir| dir.join("ffmpeg"))
+        .flat_map(|dir| NAMES.iter().map(move |name| dir.join(name)))
         .find(|candidate| is_executable(candidate))
 }
 
@@ -284,6 +292,36 @@ pub fn parse_encoder_list(output: &str) -> Vec<String> {
             continue;
         }
         names.insert(name.to_string());
+    }
+    names.into_iter().collect()
+}
+
+/// Names of the demuxers (input formats) listed by `ffmpeg -formats`.
+///
+/// Rows are `FLAGS name[,name...] description`, where FLAGS contains `D` when
+/// the format can be demuxed, `E` when it can be muxed, or both; legend rows
+/// use `D.` / `.E` and are skipped because `.` is not a flag this parser
+/// accepts.
+pub fn parse_input_formats(output: &str) -> Vec<String> {
+    let mut names = BTreeSet::new();
+    for line in output.lines() {
+        let mut parts = line.split_whitespace();
+        let Some(flags) = parts.next() else { continue };
+        let Some(list) = parts.next() else { continue };
+        if flags.is_empty() || flags.len() > 4 {
+            continue;
+        }
+        if !flags.chars().all(|c| matches!(c, 'D' | 'E')) {
+            continue;
+        }
+        if !flags.contains('D') || list.starts_with('=') {
+            continue;
+        }
+        for name in list.split(',') {
+            if !name.is_empty() {
+                names.insert(name.to_string());
+            }
+        }
     }
     names.into_iter().collect()
 }
@@ -402,21 +440,24 @@ fn list_devices(ffmpeg: &Path) -> Result<(Vec<CaptureDevice>, Option<String>), S
 
 #[cfg(target_os = "windows")]
 fn list_devices(ffmpeg: &Path) -> Result<(Vec<CaptureDevice>, Option<String>), String> {
+    // gdigrab has no device enumeration (avfoundation and android_camera have
+    // their own `-list_devices` option), so the honest probe is "does this
+    // ffmpeg build ship the gdigrab demuxer?" — a real query against the
+    // installed binary, not an assumption. Whether the desktop can actually be
+    // opened is decided when capture starts, with ffmpeg's own stderr attached.
     let output = Command::new(ffmpeg)
-        .args([
-            "-hide_banner",
-            "-f",
-            "gdigrab",
-            "-list_devices",
-            "true",
-            "-i",
-            "",
-        ])
+        .args(["-hide_banner", "-formats"])
         .output()
-        .map_err(|err| format!("cannot list gdigrab devices: {err}"))?;
-    let stderr = String::from_utf8_lossy(&output.stderr).to_string();
-    // gdigrab always exposes the desktop.
-    let _ = stderr;
+        .map_err(|err| format!("cannot list ffmpeg input formats: {err}"))?;
+    let text = String::from_utf8_lossy(&output.stdout).to_string();
+    let formats = parse_input_formats(&text);
+    if !formats.iter().any(|name| name == "gdigrab") {
+        return Err(format!(
+            "{} has no gdigrab input ({} demuxers listed)",
+            ffmpeg.display(),
+            formats.len()
+        ));
+    }
     Ok((
         vec![CaptureDevice {
             index: 0,
@@ -483,6 +524,30 @@ mod tests {
         assert_eq!(devices[1].input_format, "avfoundation");
         assert_eq!(devices[2].kind, DeviceKind::Microphone);
         assert_eq!(devices[2].index, 0);
+    }
+
+    const FORMAT_FIXTURE: &str = "File formats:
+ D. = Demuxing supported
+ .E = Muxing supported
+ --
+ DE avfoundation     AVFoundation input device
+ DE gdigrab          GDI API Windows frame grabber
+ DE x11grab          X11 screen capture, using XCB
+  E mov,mp4,m4a,3gp,3g2,mj2 QuickTime / MOV
+ D  3dostr           3DO STR
+";
+
+    #[test]
+    fn parses_demuxer_names_from_the_formats_table() {
+        let formats = parse_input_formats(FORMAT_FIXTURE);
+        assert!(formats.contains(&"gdigrab".to_string()));
+        assert!(formats.contains(&"avfoundation".to_string()));
+        assert!(formats.contains(&"x11grab".to_string()));
+        assert!(formats.contains(&"3dostr".to_string()));
+        // Mux-only rows and the legend must not leak into the list.
+        assert!(!formats.contains(&"mov".to_string()));
+        assert!(!formats.iter().any(|name| name == "="), "legend leaked: {formats:?}");
+        assert!(parse_input_formats("").is_empty());
     }
 
     #[test]

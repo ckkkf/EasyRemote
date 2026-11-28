@@ -2,8 +2,10 @@
 //!
 //! A [`FrameSource`] delivers raw [`VideoFrame`]s on demand. Production hosts
 //! use [`macos_ffmpeg::MacFfmpegCapture`] on macOS (ffmpeg `avfoundation`,
-//! screen device). [`synthetic::SyntheticSource`] exists only for tests and
-//! headless CI; it is explicitly not a capture path and is flagged as such in
+//! screen device) and [`windows_ffmpeg::WindowsFfmpegCapture`] on Windows
+//! (ffmpeg `gdigrab`, `desktop` input).
+//! [`synthetic::SyntheticSource`] exists only for tests and headless CI; it is
+//! explicitly not a capture path and is flagged as such in
 //! [`FrameSourceInfo::synthetic`].
 
 pub mod synthetic;
@@ -12,6 +14,9 @@ pub use synthetic::SyntheticSource;
 
 #[cfg(target_os = "macos")]
 pub mod macos_ffmpeg;
+
+#[cfg(target_os = "windows")]
+pub mod windows_ffmpeg;
 
 use crate::frame::{PixelFormat, VideoFrame};
 use crate::metrics::CaptureMetricsSnapshot;
