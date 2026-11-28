@@ -11,6 +11,7 @@ er-crypto = { workspace = true }
 er-net = { workspace = true }
 er-agent = { workspace = true }
 er-files = { workspace = true }
+er-media = { workspace = true }
 tokio = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

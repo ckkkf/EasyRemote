@@ -1,10 +1,12 @@
 //! EasyRemote command line client.
 //!
 //! Commands implemented here are the ones that can be verified locally without a
-//! control plane: capability probing, network diagnostics and a full loopback
-//! session self-test. Account/device commands are handled by the web console and
-//! the (planned) agent daemon; this binary deliberately does not pretend to have
-//! them.
+//! control plane: capability probing, network diagnostics, a machine readiness
+//! doctor and a full loopback session self-test. Account/device commands are
+//! handled by er-hostd / er-control and the web console; this binary
+//! deliberately does not pretend to have them.
+
+mod doctor;
 
 use er_core::error::{EasyRemoteError, ErrorCode, Result};
 use er_net::candidate::{gather, local_addresses};
@@ -16,10 +18,17 @@ const USAGE: &str = "EasyRemote {version}
 用法:
   easyremote version
   easyremote diagnose [--stun HOST:PORT] [--json]
+  easyremote doctor [--json] [--server URL] [--stun HOST:PORT]
+                    [--relay HOST:PORT] [--bind IP] [--ffmpeg PATH]
+                    [--timeout-ms N]
   easyremote selftest [--size-kb N] [--json]
 
 说明:
   diagnose   真实查询 STUN、枚举本机候选地址，并打印可直连性判断
+  doctor     逐项验证本机能否真正当主机：屏幕录制/辅助功能权限（macOS 真实
+             TCC 预检）、ffmpeg 与硬件编码器、ffmpeg 采集设备、STUN 与公网
+             映射、控制面 /healthz 与 /version、中继 UDP 可达性。每项给出
+             ok/warn/error 与依据；有 error 时退出码为 1
   selftest   在本机回环上跑一次完整会话：Noise 握手、输入、剪贴板、
              视频分片、可靠控制流上的文件传输，并报告每步耗时
 ";
@@ -32,7 +41,10 @@ fn main() {
         .expect("tokio runtime");
     let result = runtime.block_on(run(args));
     match result {
-        Ok(()) => {}
+        // A doctor run that found failures still prints its full report; only
+        // the exit code carries the verdict, so no extra error line is printed.
+        Ok(code) if code != 0 => std::process::exit(code),
+        Ok(_) => {}
         Err(err) => {
             eprintln!("error: {err}");
             std::process::exit(1);
@@ -40,7 +52,7 @@ fn main() {
     }
 }
 
-async fn run(args: Vec<String>) -> Result<()> {
+async fn run(args: Vec<String>) -> Result<i32> {
     let command = args.first().map(String::as_str).unwrap_or("help");
     let flags: Vec<String> = args.iter().skip(1).cloned().collect();
     match command {
@@ -48,13 +60,14 @@ async fn run(args: Vec<String>) -> Result<()> {
             println!("easyremote {}", er_core::version::APP_VERSION);
             println!("protocol {}", er_core::version::PROTOCOL_VERSION);
             println!("platform {}", er_core::version::platform_tag());
-            Ok(())
+            Ok(0)
         }
-        "diagnose" => diagnose(&flags).await,
-        "selftest" => selftest(&flags).await,
+        "diagnose" => diagnose(&flags).await.map(|()| 0),
+        "doctor" => doctor::run_command(&flags).await,
+        "selftest" => selftest(&flags).await.map(|()| 0),
         "help" | "--help" | "-h" => {
             println!("{}", USAGE.replace("{version}", er_core::version::APP_VERSION));
-            Ok(())
+            Ok(0)
         }
         other => Err(EasyRemoteError::new(
             ErrorCode::ConfigInvalid,

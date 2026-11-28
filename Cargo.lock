@@ -453,6 +453,7 @@ dependencies = [
  "er-core",
  "er-crypto",
  "er-files",
+ "er-media",
  "er-net",
  "er-proto",
  "serde",
