@@ -170,6 +170,8 @@ pub async fn run_web_host<P: EventPoster>(
     // --- media thread -------------------------------------------------------
     let stop = Arc::new(AtomicBool::new(false));
     let media_stop = Arc::clone(&stop);
+    let keyframe_requests = Arc::new(AtomicBool::new(false));
+    let media_keyframe_requests = Arc::clone(&keyframe_requests);
     let source_kind = config.source;
     let capture_cfg = config.capture.clone();
     let encoder_cfg = config.encoder.clone();
@@ -185,6 +187,7 @@ pub async fn run_web_host<P: EventPoster>(
             &mut encoder,
             max_frames,
             &media_stop,
+            Some(&media_keyframe_requests),
         )?;
         Ok(MediaRun { stats, source: used_source, fallback })
     });
@@ -295,9 +298,10 @@ pub async fn run_web_host<P: EventPoster>(
                         }
                         PeerMessage::RequestKeyframe { .. } => {
                             report.keyframe_requests += 1;
-                            tracing::debug!(
-                                "browser requested a keyframe; the encoder answers at the next GOP boundary"
-                            );
+                            // The browser reloaded its decoder: restart the
+                            // encoder so a self-contained IDR follows instead of
+                            // the next natural GOP boundary.
+                            keyframe_requests.store(true, Ordering::SeqCst);
                         }
                         PeerMessage::Ping { seq, sent_us } => {
                             let pong = PeerMessage::Pong {

@@ -151,6 +151,10 @@ pub struct HostReport {
     /// Why the configured platform capture was replaced (None = it worked).
     pub capture_fallback: Option<String>,
     pub media_error: Option<String>,
+    /// `RequestKeyframe` messages the controller sent.
+    pub keyframe_requests: u64,
+    /// Keyframe requests the media loop satisfied by restarting the encoder.
+    pub video_forced_keyframes: u64,
     pub closed: Option<String>,
     pub path_errors: u64,
 }
@@ -204,6 +208,10 @@ impl<B: ClipboardBackend, P: EventPoster> HostRuntime<B, P> {
         // --- media thread ---------------------------------------------------
         let stop = Arc::new(AtomicBool::new(false));
         let media_stop = Arc::clone(&stop);
+        // Set by the event loop below when the controller asks for an IDR; the
+        // media thread swaps it and forces the encoder to restart.
+        let keyframe_requests = Arc::new(AtomicBool::new(false));
+        let media_keyframe_requests = Arc::clone(&keyframe_requests);
         let source_kind = self.config.source;
         let capture_cfg = self.config.capture.clone();
         let encoder_cfg = self.config.encoder.clone();
@@ -221,6 +229,7 @@ impl<B: ClipboardBackend, P: EventPoster> HostRuntime<B, P> {
                 &mut encoder,
                 max_frames,
                 &media_stop,
+                Some(&media_keyframe_requests),
             )?;
             Ok(HostMediaRun {
                 stats,
@@ -397,6 +406,16 @@ impl<B: ClipboardBackend, P: EventPoster> HostRuntime<B, P> {
                                         sync.set_enabled(enabled);
                                     }
                                 }
+                                PeerMessage::RequestKeyframe { reason } => {
+                                    // A controller that joined mid-GOP (or whose
+                                    // decoder was reset) cannot use P-frames.
+                                    report.keyframe_requests += 1;
+                                    keyframe_requests.store(true, Ordering::SeqCst);
+                                    tracing::info!(
+                                        %reason,
+                                        "controller requested a keyframe; forcing an IDR"
+                                    );
+                                }
                                 PeerMessage::Ping { seq, sent_us } => {
                                     let pong = PeerMessage::Pong { seq, sent_us, echo_us: now_us() };
                                     if send_peer(&control_out, &pong).await.is_err() {
@@ -506,6 +525,7 @@ impl<B: ClipboardBackend, P: EventPoster> HostRuntime<B, P> {
                 report.video_frames_sent = run.stats.frames_sent;
                 report.video_bytes_sent = run.stats.bytes_sent;
                 report.video_keyframes = run.stats.keyframes;
+                report.video_forced_keyframes = run.stats.keyframe_requests;
                 report.capture_source = run.source;
                 report.capture_fallback = run.fallback;
             }
@@ -933,16 +953,54 @@ impl<B: ClipboardBackend> ControllerRuntime<B> {
                 EasyRemoteError::new(ErrorCode::SessionExpired, "cannot send the session hello")
             })?;
 
+        // The host has been encoding since the session opened, so this decoder
+        // may join in the middle of a GOP: its first P-frames are undecodable.
+        // Ask for a self-contained IDR immediately instead of waiting for the
+        // natural keyframe interval.
+        let start_request = PeerMessage::RequestKeyframe {
+            reason: "controller-start".to_string(),
+        };
+        if let Ok(payload) = start_request.encode() {
+            if control_out
+                .try_send(Frame::new(FrameKind::Control, payload))
+                .is_ok()
+            {
+                counters.keyframe_requests.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
         // Video bytes go to a dedicated blocking thread because ffmpeg pipes
         // are synchronous; the async loop must never block on the codec.
         let (video_tx, mut video_rx) = mpsc::channel::<Vec<u8>>(64);
+        // A decode failure restarts the decoder, which then waits for an IDR; the
+        // event loop turns that into a RequestKeyframe for the host.
+        let (decode_event_tx, decode_event_rx) = mpsc::channel::<&'static str>(4);
         let decoder_cfg = self.config.decoder.clone();
         let decode_counters = Arc::clone(&counters);
         let decoder_task = tokio::task::spawn_blocking(move || -> Result<()> {
             let mut decoder = FfmpegDecoder::new(decoder_cfg)?;
             let mut decoded: u64 = 0;
             while let Some(data) = video_rx.blocking_recv() {
-                let mut pictures = decoder.push_data(&data)?;
+                let mut pictures = match decoder.push_data(&data) {
+                    Ok(pictures) => pictures,
+                    Err(err) => {
+                        // A broken pipe or an unparsable stream: restart the child
+                        // (which clears its SPS/PPS state) and ask the host for a
+                        // fresh IDR. Losing one frame beats ending the video.
+                        decode_counters.decoder_resets.fetch_add(1, Ordering::Relaxed);
+                        tracing::warn!(
+                            code = %err.code.token(),
+                            "decoder failed; restarting and requesting a keyframe: {}",
+                            err.message
+                        );
+                        if let Err(reset) = decoder.reset() {
+                            tracing::warn!(error = %reset, "decoder restart failed");
+                            break;
+                        }
+                        let _ = decode_event_tx.blocking_send("decoder-reset");
+                        continue;
+                    }
+                };
                 while let Some(picture) = decoder.next_frame(Duration::from_millis(2))? {
                     pictures.push(picture);
                 }
@@ -1005,6 +1063,7 @@ impl<B: ClipboardBackend> ControllerRuntime<B> {
         let loop_clipboard = self.clipboard.clone();
         let loop_control = control_out.clone();
         let max_frames = self.config.max_frames;
+        let mut decode_events = decode_event_rx;
         let loop_task = tokio::spawn(async move {
             let mut outcome = ControllerLoopOutcome::default();
             let mut ping_ticker = tokio::time::interval(Duration::from_secs(1));
@@ -1012,9 +1071,27 @@ impl<B: ClipboardBackend> ControllerRuntime<B> {
             ping_ticker.tick().await;
             let mut ping_seq: u64 = 0;
             let mut pending_ping: Option<(u64, Instant)> = None;
+            let mut decode_events_open = true;
             loop {
                 tokio::select! {
                     _ = &mut shutdown_rx => break,
+                    reason = decode_events.recv(), if decode_events_open => {
+                        match reason {
+                            Some(reason) => {
+                                // The decoder was restarted and is waiting for an
+                                // IDR: only the host can produce one.
+                                let request = PeerMessage::RequestKeyframe {
+                                    reason: reason.to_string(),
+                                };
+                                if send_peer(&loop_control, &request).await.is_ok() {
+                                    loop_counters
+                                        .keyframe_requests
+                                        .fetch_add(1, Ordering::Relaxed);
+                                }
+                            }
+                            None => decode_events_open = false,
+                        }
+                    }
                     _ = ping_ticker.tick() => {
                         ping_seq = ping_seq.wrapping_add(1);
                         pending_ping = Some((ping_seq, Instant::now()));

@@ -35,6 +35,7 @@ use er_proto::api::{
 };
 use er_proto::capability::{Capabilities, Platform, SessionPermissions};
 use er_proto::control::SignalServerToClient;
+use er_proto::peer::PeerMessage;
 use er_proto::input::{InputEvent, KeyCode};
 use er_server::relay::RelayService;
 use er_server::{app, AppState, ServerConfig};
@@ -368,7 +369,11 @@ async fn real_server_drives_a_duplex_session() {
         fps: 15,
         ..Default::default()
     };
-    let encoder = EncoderConfig::new(320, 180, 15, 800);
+    // A GOP longer than the whole test: the only IDR after the first one is the
+    // one the host is forced to produce, so the 1 s bound below measures the
+    // keyframe request, not a lucky GOP boundary.
+    let mut encoder = EncoderConfig::new(320, 180, 15, 800);
+    encoder.gop = 1_000;
     let receive_dir = temp_dir("receive");
     let mut host_config = HostRuntimeConfig::new("duplex-host", capture.clone(), encoder);
     host_config.source = CaptureSourceKind::Synthetic;
@@ -441,6 +446,39 @@ async fn real_server_drives_a_duplex_session() {
     );
     assert_eq!((stats.width, stats.height), (320, 180));
     assert!(stats.bytes_received > 0, "no video bytes arrived");
+
+    // A keyframe request must produce a real IDR on the wire within a second.
+    let before_keyframe = controller_session.stats();
+    let requested_at = Instant::now();
+    controller_session
+        .send_peer(&PeerMessage::RequestKeyframe {
+            reason: "e2e-keyframe-1s".to_string(),
+        })
+        .await
+        .expect("send keyframe request");
+    let after_keyframe = loop {
+        let stats = controller_session.stats();
+        if stats.keyframes > before_keyframe.keyframes {
+            break stats;
+        }
+        assert!(
+            Instant::now() < requested_at + Duration::from_secs(1),
+            "no IDR within 1s of RequestKeyframe (before {:?}, now {:?})",
+            before_keyframe,
+            stats
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
+    assert!(
+        after_keyframe.keyframe_requests >= 1,
+        "the controller did not record its keyframe request: {after_keyframe:?}"
+    );
+    println!(
+        "keyframe: IDR after {} ms (before {} keyframes, after {})",
+        requested_at.elapsed().as_millis(),
+        before_keyframe.keyframes,
+        after_keyframe.keyframes
+    );
 
     // Clipboard: host -> controller first, then controller -> host.
     wait_clipboard_applied(&controller_session, 1).await;
@@ -545,6 +583,15 @@ async fn real_server_drives_a_duplex_session() {
     assert!(
         host_report.video_frames_sent > 0,
         "host sent no encoded frames"
+    );
+    assert!(
+        host_report.keyframe_requests >= 2,
+        "host saw {} keyframe requests (controller-start + explicit)",
+        host_report.keyframe_requests
+    );
+    assert!(
+        host_report.video_forced_keyframes >= 1,
+        "the media loop honored no keyframe request"
     );
     assert_eq!(
         host_report.files_received.len(),

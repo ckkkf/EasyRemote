@@ -29,6 +29,8 @@ pub struct HostMediaStats {
     pub frames_sent: u64,
     pub bytes_sent: u64,
     pub keyframes: u64,
+    /// Keyframe requests from the peer that this loop satisfied.
+    pub keyframe_requests: u64,
     pub avg_encode_ms: f32,
     pub elapsed_ms: u64,
 }
@@ -57,18 +59,22 @@ pub fn run_host_media(
 ) -> Result<HostMediaStats> {
     // Never asked to stop: the session itself is the only stop condition.
     let stop = AtomicBool::new(false);
-    run_host_media_to(&session.video_out, source, encoder, max_frames, &stop)
+    run_host_media_to(&session.video_out, source, encoder, max_frames, &stop, None)
 }
 
 /// Same as [`run_host_media`] but takes the video channel directly and polls a
 /// stop flag, so a daemon can tear the media thread down when the session ends
 /// instead of waiting for the peer to disappear.
+/// `keyframe_requests` is set by the session event loop when the peer sends a
+/// `RequestKeyframe`; the loop consumes it and forces the encoder to emit a
+/// self-contained IDR. `None` means this caller has no peer to ask.
 pub fn run_host_media_to(
     video_out: &tokio::sync::mpsc::Sender<(Vec<u8>, bool)>,
     source: &mut dyn FrameSource,
     encoder: &mut dyn Encoder,
     max_frames: Option<u64>,
     stop: &AtomicBool,
+    keyframe_requests: Option<&AtomicBool>,
 ) -> Result<HostMediaStats> {
     let started = Instant::now();
     let mut stats = HostMediaStats::default();
@@ -81,6 +87,31 @@ pub fn run_host_media_to(
     loop {
         if stop.load(Ordering::Relaxed) {
             break;
+        }
+        if keyframe_requests
+            .map(|flag| flag.swap(false, Ordering::SeqCst))
+            .unwrap_or(false)
+        {
+            // A controller joined or its decoder was reset: a P-frame is useless
+            // to it until a self-contained IDR arrives.
+            let forced = encoder.force_keyframe()?;
+            stats.keyframe_requests += 1;
+            for unit in forced {
+                if video_out
+                    .blocking_send((unit.data.clone(), unit.keyframe))
+                    .is_err()
+                {
+                    return Err(EasyRemoteError::new(
+                        ErrorCode::SessionExpired,
+                        "session closed while sending video",
+                    ));
+                }
+                stats.frames_sent += 1;
+                stats.bytes_sent += unit.data.len() as u64;
+                if unit.keyframe {
+                    stats.keyframes += 1;
+                }
+            }
         }
         if stats.frames_captured > 0 {
             let due = started + frame_interval.saturating_mul(stats.frames_captured as u32);
