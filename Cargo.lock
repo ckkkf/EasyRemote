@@ -669,6 +669,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "er-sidecar"
+version = "0.1.0"
+dependencies = [
+ "er-core",
+ "if-addrs",
+ "serde",
+ "serde_json",
+ "thiserror 1.0.69",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "errno"
 version = "0.3.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
