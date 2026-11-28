@@ -40,3 +40,8 @@ bundle/
 
 # Distribution artifacts
 dist/
+
+# Android build output
+apps/android/build/
+apps/android/dist/
+apps/android/debug.keystore

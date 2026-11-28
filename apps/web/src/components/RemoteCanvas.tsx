@@ -29,6 +29,20 @@ export function RemoteCanvas({ sessionId, deviceId, deviceToken, active }: Remot
   const [stats, setStats] = useState<MediaStats>(emptyStats);
   const [supported] = useState(() => MediaBridge.isSupported());
   const [pin, setPin] = useState("");
+  // Touch devices get a trackpad by default: dragging moves the remote cursor by
+  // a delta, which is what makes a phone usable for precise control. A mouse
+  // keeps absolute positioning.
+  const [trackpad, setTrackpad] = useState(() => {
+    if (typeof window === "undefined" || !window.matchMedia) return false;
+    return window.matchMedia("(pointer: coarse)").matches;
+  });
+  const gesture = useRef<{ x: number; y: number; at: number; moved: number; longPress?: number }>({
+    x: 0,
+    y: 0,
+    at: 0,
+    moved: 0,
+  });
+  const keyboardRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
     if (!active || !supported) return undefined;
@@ -68,6 +82,29 @@ export function RemoteCanvas({ sessionId, deviceId, deviceToken, active }: Remot
 
   const onPointerMove = useCallback(
     (event: React.PointerEvent<HTMLCanvasElement>) => {
+      if (trackpad) {
+        const state = gesture.current;
+        if (state.at === 0) return; // no button down: nothing to drag
+        const dx = event.clientX - state.x;
+        const dy = event.clientY - state.y;
+        state.x = event.clientX;
+        state.y = event.clientY;
+        state.moved += Math.abs(dx) + Math.abs(dy);
+        if (state.moved > 6 && state.longPress) {
+          window.clearTimeout(state.longPress);
+          state.longPress = undefined;
+        }
+        if (dx !== 0 || dy !== 0) {
+          bridgeRef.current?.sendInput({
+            type: "pointer_move",
+            x: dx,
+            y: dy,
+            absolute: false,
+            display: 0,
+          });
+        }
+        return;
+      }
       const point = normalise(event);
       if (!point) return;
       bridgeRef.current?.sendInput({
@@ -78,11 +115,41 @@ export function RemoteCanvas({ sessionId, deviceId, deviceToken, active }: Remot
         display: 0,
       });
     },
-    [normalise],
+    [normalise, trackpad],
   );
 
   const onPointerButton = useCallback(
     (event: React.PointerEvent<HTMLCanvasElement>, pressed: boolean) => {
+      if (trackpad) {
+        const state = gesture.current;
+        if (pressed) {
+          state.x = event.clientX;
+          state.y = event.clientY;
+          state.at = Date.now();
+          state.moved = 0;
+          // Long press sends a right click, the usual trackpad gesture for a
+          // context menu.
+          state.longPress = window.setTimeout(() => {
+            bridgeRef.current?.sendInput({ type: "pointer_button", button: "right", pressed: true });
+            bridgeRef.current?.sendInput({ type: "pointer_button", button: "right", pressed: false });
+            state.longPress = undefined;
+            state.moved = 999; // suppress the click that would follow
+          }, 550);
+          event.currentTarget.setPointerCapture?.(event.pointerId);
+          return;
+        }
+        if (state.longPress) {
+          window.clearTimeout(state.longPress);
+          state.longPress = undefined;
+        }
+        // A short press without movement is a click.
+        if (state.moved < 12) {
+          bridgeRef.current?.sendInput({ type: "pointer_button", button: "left", pressed: true });
+          bridgeRef.current?.sendInput({ type: "pointer_button", button: "left", pressed: false });
+        }
+        state.at = 0;
+        return;
+      }
       const point = normalise(event);
       if (point) {
         bridgeRef.current?.sendInput({
@@ -97,7 +164,24 @@ export function RemoteCanvas({ sessionId, deviceId, deviceToken, active }: Remot
       bridgeRef.current?.sendInput({ type: "pointer_button", button, pressed });
       if (pressed) event.currentTarget.setPointerCapture?.(event.pointerId);
     },
-    [normalise],
+    [normalise, trackpad],
+  );
+
+  /** Two-finger drag scrolls: touchmove with two active touches. */
+  const onTouchMove = useCallback(
+    (event: React.TouchEvent<HTMLCanvasElement>) => {
+      if (event.touches.length !== 2) return;
+      event.preventDefault();
+      const touch = event.touches[0];
+      if (!touch) return;
+      const previous = (touch.target as HTMLElement & { __lastY?: number }).__lastY ?? touch.clientY;
+      const delta = previous - touch.clientY;
+      (touch.target as HTMLElement & { __lastY?: number }).__lastY = touch.clientY;
+      if (Math.abs(delta) > 0.5) {
+        bridgeRef.current?.sendInput({ type: "wheel", delta_x: 0, delta_y: Math.round(delta * 2) });
+      }
+    },
+    [],
   );
 
   const onWheel = useCallback((event: React.WheelEvent<HTMLCanvasElement>) => {
@@ -159,6 +243,22 @@ export function RemoteCanvas({ sessionId, deviceId, deviceToken, active }: Remot
         <span className="remote__metric">
           {stats.bitrateKbps > 0 ? `${stats.bitrateKbps} kbps` : DASH}
         </span>
+        <button
+          type="button"
+          className="remote__action"
+          onClick={() => setTrackpad((value) => !value)}
+          title="触控板模式：拖动移动光标，轻点左键，长按右键"
+        >
+          {trackpad ? "触控板模式" : "绝对模式"}
+        </button>
+        <button
+          type="button"
+          className="remote__action"
+          onClick={() => keyboardRef.current?.focus()}
+          title="打开软键盘，输入会发送到主机"
+        >
+          键盘
+        </button>
         <button type="button" className="remote__action" onClick={requestKeyframe}>
           请求关键帧
         </button>
@@ -175,8 +275,50 @@ export function RemoteCanvas({ sessionId, deviceId, deviceToken, active }: Remot
           onPointerUp={(event) => onPointerButton(event, false)}
           onContextMenu={(event) => event.preventDefault()}
           onWheel={onWheel}
+          onTouchMove={onTouchMove}
           onKeyDown={(event) => onKey(event, true)}
           onKeyUp={(event) => onKey(event, false)}
+        />
+        {/* Off-screen input: focusing it raises the soft keyboard, and each
+            change is forwarded as a Text event, so a phone can type into the
+            remote machine without a physical keyboard. */}
+        <input
+          ref={keyboardRef}
+          className="remote__keyboard"
+          aria-hidden="true"
+          tabIndex={-1}
+          autoComplete="off"
+          autoCorrect="off"
+          autoCapitalize="off"
+          spellCheck={false}
+          onChange={(event) => {
+            const text = event.target.value;
+            if (text.length > 0) {
+              bridgeRef.current?.sendInput({ type: "text", text });
+              event.target.value = "";
+            }
+          }}
+          onKeyDown={(event) => {
+            if (event.key === "Backspace") {
+              bridgeRef.current?.sendInput({
+                type: "key",
+                code: 0x2a,
+                pressed: true,
+                modifiers: 0,
+              });
+              bridgeRef.current?.sendInput({
+                type: "key",
+                code: 0x2a,
+                pressed: false,
+                modifiers: 0,
+              });
+              event.preventDefault();
+            } else if (event.key === "Enter") {
+              bridgeRef.current?.sendInput({ type: "key", code: 0x28, pressed: true, modifiers: 0 });
+              bridgeRef.current?.sendInput({ type: "key", code: 0x28, pressed: false, modifiers: 0 });
+              event.preventDefault();
+            }
+          }}
         />
         {!showCanvas ? (
           <div className="remote__placeholder">
