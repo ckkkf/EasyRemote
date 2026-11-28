@@ -310,12 +310,28 @@ impl FrameSource for MacFfmpegCapture {
     }
 
     fn close(&mut self) -> Result<()> {
+        self.shutdown();
+        Ok(())
+    }
+}
+
+impl MacFfmpegCapture {
+    /// Kill the child and join the reader without deadlocking.
+    ///
+    /// The reader blocks in `SyncSender::send` whenever the bounded channel is
+    /// full, which is exactly the state a consumer leaves behind when it stops
+    /// reading (for example after its capture deadline). Joining it while the
+    /// receiver is still alive would wait forever, so the receiver is dropped
+    /// first: the blocked send then fails and the reader returns.
+    fn shutdown(&mut self) {
         self.closed = true;
         self.process.kill();
+        let (_never_sent, placeholder) = mpsc::channel();
+        let previous = std::mem::replace(&mut self.rx, placeholder);
+        drop(previous);
         if let Some(reader) = self.reader.take() {
             let _ = reader.join();
         }
-        Ok(())
     }
 }
 
@@ -331,11 +347,7 @@ impl std::fmt::Debug for MacFfmpegCapture {
 
 impl Drop for MacFfmpegCapture {
     fn drop(&mut self) {
-        self.closed = true;
-        self.process.kill();
-        if let Some(reader) = self.reader.take() {
-            let _ = reader.join();
-        }
+        self.shutdown();
     }
 }
 
@@ -506,5 +518,31 @@ mod tests {
         assert_eq!(source.metrics().frames_captured, 1);
         // The pipe is closed now, so the next frame reports the end.
         assert!(source.next_frame().is_err());
+    }
+
+    #[test]
+    fn close_does_not_deadlock_when_the_consumer_stopped_reading() {
+        // A consumer that hits its capture deadline stops reading; the reader
+        // thread then blocks in send because the bounded channel is full.
+        // close() used to join that thread while the receiver was still alive
+        // and hung forever. Regression: close() must return promptly.
+        let mut child = Command::new("/bin/sh");
+        child
+            .arg("-c")
+            .arg("while :; do head -c 307200 /dev/zero || exit 0; done");
+        child.stdin(std::process::Stdio::piped());
+        child.stdout(std::process::Stdio::piped());
+        child.stderr(std::process::Stdio::piped());
+        let process = ChildProcess::spawn(child, crate::error::Stage::Capture, None).unwrap();
+        let mut source = MacFfmpegCapture::from_process(process, test_config()).unwrap();
+        // Never read a frame: two slots fill up and the third send blocks.
+        std::thread::sleep(Duration::from_millis(250));
+        let started = Instant::now();
+        source.close().expect("close returns");
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "close() blocked for {elapsed:?} with a full capture channel"
+        );
     }
 }
