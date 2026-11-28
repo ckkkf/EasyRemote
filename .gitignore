@@ -45,3 +45,7 @@ dist/
 apps/android/build/
 apps/android/dist/
 apps/android/debug.keystore
+
+# Windows packaging scratch
+build/
+dist/windows/
