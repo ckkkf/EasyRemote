@@ -1,0 +1,79 @@
+[workspace]
+resolver = "2"
+members = [
+  "crates/er-core",
+  "crates/er-proto",
+  "crates/er-crypto",
+  "crates/er-net",
+  "crates/er-files",
+  "crates/er-clipboard",
+  "crates/er-media",
+  "crates/er-input",
+  "crates/er-server",
+  "crates/er-agent",
+  "crates/er-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.82"
+license = "Apache-2.0"
+repository = "https://example.invalid/easyremote"
+authors = ["EasyRemote Team"]
+
+[workspace.dependencies]
+er-core = { path = "crates/er-core" }
+er-proto = { path = "crates/er-proto" }
+er-crypto = { path = "crates/er-crypto" }
+er-net = { path = "crates/er-net" }
+er-files = { path = "crates/er-files" }
+er-clipboard = { path = "crates/er-clipboard" }
+er-media = { path = "crates/er-media" }
+er-input = { path = "crates/er-input" }
+er-server = { path = "crates/er-server" }
+er-agent = { path = "crates/er-agent" }
+er-cli = { path = "crates/er-cli" }
+
+anyhow = "1"
+thiserror = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "sync", "io-util", "fs", "signal", "process"] }
+tokio-util = { version = "0.7", features = ["codec", "io"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "json"] }
+rand = "0.8"
+rand_core = "0.6"
+zeroize = { version = "1", features = ["derive"] }
+base64 = "0.22"
+hex = "0.4"
+sha2 = "0.10"
+hkdf = "0.12"
+hmac = "0.12"
+subtle = "2"
+chacha20poly1305 = "0.10"
+ed25519-dalek = { version = "2", features = ["rand_core", "zeroize", "pkcs8"] }
+x25519-dalek = { version = "2", features = ["static_secrets", "zeroize"] }
+snow = { version = "0.9", default-features = false, features = ["default-resolver"] }
+argon2 = "0.5"
+axum = { version = "0.7", features = ["ws", "macros"] }
+tower-http = { version = "0.5", features = ["trace", "cors", "fs", "limit"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+futures-util = "0.3"
+bytes = "1"
+tokio-tungstenite = "0.21"
+
+[profile.dev]
+debug = 0
+incremental = false
+
+[profile.dev.package."*"]
+opt-level = 1
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true

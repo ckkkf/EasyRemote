@@ -1,0 +1,12 @@
+[package]
+name = "er-input"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+serde = { workspace = true }
+er-core = { workspace = true }
+er-proto = { workspace = true }
+tracing = { workspace = true }
+thiserror = { workspace = true }

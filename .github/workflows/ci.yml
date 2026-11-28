@@ -1,0 +1,33 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-14, ubuntu-22.04, windows-2022]
+    runs-on: ${{ matrix.os }}
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_DEV_INCREMENTAL: "false"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: "1.95"
+          components: rustfmt, clippy
+      - name: Install libopus (Linux)
+        run: sudo apt-get update && sudo apt-get install -y libopus-dev pkg-config
+        if: runner.os == 'Linux'
+      - name: Install libopus (macOS)
+        run: brew install opus
+        if: runner.os == 'macOS'
+      - name: Build
+        run: cargo build --workspace
+      - name: Test
+        run: cargo test --workspace

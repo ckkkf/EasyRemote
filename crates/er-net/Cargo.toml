@@ -1,0 +1,19 @@
+[package]
+name = "er-net"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+er-core = { workspace = true }
+er-crypto = { workspace = true }
+er-proto = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+rand = { workspace = true }
+thiserror = { workspace = true }
+sha2 = { workspace = true }
+bytes = { workspace = true }
+if-addrs = "0.13"
