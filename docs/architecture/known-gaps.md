@@ -9,7 +9,7 @@
 |---|---|---|---|
 | G1 | ~~客户端没有应用入口~~ | — | 已修复：新增 `er-hostd`（主机守护进程）与 `er-control`（控制端），把注册、批准、候选交换、建连、采集/解码、输入、剪贴板、文件全部接上；仍无 GUI 外壳 |
 | G2 | 会话状态机缺少 Active 写入路径，控制面停留在 approved | 诊断页无法显示“已连接”状态 | 握手成功后由 agent 上报 /sessions/{id}/active（待加路由） |
-| G3 | 选路与中继已在会话层实现（establish_controller 按优先级试候选→中继降级，establish_host 学习对端地址）；**已接入** `er-hostd`/`er-control` | 双端 e2e 只跑直连路径；中继降级由 er-net/er-agent 的单元与集成测试覆盖，尚未在双端用例里跑 | 下一步：加一条强制中继的双端用例，并用真实双机复验 |
+| G3 | ~~选路与中继已在会话层实现，但双端用例只跑直连~~ | — | 已修复（本轮）：双端用例 `forced_relay_carries_video_and_control` 不提交任何直连候选，只下发中继分配；真实 er-server UDP 中继转发 647 个数据报，完成握手→8 帧解码→1 条输入控制消息，且断言两个中继槽位都已绑定。真实双机/NAT 穿透仍未验证（见 G10） |
 | G4 | Web 端文件传输调用 /sessions/:id/files，服务端无此路由 | 文件面板显示“未接入” | 需要设计会话内文件端点或走 peer 帧 |
 | G5 | 票据双实现：er-server 为三段式 st1.…，er-crypto::ticket 为两段式 | 客户端只能用 ticket_digest，不能自行验签 | 统一到 er-server 格式并把签名逻辑下沉到 er-crypto |
 | G6 | devices.revoked 无 API 置位；relay token 未被中继校验；trusted 未参与建会话决策 | 撤销/信任语义不完整 | 下阶段补设备撤销路由与中继 token 校验 |
@@ -27,8 +27,8 @@
 
 | 编号 | 边界 | 说明 | 后续 |
 |---|---|---|---|
-| G8 | 双端 e2e 的采集是合成帧源、注入是记录式后端 | 自动化测试没有屏幕录制/辅助功能权限；编解码（真实 ffmpeg 子进程）、Noise 握手、可靠流、文件与剪贴板都是生产实现 | 需要在有权限的桌面上手工验证一次真实采集与真实注入 |
-| G9 | 主机会话没有独立的空闲/心跳超时 | 对端正常关闭时 `End` 现在可靠送达；但对端进程被强杀时，主机运行时只能等 shutdown 或控制面 end_session | 在 HostRuntime 增加“无输入/无 ACK 超时”判定并补用例 |
+| G8 | 双端 e2e 的采集仍是合成帧源、注入仍是记录式后端 | 双端自动化要可重复且不能移动用户鼠标，所以保留合成源/记录式注入；真实采集已单独验证（本轮）：`scripts/verify_real_capture.sh` + `crates/er-media/tests/real_capture.rs`（`#[ignore]`）在本机权限 `true` 下抓 3 秒，640x360 得 136 帧、字节熵 4.1781 bits/byte、7570 种颜色、最大单色占比 0.4542；断言会拒绝纯色/空白画面。真实注入仍未验证 | 在有辅助功能权限的桌面上手工验证一次真实注入 |
+| G9 | ~~主机会话没有独立的空闲/心跳超时~~ | — | 已修复（提交 `0dbb2aa`）：`HostRuntimeConfig.idle_timeout` 默认 45s（配置项 `idle_timeout_secs`，0 关闭），完全无对端流量时以 `idle-timeout: no peer traffic for <ms>` 结束会话并写入报告；用例 `host_bounds_the_session_when_the_controller_goes_silent` 用 600ms 预算跑真实控制面 + Noise/UDP，实测 665ms 退出且无 HelloAck |
 | G10 | 双端 e2e 在同一台机器上跑（127.0.0.1 直连，候选表含回环） | 未覆盖 NAT 穿透、真实 STUN、跨网中继 | 两台真机 + 公网控制面复验 |
 
 ## 3. 已修复项（本轮）
@@ -46,6 +46,17 @@
   握手→10 帧解码→输入到达→文件 sha256 一致→剪贴板双向；修复了“会话关闭时会话运行器在把
   `End` 帧入队后立即返回、可靠流未发送即退出”导致主机端永远等不到结束的缺陷
   （`er-agent::session` 现在会 flush 后再退出）。
+* 主机会话空闲超时（提交 `0dbb2aa`）：`HostRuntimeConfig.idle_timeout`（默认 45s）
+  以“最后一次对端事件”为基准，到期结束会话并记录 `idle-timeout: no peer traffic for <ms>`；
+  回归用例覆盖“对端进程消失、无 shutdown 信号”的场景。
+* 强制中继双端闭环（轮次 2）：`forced_relay_carries_video_and_control` 不给任何直连候选，
+  只经真实 `er-server` UDP 中继转发；断言 `PathKind::Relay`、两个槽位绑定、
+  ≥5 帧解码、1 条输入控制消息，并读取中继计数器（实测 647 个数据报）防止“测试绕过中继”。
+* 真实屏幕采集（轮次 2）：`scripts/verify_real_capture.sh` 先检查屏幕录制权限与 AVFoundation
+  设备，再运行 `crates/er-media/tests/real_capture.rs` 中 `#[ignore]` 的 3 秒采集用例；
+  本机实测 136 帧、熵 4.1781 bits/byte、7570 种颜色、最大单色占比 0.4542。该脚本还暴露出
+  `MacFfmpegCapture` 在消费者停止读取后 `close()` 会与读线程互等的死锁，已修复并加回归测试
+  （通道填满后 `close()` 必须在 2 秒内返回）。
 
 ## 4. 文档级不一致（已在下轮修正计划内）
 

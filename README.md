@@ -15,21 +15,23 @@
 | 设备身份、Noise 握手、记录层、票据、配对码、密钥存储 | 已实现 | `crates/er-crypto`，44 项测试 |
 | STUN、候选收集、路径健康、质量评分、中继客户端、可靠字节流、媒体分片/NACK/码率控制 | 已实现 | `crates/er-net`，42 项测试 |
 | 控制面：账号、设备、配对、会话、信令、UDP 中继、SQLite、审计 | 已实现 | `crates/er-server`，65 项测试 |
-| 采集/编码/解码（ffmpeg 进程适配，macOS 采集已验证） | 已实现（macOS 生产路径） | `crates/er-media`，94 项测试 |
+| 采集/编码/解码（ffmpeg 进程适配，macOS 采集已验证） | 已实现（macOS 生产路径） | `crates/er-media`；`scripts/verify_real_capture.sh` 实抓 3 秒得 136 帧、帧熵 4.1781 bits/byte（纯色误判有断言拦截） |
 | 输入映射与注入（macOS 真实注入；Win/Linux 代码路径未在本机验证） | 部分验证 | `crates/er-input`，49 项测试 |
 | 文件传输（断点续传、哈希校验、路径沙箱、冲突策略） | 已实现 | `crates/er-files`，62 项测试 |
 | 剪贴板同步（文本、双向、回声抑制、权限） | 已实现 | `crates/er-clipboard`，29 项测试 |
 | 端到端会话（握手→输入→剪贴板→视频→文件） | 已实现 | `crates/er-agent/tests/session_e2e.rs` |
 | 主机守护进程 `er-hostd`（注册→批准→候选→建连→采集推流→注入→收文件） | 已实现（同机双进程验证） | `crates/er-hostd`，配置/身份/令牌单测 4 项 |
 | 控制端 `er-control`（登录→建会话→等批准→选路→解码统计→输入/剪贴板/文件） | 已实现（同机双进程验证） | `crates/er-control`，命令分发/配置/身份单测 4 项 |
-| 双端集成测试（真实 er-server + 两端 runtime，不 mock 传输） | 已实现 | `crates/er-daemon/tests/e2e_duplex.rs`：握手→10 帧解码→输入到达→文件 sha256 一致→剪贴板双向 |
+| 双端集成测试（真实 er-server + 两端 runtime，不 mock 传输） | 已实现 | `crates/er-daemon/tests/e2e_duplex.rs`：直连（握手→10 帧解码→输入→文件 sha256→剪贴板）、强制中继（零直连候选，647 个中继数据报→8 帧→1 输入）、对端静默时的主机会话空闲超时 |
 | Web 控制台（设备、会话、文件、诊断、设置） | 已实现 | `apps/web`，52 项测试 + Playwright 冒烟 |
 | 桌面/移动原生外壳 | 未实现（计划） | 见 `docs/product/requirements.md` |
 
-> 全仓 `cargo test --workspace` 共 480 项通过（3 项按平台忽略）；Web 端 52 项 vitest 通过。
+> 全仓 `cargo test --workspace` 共 484 项通过、0 失败（5 项忽略：平台/权限相关，含需屏幕录制
+> 权限的真实采集用例）；Web 端 52 项 vitest 通过。
 > 未在本机验证的能力（Windows/Linux 注入、iOS 解码、Android 主机）在文档与代码注释中均已标注，
-> 不作为已交付能力。双端 e2e 的边界同样明确：采集用合成帧源、注入用记录式后端（见
-> `docs/architecture/known-gaps.md` G8），编解码、Noise 握手、可靠流、文件与剪贴板都是真实实现。
+> 不作为已交付能力。双端 e2e 的直连与强制中继都走真实控制面与真实 UDP 中继；自动化用例的采集
+> 仍是合成帧源、注入是记录式后端（见 `docs/architecture/known-gaps.md` G8），真实采集由
+> `scripts/verify_real_capture.sh` 单独验证；编解码、Noise 握手、可靠流、文件与剪贴板均为真实实现。
 
 ## 架构一览
 
@@ -82,14 +84,17 @@ docs/            research / architecture / product / operations
 # 1. 全量测试
 cargo test --workspace
 
-# 2. 启动控制面
+# 2. 真实屏幕采集复验（macOS，需要屏幕录制权限；自动化用例标 #[ignore]）
+./scripts/verify_real_capture.sh
+
+# 3. 启动控制面
 cargo run -p er-server -- --config deploy/server.example.json
 curl -s localhost:8787/api/v1/healthz
 
-# 3. Web 控制台
+# 4. Web 控制台
 cd apps/web && npm ci && npm run dev   # http://127.0.0.1:5173
 
-# 4. 网络诊断（真实 STUN 与候选收集）与自检
+# 5. 网络诊断（真实 STUN 与候选收集）与自检
 cargo run -p er-cli -- diagnose
 cargo run -p er-cli -- selftest
 ```

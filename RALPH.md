@@ -66,3 +66,25 @@
   * 文档：README 状态表/双端运行、known-gaps（G1 关闭、G3 接线、新增 G8/G9/G10 边界）、requirements 的 F5–F11 现状。
   * 下一轮：G9（HostRuntime 空闲/心跳超时 + 用例）、强制中继的双端用例、真实桌面（屏幕录制/辅助功能权限）手工复验。
 
+
+- 轮次 2（第三个 worker，2026-11-28）：
+  * G9（主机会话空闲超时）：运行时与用例在起点提交 `0dbb2aa` 已存在，本轮实测复验后关闭文档条目：
+    `HostRuntimeConfig.idle_timeout` 默认 45s（配置项 `idle_timeout_secs`，0 关闭），到期记录
+    `idle-timeout: no peer traffic for <ms>`；`cargo test -p er-daemon --test e2e_duplex` 2 passed，
+    idle 用例 600ms 预算实测 665.8ms 退出、无 HelloAck；known-gaps G9 已标为已修复。
+  * 强制中继双端用例：`forced_relay_carries_video_and_control`（crates/er-daemon/tests/e2e_duplex.rs）
+    不提交任何直连候选，仅用 `POST /sessions/{id}/relay` 的分配；真实 er-server UDP 中继转发
+    647 个数据报，`PathKind::Relay`，8 帧解码，1 条输入控制消息到达主机；测试同时断言中继两个槽位
+    已绑定并读取 `RelayService` 计数器。提交 `48f1786`。
+  * 真实屏幕采集：新增 `scripts/verify_real_capture.sh` + `crates/er-media/tests/real_capture.rs`
+    （`#[ignore]`，3 秒、640x360@15、统计帧数/字节熵/主色占比/颜色数，脚本显式检查
+    CGPreflightScreenCaptureAccess 与 AVFoundation 设备）。本机权限 true，实测 136 帧 / 3009ms，
+    熵 4.1781 bits/byte，7570 种颜色，最大单色占比 0.4542，用例通过。过程中暴露并修复
+    `MacFfmpegCapture` 在消费端停止读取后 `close()`/Drop 与读线程互等的死锁，新增回归测试
+    `close_does_not_deadlock_when_the_consumer_stopped_reading`。提交 `13f4a61`。
+  * 全仓证据：`cargo test --workspace` 484 passed / 0 failed / 5 ignored；`cargo run -p er-cli -- selftest`
+    通过（握手 34ms、文件 262144B 校验一致、回环 rtt 2.02ms）。
+  * 文档：README 状态表/快速开始、known-gaps（G3/G8/G9 与已修复项）、本文件。
+  * 剩余（未完成，需下一轮）：真实输入注入仍未在辅助功能权限下复验（G8 剩余部分）；
+    双机/跨网中继与 NAT 穿透未复验（G10）；真实桌面端到端（er-hostd + er-control 双进程）未在本轮重跑。
+
