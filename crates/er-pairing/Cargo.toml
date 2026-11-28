@@ -1,0 +1,27 @@
+[package]
+name = "er-pairing"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+er-core = { workspace = true }
+serde = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+reqwest = { workspace = true }
+sha2 = { workspace = true }
+hex = { workspace = true }
+rand = { workspace = true }
+rsa = { version = "0.9", features = ["sha2"] }
+aes = "0.8"
+cipher = "0.4"
+rcgen = "0.13"
+quick-xml = "0.36"
+x509-parser = "0.16"
+base64 = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true }
+reqwest = { workspace = true }
+serde_json = { workspace = true }

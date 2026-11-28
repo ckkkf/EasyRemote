@@ -19,6 +19,7 @@ members = [
   "crates/er-sunshine",
   "crates/er-mesh",
   "crates/er-stream",
+  "crates/er-pairing",
   "crates/er-hostd",
   "crates/er-control",
   "crates/er-cli",
