@@ -10,12 +10,16 @@
 //! exchange) lives in the agent's control client and is composed by the
 //! binaries in a later step.
 
+pub mod duplex;
+pub mod node;
+
 use er_core::error::{EasyRemoteError, ErrorCode, Result};
 use er_agent::session::{SessionEvent, SessionHandle};
 use er_media::capture::FrameSource;
 use er_media::decode::{DecodedFrame, Decoder};
 use er_media::encode::Encoder;
 use serde::{Deserialize, Serialize};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -50,10 +54,41 @@ pub fn run_host_media(
     encoder: &mut dyn Encoder,
     max_frames: Option<u64>,
 ) -> Result<HostMediaStats> {
+    // Never asked to stop: the session itself is the only stop condition.
+    let stop = AtomicBool::new(false);
+    run_host_media_to(&session.video_out, source, encoder, max_frames, &stop)
+}
+
+/// Same as [`run_host_media`] but takes the video channel directly and polls a
+/// stop flag, so a daemon can tear the media thread down when the session ends
+/// instead of waiting for the peer to disappear.
+pub fn run_host_media_to(
+    video_out: &tokio::sync::mpsc::Sender<(Vec<u8>, bool)>,
+    source: &mut dyn FrameSource,
+    encoder: &mut dyn Encoder,
+    max_frames: Option<u64>,
+    stop: &AtomicBool,
+) -> Result<HostMediaStats> {
     let started = Instant::now();
     let mut stats = HostMediaStats::default();
     let mut encode_total = Duration::ZERO;
+    // Pace the source to its advertised rate. A real capture already blocks for
+    // a frame interval; a synthetic source produces as fast as it can and would
+    // flood the encoder and the peer. Sleeping only when we are *ahead* of the
+    // schedule keeps the reported fps honest without slowing real capture.
+    let frame_interval = Duration::from_micros(1_000_000 / source.info().fps.max(1) as u64);
     loop {
+        if stop.load(Ordering::Relaxed) {
+            break;
+        }
+        if stats.frames_captured > 0 {
+            let due = started + frame_interval.saturating_mul(stats.frames_captured as u32);
+            if let Some(wait) = due.checked_duration_since(Instant::now()) {
+                if wait > Duration::from_millis(1) {
+                    std::thread::sleep(wait);
+                }
+            }
+        }
         if let Some(limit) = max_frames {
             if stats.frames_captured >= limit {
                 break;
@@ -67,7 +102,7 @@ pub fn run_host_media(
         let units = encoder.push_frame(&frame)?;
         encode_total += t0.elapsed();
         for unit in units {
-            if session.video_out.blocking_send((unit.data.clone(), unit.keyframe)).is_err() {
+            if video_out.blocking_send((unit.data.clone(), unit.keyframe)).is_err() {
                 return Err(EasyRemoteError::new(
                     ErrorCode::SessionExpired,
                     "session closed while sending video",
@@ -81,7 +116,7 @@ pub fn run_host_media(
         }
     }
     for unit in encoder.flush()? {
-        if session.video_out.blocking_send((unit.data.clone(), unit.keyframe)).is_ok() {
+        if video_out.blocking_send((unit.data.clone(), unit.keyframe)).is_ok() {
             stats.frames_sent += 1;
             stats.bytes_sent += unit.data.len() as u64;
             if unit.keyframe {

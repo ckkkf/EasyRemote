@@ -1,0 +1,25 @@
+[package]
+name = "er-control"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "er-control"
+path = "src/main.rs"
+
+[dependencies]
+er-core = { workspace = true }
+er-proto = { workspace = true }
+er-crypto = { workspace = true }
+er-net = { workspace = true }
+er-agent = { workspace = true }
+er-daemon = { workspace = true }
+er-media = { workspace = true }
+er-files = { workspace = true }
+er-clipboard = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }

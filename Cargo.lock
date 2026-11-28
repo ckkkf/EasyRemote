@@ -473,6 +473,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "er-control"
+version = "0.1.0"
+dependencies = [
+ "er-agent",
+ "er-clipboard",
+ "er-core",
+ "er-crypto",
+ "er-daemon",
+ "er-files",
+ "er-media",
+ "er-net",
+ "er-proto",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "er-core"
 version = "0.1.0"
 dependencies = [
@@ -513,14 +533,20 @@ dependencies = [
 name = "er-daemon"
 version = "0.1.0"
 dependencies = [
+ "axum",
  "bytes",
  "er-agent",
+ "er-clipboard",
  "er-core",
  "er-crypto",
+ "er-files",
+ "er-input",
  "er-media",
  "er-net",
  "er-proto",
+ "er-server",
  "serde",
+ "serde_json",
  "tokio",
  "tracing",
 ]
@@ -538,6 +564,26 @@ dependencies = [
  "sha2",
  "tokio",
  "tracing",
+]
+
+[[package]]
+name = "er-hostd"
+version = "0.1.0"
+dependencies = [
+ "er-agent",
+ "er-clipboard",
+ "er-core",
+ "er-crypto",
+ "er-daemon",
+ "er-input",
+ "er-media",
+ "er-net",
+ "er-proto",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]

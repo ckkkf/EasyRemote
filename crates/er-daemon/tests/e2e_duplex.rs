@@ -1,0 +1,555 @@
+//! Real two-sided end-to-end test: er-server + er-hostd runtime + er-control runtime.
+//!
+//! Nothing about the transport is mocked. The test starts the production axum
+//! router on a loopback TCP listener, registers two devices through the real
+//! REST API, opens the real signalling WebSocket, creates and approves a
+//! session, exchanges candidates, and establishes a Noise-secured UDP session
+//! on 127.0.0.1. Video is encoded and decoded by real ffmpeg child processes;
+//! files are written to a real directory and verified by the protocol's
+//! SHA-256 handshake.
+//!
+//! Two deliberate boundaries, both documented:
+//! * capture uses the synthetic frame source because an automated test has no
+//!   screen-recording permission on this host; encoding and decoding stay real;
+//! * input injection uses a recording EventPoster instead of the macOS
+//!   CoreGraphics backend so the test cannot move the user's pointer; the
+//!   protocol path, rate limiting and key bookkeeping are the production ones.
+
+use er_agent::control::{ControlClient, SignalClient};
+use er_agent::session::{establish_controller, establish_host, Role, SessionConfig};
+use er_clipboard::{ClipboardSync, MemoryBackend, SyncConfig};
+use er_core::ids::{SessionId, Id128};
+use er_crypto::identity::{encode_public_key, DeviceIdentity};
+use er_daemon::duplex::{
+    single_display_layout, CaptureSourceKind, ControllerRuntime, ControllerRuntimeConfig,
+    HostRuntime, HostRuntimeConfig,
+};
+use er_input::{EventPoster, InputSession, PlatformEvent, RateLimitPolicy};
+use er_media::capture::CaptureConfig;
+use er_media::decode::DecoderConfig;
+use er_media::encode::EncoderConfig;
+use er_net::path::PathKind;
+use er_proto::api::{
+    CandidateDto, DeviceRegisterResponse, SessionCreateRequest, SessionMode, SessionState,
+    TokenPair,
+};
+use er_proto::capability::{Capabilities, Platform, SessionPermissions};
+use er_proto::control::SignalServerToClient;
+use er_proto::input::{InputEvent, KeyCode};
+use er_server::{app, AppState, ServerConfig};
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use tokio::net::{TcpListener, UdpSocket};
+use tokio::sync::oneshot;
+
+const PASSWORD: &str = "correct horse battery";
+const HEARTBEAT_MS: u64 = 1_000;
+
+struct TestServer {
+    http: String,
+    ws: String,
+    _task: tokio::task::JoinHandle<()>,
+}
+
+async fn start_server() -> TestServer {
+    let config = ServerConfig {
+        bind: "127.0.0.1:0".into(),
+        db_path: ":memory:".into(),
+        jwt_secret: "er-daemon-duplex-jwt-secret-0123456789".into(),
+        ticket_secret: "er-daemon-duplex-ticket-secret-0123456789".into(),
+        relay_bind: "127.0.0.1:0".into(),
+        relay_enabled: false,
+        session_ttl: 600,
+        ticket_ttl: 120,
+        access_token_ttl: 900,
+        refresh_token_ttl: 3_600,
+        pairing_ttl: 300,
+        require_approval: true,
+        relay_allocation_ttl: 60,
+        relay_max_kbps: 8_000,
+        heartbeat_ms: HEARTBEAT_MS,
+        log_level: "warn".into(),
+        log_json: false,
+        ..ServerConfig::default()
+    };
+    let state = AppState::new(config).await.expect("server state");
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind listener");
+    let addr = listener.local_addr().expect("listener address");
+    let router = app(state);
+    let task = tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+    TestServer {
+        http: format!("http://{addr}"),
+        ws: format!("ws://{addr}/api/v1/ws"),
+        _task: task,
+    }
+}
+
+/// Poster that records events instead of touching the desktop.
+struct RecordingPoster {
+    events: Arc<Mutex<Vec<PlatformEvent>>>,
+}
+
+impl EventPoster for RecordingPoster {
+    fn post(&mut self, event: PlatformEvent) -> er_core::error::Result<()> {
+        self.events.lock().unwrap().push(event);
+        Ok(())
+    }
+    fn release_modifiers(&mut self) -> er_core::error::Result<()> {
+        Ok(())
+    }
+    fn backend_name(&self) -> &'static str {
+        "recording"
+    }
+}
+
+/// Read signalling messages until the host is asked to approve a session.
+async fn wait_for_incoming_session(
+    client: &mut SignalClient,
+) -> er_proto::api::SessionDto {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        assert!(!remaining.is_zero(), "timed out waiting for IncomingSession");
+        match tokio::time::timeout(remaining, client.recv()).await {
+            Ok(Some(SignalServerToClient::IncomingSession { session })) => return session,
+            Ok(Some(_)) => continue,
+            Ok(None) => panic!("signalling channel closed while waiting for IncomingSession"),
+            Err(_) => panic!("timed out waiting for IncomingSession"),
+        }
+    }
+}
+
+fn full_permissions() -> SessionPermissions {
+    SessionPermissions {
+        video: true,
+        audio: false,
+        input: true,
+        clipboard: true,
+        files: true,
+        files_write: true,
+    }
+}
+
+fn deterministic_bytes(len: usize, seed: u64) -> Vec<u8> {
+    let mut out = Vec::with_capacity(len);
+    let mut state = seed;
+    for _ in 0..len {
+        state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        out.push((state >> 33) as u8);
+    }
+    out
+}
+
+fn temp_dir(tag: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "er-duplex-{tag}-{}-{}",
+        std::process::id(),
+        Id128::generate().encode()
+    ));
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    dir
+}
+
+async fn wait_clipboard_applied<B: er_clipboard::ClipboardBackend>(
+    session: &er_daemon::duplex::ControllerSession<B>,
+    wanted: u64,
+) -> er_daemon::duplex::ControllerStats {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let stats = session.stats();
+        if stats.clipboard_applied >= wanted {
+            return stats;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "clipboard never reached the controller: {stats:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn real_server_drives_a_duplex_session() {
+    let server = start_server().await;
+    let email = format!("duplex-{}@example.com", Id128::generate().encode());
+
+    // --- accounts and devices through the real REST API ---------------------
+    let mut owner = ControlClient::new(&server.http).expect("control client");
+    let pair: TokenPair = owner.register(&email, PASSWORD, "Duplex Owner").await.expect("register");
+
+    let host_identity = DeviceIdentity::generate();
+    let controller_identity = DeviceIdentity::generate();
+
+    let mut host_admin = ControlClient::new(&server.http).expect("host admin");
+    host_admin.set_access_token(pair.access_token.clone());
+    let host_device: DeviceRegisterResponse = host_admin
+        .register_device(
+            "duplex-host",
+            Capabilities::baseline(Platform::Macos),
+            &encode_public_key(&host_identity.public_key()),
+        )
+        .await
+        .expect("register host");
+
+    let mut controller_admin = ControlClient::new(&server.http).expect("controller admin");
+    controller_admin.set_access_token(pair.access_token.clone());
+    let controller_device: DeviceRegisterResponse = controller_admin
+        .register_device(
+            "duplex-controller",
+            Capabilities::baseline(Platform::Macos),
+            &encode_public_key(&controller_identity.public_key()),
+        )
+        .await
+        .expect("register controller");
+
+    // --- signalling socket for the host ------------------------------------
+    let mut host_signal = SignalClient::connect(
+        &server.ws,
+        host_device.device.id,
+        &host_device.device_token,
+    )
+    .await
+    .expect("host signalling");
+
+    // --- controller creates the session ------------------------------------
+    let mut controller = ControlClient::new(&server.http).expect("controller");
+    controller.set_access_token(pair.access_token.clone());
+    controller.set_device_token(controller_device.device_token.clone());
+    let created = controller
+        .create_session(SessionCreateRequest {
+            target_device_id: host_device.device.id,
+            permissions: Some(full_permissions()),
+            mode: SessionMode::Control,
+            reason: Some("duplex e2e".to_string()),
+        })
+        .await
+        .expect("create session");
+    assert_eq!(created.state, SessionState::Pending);
+    let session_id: SessionId = created.id;
+
+    let incoming = wait_for_incoming_session(&mut host_signal).await;
+    assert_eq!(incoming.id, session_id);
+
+    // --- host approves through REST ----------------------------------------
+    let mut host_device_client = ControlClient::new(&server.http).expect("host device client");
+    host_device_client.set_device_token(host_device.device_token.clone());
+    let approved = host_device_client
+        .approve_session(session_id, None)
+        .await
+        .expect("approve session");
+    assert_eq!(approved.state, SessionState::Approved);
+    let ticket = approved.ticket.clone().expect("approved session has a ticket");
+
+    // --- candidate exchange through the control plane ----------------------
+    let host_socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.expect("host udp"));
+    let controller_socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.expect("controller udp"));
+    let host_addr = host_socket.local_addr().expect("host addr");
+    let controller_addr = controller_socket.local_addr().expect("controller addr");
+
+    let host_candidate = CandidateDto {
+        kind: "host".into(),
+        address: host_addr.to_string(),
+        priority: 100,
+        protocol: "udp".into(),
+        related: None,
+    };
+    let controller_candidate = CandidateDto {
+        kind: "host".into(),
+        address: controller_addr.to_string(),
+        priority: 100,
+        protocol: "udp".into(),
+        related: None,
+    };
+    host_device_client
+        .submit_candidates(session_id, vec![host_candidate])
+        .await
+        .expect("host candidates");
+    controller
+        .submit_candidates(session_id, vec![controller_candidate])
+        .await
+        .expect("controller candidates");
+    let merged = controller
+        .list_candidates(session_id)
+        .await
+        .expect("merged candidates");
+    let remote_candidates: Vec<SocketAddr> = merged
+        .candidates
+        .iter()
+        .filter_map(|candidate| candidate.address.parse::<SocketAddr>().ok())
+        .filter(|addr| *addr != controller_addr)
+        .collect();
+    assert_eq!(
+        remote_candidates,
+        vec![host_addr],
+        "the merged candidate list must contain the host address exactly once"
+    );
+
+    // --- establish the secured peer session --------------------------------
+    let host_identity_for_task = host_identity.clone();
+    let controller_noise_public = controller_identity.noise_static_public();
+    let ticket_for_host = ticket.clone();
+    let host_establish = tokio::spawn(async move {
+        establish_host(
+            host_socket,
+            host_addr,
+            &host_identity_for_task,
+            Some(controller_noise_public),
+            &ticket_for_host,
+            SessionConfig::new(Role::Host, session_id, controller_addr),
+            None,
+            0,
+        )
+        .await
+    });
+
+    let mut controller_config = SessionConfig::new(Role::Controller, session_id, host_addr);
+    controller_config.handshake_timeout = Duration::from_secs(5);
+    let (controller_session, path) = establish_controller(
+        controller_socket,
+        controller_addr,
+        &remote_candidates,
+        None,
+        &controller_identity,
+        Some(host_identity.noise_static_public()),
+        &ticket,
+        controller_config,
+    )
+    .await
+    .expect("controller session");
+    assert_eq!(path, PathKind::Direct, "loopback must take the direct path");
+    let host_session = host_establish
+        .await
+        .expect("host establish task")
+        .expect("host session");
+
+    // --- host runtime -------------------------------------------------------
+    let capture = CaptureConfig {
+        width: 320,
+        height: 180,
+        fps: 15,
+        ..Default::default()
+    };
+    let encoder = EncoderConfig::new(320, 180, 15, 800);
+    let receive_dir = temp_dir("receive");
+    let mut host_config = HostRuntimeConfig::new("duplex-host", capture.clone(), encoder);
+    host_config.source = CaptureSourceKind::Synthetic;
+    host_config.receive_dir = receive_dir.clone();
+    host_config.max_frames = None;
+    host_config.permissions = full_permissions();
+    host_config.clipboard_poll = Duration::from_millis(20);
+
+    let mut sync_config = SyncConfig::default();
+    sync_config.poll_interval = Duration::from_millis(20);
+    let host_clipboard = Arc::new(
+        ClipboardSync::new(MemoryBackend::new(), host_device.device.id, sync_config.clone())
+            .expect("host clipboard")
+            .with_permission(true),
+    );
+    host_clipboard
+        .write_local("from-host-clipboard")
+        .await
+        .expect("seed host clipboard");
+
+    let recorded = Arc::new(Mutex::new(Vec::new()));
+    let input = InputSession::new(
+        RecordingPoster {
+            events: Arc::clone(&recorded),
+        },
+        single_display_layout(320, 180),
+        RateLimitPolicy::default(),
+    );
+
+    let (host_shutdown_tx, host_shutdown_rx) = oneshot::channel();
+    let host_runtime = HostRuntime::new(
+        session_id,
+        host_config,
+        Some(host_clipboard),
+        Some(input),
+    );
+    let host_task = tokio::spawn(host_runtime.run(host_session, host_shutdown_rx));
+
+    // --- controller runtime -------------------------------------------------
+    let controller_clipboard = Arc::new(
+        ClipboardSync::new(MemoryBackend::new(), controller_device.device.id, sync_config)
+            .expect("controller clipboard")
+            .with_permission(true),
+    );
+    let controller_runtime = ControllerRuntime {
+        session_id,
+        local_device: controller_device.device.id,
+        config: ControllerRuntimeConfig {
+            decoder: DecoderConfig::default(),
+            clipboard_poll: Duration::from_millis(20),
+            max_frames: None,
+            device_name: "duplex-controller".into(),
+            requested: full_permissions(),
+        },
+        clipboard: Some(controller_clipboard),
+    };
+    let controller_session = controller_runtime
+        .start(controller_session)
+        .expect("controller runtime");
+
+    // Video: at least ten real decoded pictures.
+    let stats = controller_session
+        .wait_for_decoded_frames(10, Duration::from_secs(30))
+        .await
+        .expect("decode");
+    assert!(
+        stats.frames_received >= 10,
+        "only {} video frames arrived",
+        stats.frames_received
+    );
+    assert_eq!((stats.width, stats.height), (320, 180));
+    assert!(stats.bytes_received > 0, "no video bytes arrived");
+
+    // Clipboard: host -> controller first, then controller -> host.
+    wait_clipboard_applied(&controller_session, 1).await;
+    controller_session
+        .send_clipboard_text("from-controller-clipboard")
+        .await
+        .expect("send clipboard");
+
+    // Input: two key events and a pointer move must reach the host.
+    controller_session
+        .send_input(InputEvent::Key {
+            code: KeyCode::new(0x04),
+            pressed: true,
+            modifiers: 0,
+        })
+        .await
+        .expect("key down");
+    controller_session
+        .send_input(InputEvent::Key {
+            code: KeyCode::new(0x04),
+            pressed: false,
+            modifiers: 0,
+        })
+        .await
+        .expect("key up");
+    controller_session
+        .send_input(InputEvent::PointerMove {
+            x: 0.25,
+            y: 0.5,
+            absolute: true,
+            display: 0,
+        })
+        .await
+        .expect("pointer move");
+
+    // File: controller -> host, with the protocol's digest verification.
+    let payload = deterministic_bytes(256 * 1024, 21);
+    let source_dir = temp_dir("source");
+    let source = source_dir.join("duplex-payload.bin");
+    std::fs::write(&source, &payload).expect("write source");
+    let (expected_bytes, expected_sha) = er_files::hash::hash_file(&source)
+        .await
+        .expect("hash source");
+    assert_eq!(expected_bytes, payload.len() as u64);
+    let outcome = controller_session
+        .send_file(&source, er_files::SenderConfig::default(), Duration::from_secs(60))
+        .await
+        .expect("file transfer");
+    assert_eq!(outcome.sha256, expected_sha, "sender digest mismatch");
+    assert_eq!(outcome.bytes, expected_bytes);
+
+    let controller_report = controller_session
+        .finish(Duration::from_secs(10))
+        .await
+        .expect("controller report");
+    assert!(controller_report.hello_acked, "controller never saw the HelloAck");
+    assert!(
+        controller_report.stats.frames_decoded >= 10,
+        "controller decoded only {} frames",
+        controller_report.stats.frames_decoded
+    );
+    assert_eq!(controller_report.stats.width, 320);
+    assert_eq!(
+        controller_report.clipboard_last_text.as_deref(),
+        Some("from-host-clipboard"),
+        "host clipboard text did not reach the controller"
+    );
+
+    // The controller sent End; the host runtime must finish on its own.
+    let host_report = tokio::time::timeout(Duration::from_secs(20), host_task)
+        .await
+        .expect("host task finished")
+        .expect("host task joins")
+        .expect("host report");
+    let _ = host_shutdown_tx.send(());
+
+    assert!(host_report.hello_acked, "host never answered the Hello");
+    assert!(
+        host_report.input_events >= 3,
+        "host saw only {} input events",
+        host_report.input_events
+    );
+    assert!(
+        host_report.input_injected >= 3,
+        "injector accepted only {} events",
+        host_report.input_injected
+    );
+    assert!(
+        matches!(recorded.lock().unwrap().first(), Some(PlatformEvent::Key { pressed: true, .. })),
+        "the first injected event was not a key press: {:?}",
+        recorded.lock().unwrap()
+    );
+    assert!(
+        host_report.clipboard_updates >= 1,
+        "host saw no clipboard update"
+    );
+    assert_eq!(
+        host_report.clipboard_last_text.as_deref(),
+        Some("from-controller-clipboard"),
+        "controller clipboard text did not reach the host"
+    );
+    assert!(
+        host_report.video_frames_sent > 0,
+        "host sent no encoded frames"
+    );
+    assert_eq!(
+        host_report.files_received.len(),
+        1,
+        "host reported files: {:?} (failures {}): {:?}",
+        host_report.files_received,
+        host_report.file_failures,
+        host_report.media_error
+    );
+    let received = &host_report.files_received[0];
+    assert_eq!(received.bytes, payload.len() as u64);
+    assert_eq!(received.sha256, expected_sha);
+    let written = std::fs::read(&received.path).expect("read received file");
+    assert_eq!(written, payload, "received bytes differ from the source");
+
+    // The session must have closed through the peer End message, not a timeout.
+    assert_eq!(controller_report.closed, None);
+    assert!(
+        host_report.closed.as_deref().map(|reason| reason.contains("controller-finished")).unwrap_or(false),
+        "host closed for an unexpected reason: {:?}",
+        host_report.closed
+    );
+
+    println!(
+        "duplex e2e: decoded={} received={} host_sent={} keyframes={} input={} injected={}          clipboard(controller)={:?} clipboard(host)={:?} file={}B sha256={} path={}",
+        controller_report.stats.frames_decoded,
+        controller_report.stats.frames_received,
+        host_report.video_frames_sent,
+        host_report.video_keyframes,
+        host_report.input_events,
+        host_report.input_injected,
+        controller_report.clipboard_last_text,
+        host_report.clipboard_last_text,
+        received.bytes,
+        received.sha256,
+        received.path.display()
+    );
+
+    std::fs::remove_dir_all(&receive_dir).ok();
+    std::fs::remove_dir_all(&source_dir).ok();
+}

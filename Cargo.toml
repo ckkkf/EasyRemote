@@ -12,6 +12,8 @@ members = [
   "crates/er-server",
   "crates/er-agent",
   "crates/er-daemon",
+  "crates/er-hostd",
+  "crates/er-control",
   "crates/er-cli",
 ]
 

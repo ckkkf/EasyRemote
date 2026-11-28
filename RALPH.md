@@ -41,3 +41,11 @@
 ## 完成定义（Ralph 可报告完成的条件）
 
 验收 1-6 全部满足，且 cargo test --workspace 与 cargo run -p er-cli -- selftest 在最后一轮实测通过。
+
+
+## 进度记录
+
+- 轮次 1（2026-11-28）：搭出 crates/er-hostd、crates/er-control、er-daemon 的 node/duplex 模块与 tests/e2e_duplex.rs；
+  编译通过（仅警告），但双端测试在 host 任务 25s 处超时（e2e_duplex.rs:482），未达验收 3。
+  下一轮起点：定位 host 任务阻塞点（会话批准→候选交换→establish_host 哪一步未推进），再跑 e2e。
+

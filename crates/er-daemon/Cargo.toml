@@ -11,7 +11,15 @@ er-crypto = { workspace = true }
 er-net = { workspace = true }
 er-agent = { workspace = true }
 er-media = { workspace = true }
+er-files = { workspace = true }
+er-clipboard = { workspace = true }
+er-input = { workspace = true }
 serde = { workspace = true }
+serde_json = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
 bytes = { workspace = true }
+
+[dev-dependencies]
+er-server = { workspace = true }
+axum = { workspace = true }

@@ -1,0 +1,340 @@
+//! Shared node plumbing for the two binaries: configuration, secret storage,
+//! device enrolment and candidate helpers.
+//!
+//! The configuration is JSON so it needs no extra parser. Everything that
+//! carries a credential is written with mode 0600 on Unix:
+//!
+//! * \`identity.json\` - long-term Ed25519/X25519 keys (written by er-crypto),
+//! * \`device.json\` - the device id and the one-time device token issued at
+//!   registration.
+//!
+//! Passwords are only used to obtain access tokens; they are never persisted.
+
+use er_agent::control::ControlClient;
+use er_core::error::{EasyRemoteError, ErrorCode, Result};
+use er_core::ids::DeviceId;
+use er_crypto::identity::{encode_public_key, DeviceIdentity};
+use er_proto::api::{CandidateDto, DeviceDto};
+use er_proto::capability::{Capabilities, Platform};
+use serde::{Deserialize, Serialize};
+use std::io::Write;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::path::{Path, PathBuf};
+
+use crate::duplex::CaptureSourceKind;
+
+/// Configuration shared by \`er-hostd\` and \`er-control\`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct NodeConfig {
+    /// Control-plane base URL, e.g. \`http://127.0.0.1:8080\`.
+    pub server_url: String,
+    pub email: String,
+    pub password: String,
+    /// Name this node registers under.
+    pub device_name: String,
+    /// Directory for the identity and the device token.
+    pub data_dir: PathBuf,
+    /// Directory received files are written to (host only).
+    pub receive_dir: PathBuf,
+    /// Host: approve every incoming session automatically.
+    pub auto_approve: bool,
+    /// Host: publish/apply the text clipboard.
+    pub clipboard_enabled: bool,
+    /// Host: allow the controller to overwrite the local clipboard. Off by
+    /// default because receiving writes is the invasive direction.
+    pub clipboard_allow_remote_write: bool,
+    /// Controller: accept clipboard text from the host.
+    pub clipboard_accept: bool,
+    pub capture_width: u32,
+    pub capture_height: u32,
+    pub capture_fps: u32,
+    pub capture_source: CaptureSourceKind,
+    pub bitrate_kbps: u32,
+    pub gop: u32,
+    /// Host: stop after this many encoded frames (None = run until the session ends).
+    pub max_frames: Option<u64>,
+    /// Controller: how long to wait for the host's approval.
+    pub approve_timeout_secs: u64,
+    /// Controller: how long to keep the session open before finishing.
+    pub session_secs: u64,
+    /// Optional STUN servers passed to candidate gathering.
+    pub stun_servers: Vec<String>,
+}
+
+impl Default for NodeConfig {
+    fn default() -> Self {
+        let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."));
+        Self {
+            server_url: "http://127.0.0.1:8080".to_string(),
+            email: String::new(),
+            password: String::new(),
+            device_name: "easyremote-node".to_string(),
+            data_dir: home.join(".easyremote"),
+            receive_dir: home.join("Downloads").join("EasyRemote"),
+            auto_approve: true,
+            clipboard_enabled: false,
+            clipboard_allow_remote_write: false,
+            clipboard_accept: true,
+            capture_width: 1280,
+            capture_height: 720,
+            capture_fps: 30,
+            capture_source: CaptureSourceKind::Platform,
+            bitrate_kbps: 4_000,
+            gop: 60,
+            max_frames: None,
+            approve_timeout_secs: 120,
+            session_secs: 30,
+            stun_servers: Vec::new(),
+        }
+    }
+}
+
+impl NodeConfig {
+    pub fn load(path: impl AsRef<Path>) -> Result<Self> {
+        let raw = std::fs::read_to_string(path.as_ref()).map_err(|err| {
+            EasyRemoteError::new(
+                ErrorCode::ConfigInvalid,
+                format!("cannot read {}: {err}", path.as_ref().display()),
+            )
+        })?;
+        let cfg: NodeConfig = serde_json::from_str(&raw).map_err(|err| {
+            EasyRemoteError::new(ErrorCode::ConfigInvalid, "configuration is not valid JSON")
+                .with_detail(err.to_string())
+        })?;
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        if self.server_url.trim().is_empty() {
+            return Err(EasyRemoteError::new(
+                ErrorCode::ConfigInvalid,
+                "server_url must not be empty",
+            ));
+        }
+        if self.email.trim().is_empty() || self.password.is_empty() {
+            return Err(EasyRemoteError::new(
+                ErrorCode::ConfigInvalid,
+                "email and password are required to obtain an access token",
+            ));
+        }
+        if self.device_name.trim().is_empty() {
+            return Err(EasyRemoteError::new(
+                ErrorCode::ConfigInvalid,
+                "device_name must not be empty",
+            ));
+        }
+        if self.capture_width == 0
+            || self.capture_height == 0
+            || self.capture_width % 2 != 0
+            || self.capture_height % 2 != 0
+        {
+            return Err(EasyRemoteError::new(
+                ErrorCode::ConfigInvalid,
+                "capture width/height must be even and positive",
+            ));
+        }
+        if !(1..=120).contains(&self.capture_fps) {
+            return Err(EasyRemoteError::new(
+                ErrorCode::ConfigInvalid,
+                "capture_fps outside 1..=120",
+            ));
+        }
+        if self.bitrate_kbps < 32 {
+            return Err(EasyRemoteError::new(
+                ErrorCode::ConfigInvalid,
+                "bitrate_kbps must be at least 32",
+            ));
+        }
+        if self.data_dir.as_os_str().is_empty() {
+            return Err(EasyRemoteError::new(
+                ErrorCode::ConfigInvalid,
+                "data_dir must not be empty",
+            ));
+        }
+        Ok(())
+    }
+
+    /// WebSocket signalling URL derived from the HTTP base URL.
+    pub fn ws_url(&self) -> String {
+        let base = self.server_url.trim_end_matches('/');
+        let base = if let Some(rest) = base.strip_prefix("https://") {
+            format!("wss://{rest}")
+        } else if let Some(rest) = base.strip_prefix("http://") {
+            format!("ws://{rest}")
+        } else {
+            base.to_string()
+        };
+        format!("{base}/api/v1/ws")
+    }
+
+    pub fn identity_path(&self) -> PathBuf {
+        self.data_dir.join("identity.json")
+    }
+}
+
+/// The device identity + token this node enrolled with.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StoredDevice {
+    pub device_id: String,
+    pub device_name: String,
+    pub device_token: String,
+}
+
+impl StoredDevice {
+    pub fn device_id(&self) -> Result<DeviceId> {
+        self.device_id.parse().map_err(|err| {
+            EasyRemoteError::new(
+                ErrorCode::AuthTokenInvalid,
+                "stored device id is not a valid identifier",
+            )
+            .with_detail(format!("{err:?}"))
+        })
+    }
+
+    pub fn path(data_dir: &Path) -> PathBuf {
+        data_dir.join("device.json")
+    }
+
+    pub fn load(data_dir: &Path) -> Result<Option<Self>> {
+        let path = Self::path(data_dir);
+        if !path.exists() {
+            return Ok(None);
+        }
+        let raw = std::fs::read_to_string(&path).map_err(|err| {
+            EasyRemoteError::new(
+                ErrorCode::InternalStorage,
+                format!("cannot read {}: {err}", path.display()),
+            )
+        })?;
+        let stored: Self = serde_json::from_str(&raw).map_err(|err| {
+            EasyRemoteError::new(ErrorCode::InternalStorage, "device.json is malformed")
+                .with_detail(err.to_string())
+        })?;
+        Ok(Some(stored))
+    }
+
+    pub fn save(&self, data_dir: &Path) -> Result<()> {
+        std::fs::create_dir_all(data_dir).map_err(|err| {
+            EasyRemoteError::new(
+                ErrorCode::InternalStorage,
+                format!("cannot create {}: {err}", data_dir.display()),
+            )
+        })?;
+        let path = Self::path(data_dir);
+        let body = serde_json::to_vec_pretty(self)?;
+        let tmp = path.with_extension("tmp");
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&tmp).map_err(|err| {
+            EasyRemoteError::new(
+                ErrorCode::InternalStorage,
+                format!("cannot write {}: {err}", tmp.display()),
+            )
+        })?;
+        file.write_all(&body).map_err(|err| {
+            EasyRemoteError::new(ErrorCode::InternalStorage, format!("write failed: {err}"))
+        })?;
+        file.sync_all().ok();
+        std::fs::rename(&tmp, &path).map_err(|err| {
+            EasyRemoteError::new(
+                ErrorCode::InternalStorage,
+                format!("cannot publish {}: {err}", path.display()),
+            )
+        })?;
+        Ok(())
+    }
+}
+
+/// Log in, then reuse the stored device token or register this device once.
+pub async fn ensure_device(
+    config: &NodeConfig,
+    client: &mut ControlClient,
+    identity: &DeviceIdentity,
+) -> Result<StoredDevice> {
+    client.login(&config.email, &config.password).await?;
+    if let Some(stored) = StoredDevice::load(&config.data_dir)? {
+        client.set_device_token(stored.device_token.clone());
+        return Ok(stored);
+    }
+    let registered = client
+        .register_device(
+            &config.device_name,
+            Capabilities::baseline(Platform::current()),
+            &encode_public_key(&identity.public_key()),
+        )
+        .await?;
+    let stored = StoredDevice {
+        device_id: registered.device.id.to_string(),
+        device_name: registered.device.name.clone(),
+        device_token: registered.device_token,
+    };
+    stored.save(&config.data_dir)?;
+    Ok(stored)
+}
+
+/// Host candidates for a bound socket, plus loopback so two processes on one
+/// machine can connect without a LAN.
+pub fn dial_candidates(socket_addr: SocketAddr) -> Vec<CandidateDto> {
+    let mut candidates: Vec<CandidateDto> = er_net::candidate::host_candidates(socket_addr)
+        .iter()
+        .map(|candidate| candidate.to_dto())
+        .collect();
+    if !candidates
+        .iter()
+        .any(|candidate| candidate.address == socket_addr.to_string())
+    {
+        candidates.push(CandidateDto {
+            kind: "host".to_string(),
+            address: socket_addr.to_string(),
+            priority: 100,
+            protocol: "udp".to_string(),
+            related: None,
+        });
+    }
+    let loopback = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), socket_addr.port());
+    if !candidates
+        .iter()
+        .any(|candidate| candidate.address == loopback.to_string())
+    {
+        candidates.push(CandidateDto {
+            kind: "host".to_string(),
+            address: loopback.to_string(),
+            priority: 100,
+            protocol: "udp".to_string(),
+            related: None,
+        });
+    }
+    candidates
+}
+
+/// Peer addresses from a merged candidate list, excluding our own socket.
+pub fn peer_addresses(candidates: &[CandidateDto], own: SocketAddr) -> Vec<SocketAddr> {
+    let mut out = Vec::new();
+    for candidate in candidates {
+        if let Ok(addr) = candidate.address.parse::<SocketAddr>() {
+            if addr != own && !out.contains(&addr) {
+                out.push(addr);
+            }
+        }
+    }
+    out
+}
+
+/// Find a device by id or name in the account's device list.
+pub fn find_device<'a>(devices: &'a [DeviceDto], selector: &str) -> Option<&'a DeviceDto> {
+    devices
+        .iter()
+        .find(|device| device.id.to_string() == selector || device.name == selector)
+}
+
+/// Human readable relay endpoint parse: "host:port".
+pub fn parse_endpoint(raw: &str) -> Option<SocketAddr> {
+    raw.parse().ok()
+}
