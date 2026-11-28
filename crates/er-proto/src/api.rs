@@ -213,6 +213,8 @@ pub struct CandidateListDto {
 pub struct RelayAllocation {
     /// UDP address of the relay, e.g. "relay.example.com:3478".
     pub endpoint: String,
+    /// Allocation tag carried in every relay datagram.
+    pub tag: u32,
     /// Opaque relay credential; the relay verifies it per datagram.
     pub token: String,
     pub expires_at: TimestampMs,

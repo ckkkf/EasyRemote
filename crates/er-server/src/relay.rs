@@ -206,6 +206,7 @@ impl RelayService {
         tracing::info!(session_id = %session_id, tag, expires_at, "relay allocation created");
         Ok(RelayAllocation {
             endpoint: self.config.endpoint.clone(),
+            tag,
             token,
             expires_at,
             max_kbps: self.config.max_kbps,

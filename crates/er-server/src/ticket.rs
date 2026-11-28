@@ -171,8 +171,10 @@ pub fn verify_ticket(secret: &[u8], token: &str, now_ms: i64) -> Result<SessionT
 pub fn sign_relay_token(secret: &[u8], tag: u32, session_id: SessionId, expires_at: i64) -> String {
     let message = format!("relay|{tag}|{session_id}|{expires_at}");
     let signature = hmac_sha256(secret, message.as_bytes());
+    // The tag is embedded so a client can address the allocation without a
+    // second round trip; it is covered by the MAC above.
     format!(
-        "{RELAY_TOKEN_PREFIX}.{expires_at}.{}",
+        "{RELAY_TOKEN_PREFIX}.{tag}.{expires_at}.{}",
         b64url_encode(&signature)
     )
 }
@@ -186,13 +188,14 @@ pub fn verify_relay_token(
     now_ms: i64,
 ) -> Result<()> {
     let mut parts = token.split('.');
-    let (version, expires, signature_b64) =
-        match (parts.next(), parts.next(), parts.next(), parts.next()) {
-            (Some(v), Some(e), Some(s), None) => (v, e, s),
+    // version.tag.expires.signature
+    let (version, token_tag, expires, signature_b64) =
+        match (parts.next(), parts.next(), parts.next(), parts.next(), parts.next()) {
+            (Some(v), Some(t), Some(e), Some(s), None) => (v, t, e, s),
             _ => {
                 return Err(EasyRemoteError::new(
                     ErrorCode::NetRelayRejected,
-                    "relay token must have three segments",
+                    "relay token must have four segments",
                 ))
             }
         };
@@ -200,6 +203,15 @@ pub fn verify_relay_token(
         return Err(EasyRemoteError::new(
             ErrorCode::NetRelayRejected,
             "unsupported relay token",
+        ));
+    }
+    let embedded_tag = token_tag.parse::<u32>().map_err(|_| {
+        EasyRemoteError::new(ErrorCode::NetRelayRejected, "relay token tag is malformed")
+    })?;
+    if embedded_tag != tag {
+        return Err(EasyRemoteError::new(
+            ErrorCode::NetRelayRejected,
+            "relay token tag mismatch",
         ));
     }
     let expires_at = expires.parse::<i64>().map_err(|_| {

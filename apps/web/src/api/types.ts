@@ -202,6 +202,8 @@ export interface CandidateListDto {
 
 export interface RelayAllocation {
   endpoint: string;
+  /** Allocation tag carried in every relay datagram. */
+  tag: number;
   token: string;
   expires_at: TimestampMs;
   max_kbps: number;

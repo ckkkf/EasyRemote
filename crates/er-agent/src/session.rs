@@ -21,6 +21,7 @@ use er_crypto::identity::DeviceIdentity;
 use er_crypto::record::{PacketReceiver, PacketSender, SessionKeys, SymmetricKey};
 use er_crypto::ticket::ticket_digest;
 use er_net::media_transport::{MediaReceiver, MediaSender, MediaEvent, ReceivedFrame};
+use er_net::path::PathKind;
 use er_net::reliable::{FrameReader, ReliableConfig, ReliableReceiver, ReliableSender};
 use er_net::Dest;
 use er_proto::framing::Frame;
@@ -83,6 +84,16 @@ pub struct SessionHandle {
     local: SocketAddr,
 }
 
+impl std::fmt::Debug for SessionHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SessionHandle")
+            .field("session_tag", &self.session_tag)
+            .field("remote", &self.remote)
+            .field("local", &self.local)
+            .finish_non_exhaustive()
+    }
+}
+
 impl SessionHandle {
     pub fn local_addr(&self) -> SocketAddr {
         self.local
@@ -124,15 +135,243 @@ pub async fn establish(
         Role::Controller => PeerHandshake::initiator(&local_static, peer_static, &prologue)?,
         Role::Host => PeerHandshake::responder(&local_static, peer_static, &prologue)?,
     };
-    let established = drive_handshake(&socket, remote, handshake, config.handshake_timeout).await?;
+    establish_via(
+        socket,
+        local,
+        remote,
+        Dest::Direct(remote),
+        identity,
+        peer_static,
+        ticket,
+        config,
+    )
+    .await
+}
+
+
+/// Establish a session over an explicit path (direct peer address or relay).
+pub async fn establish_via(
+    socket: Arc<UdpSocket>,
+    local: SocketAddr,
+    remote: SocketAddr,
+    dest: Dest,
+    identity: &DeviceIdentity,
+    peer_static: Option<[u8; 32]>,
+    ticket: &str,
+    config: SessionConfig,
+) -> Result<SessionHandle> {
+    let prologue = ticket_digest(ticket);
+    let local_static = identity.noise_static_secret();
+    let handshake = match config.role {
+        Role::Controller => PeerHandshake::initiator(&local_static, peer_static, &prologue)?,
+        Role::Host => PeerHandshake::responder(&local_static, peer_static, &prologue)?,
+    };
+    let established = drive_handshake(&socket, remote, &dest, handshake, config.handshake_timeout).await?;
     let keys = SessionKeys::derive(&established.handshake_hash, ticket.as_bytes())
         .map_err(|e| EasyRemoteError::new(ErrorCode::SessionHandshakeFailed, e.to_string()))?;
-    build_session(socket, local, remote, config, established, keys).await
+    build_session(socket, local, remote, dest, config, established, keys).await
+}
+
+/// Host side: wait for the first handshake datagram from any source, learn the
+/// peer address (this is what makes hole punching and relay paths equivalent),
+/// then complete the handshake towards that address.
+pub async fn establish_host(
+    socket: Arc<UdpSocket>,
+    local: SocketAddr,
+    identity: &DeviceIdentity,
+    peer_static: Option<[u8; 32]>,
+    ticket: &str,
+    config: SessionConfig,
+    relay_endpoint: Option<SocketAddr>,
+    relay_tag: u32,
+) -> Result<SessionHandle> {
+    if let Some(endpoint) = relay_endpoint {
+        // The relay only forwards once both slots have spoken, so the host has to
+        // announce itself before it can receive the controller's message 1.
+        let client = er_net::relay::RelayClient::new(
+            socket.clone(),
+            endpoint,
+            relay_tag,
+            er_net::relay::slot::HOST,
+        );
+        let header = MediaHeader {
+            kind: MediaKind::Probe,
+            session_tag: 0,
+            seq: 0,
+            frame_id: 0,
+            fragment_index: 0,
+            fragment_count: 1,
+        };
+        let probe = header.encode_vec().to_vec();
+        for _ in 0..3 {
+            let _ = client.send(&probe).await;
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+    let deadline = Instant::now() + config.handshake_timeout;
+    let mut buf = vec![0u8; 4096];
+    let peer = loop {
+        let wait = Duration::from_millis(400)
+            .min(deadline.saturating_duration_since(Instant::now()));
+        if wait.is_zero() {
+            return Err(EasyRemoteError::new(
+                ErrorCode::SessionHandshakeFailed,
+                "no peer handshake arrived",
+            ));
+        }
+        match tokio::time::timeout(wait, socket.recv_from(&mut buf)).await {
+            Ok(Ok((n, from))) => {
+                // Relay traffic arrives wrapped; unwrap before inspecting it.
+                let payload = match relay_endpoint {
+                    Some(endpoint) if endpoint == from => {
+                        match er_net::relay::decode_datagram(&buf[..n]) {
+                            Ok((_, payload)) => payload,
+                            Err(_) => continue,
+                        }
+                    }
+                    _ => &buf[..n],
+                };
+                if let Ok((header, _)) =
+                    MediaHeader::decode(bytes::Bytes::copy_from_slice(payload))
+                {
+                    if header.kind == MediaKind::Handshake {
+                        break from;
+                    }
+                }
+            }
+            Ok(Err(e)) => {
+                return Err(EasyRemoteError::new(
+                    ErrorCode::SessionHandshakeFailed,
+                    format!("recv handshake: {e}"),
+                ))
+            }
+            Err(_) => continue,
+        }
+    };
+    let dest = match relay_endpoint {
+        Some(endpoint) if endpoint == peer => Dest::Relay(er_net::relay::RelayClient::new(
+            socket.clone(),
+            endpoint,
+            relay_tag,
+            er_net::relay::slot::HOST,
+        )),
+        _ => Dest::Direct(peer),
+    };
+    // The controller keeps retransmitting message 1 until it sees message 2, so a
+    // fresh responder handshake towards the learned address is safe.
+    let mut config = config;
+    config.handshake_timeout = Duration::from_secs(5);
+    establish_via(socket, local, peer, dest, identity, peer_static, ticket, config).await
+}
+
+/// Controller side: try candidates in priority order, then fall back to the
+/// relay allocation. Returns the session and the path that actually worked.
+pub async fn establish_controller(
+    socket: Arc<UdpSocket>,
+    local: SocketAddr,
+    candidates: &[SocketAddr],
+    relay: Option<(SocketAddr, u32)>,
+    identity: &DeviceIdentity,
+    peer_static: Option<[u8; 32]>,
+    ticket: &str,
+    config: SessionConfig,
+) -> Result<(SessionHandle, PathKind)> {
+    let mut last_error = None;
+    for candidate in candidates {
+        let mut attempt = config.clone();
+        attempt.handshake_timeout = config.handshake_timeout.min(Duration::from_millis(1200));
+        match establish_via(
+            socket.clone(),
+            local,
+            *candidate,
+            Dest::Direct(*candidate),
+            identity,
+            peer_static,
+            ticket,
+            attempt,
+        )
+        .await
+        {
+            Ok(handle) => return Ok((handle, PathKind::Direct)),
+            Err(err) => {
+                tracing::debug!(candidate = %candidate, error = %err, "direct path failed");
+                last_error = Some(err);
+            }
+        }
+    }
+    if let Some((endpoint, tag)) = relay {
+        let relay_client = er_net::relay::RelayClient::new(
+            socket.clone(),
+            endpoint,
+            tag,
+            er_net::relay::slot::CONTROLLER,
+        );
+        let mut attempt = config;
+        attempt.handshake_timeout = Duration::from_secs(5);
+        match establish_via(
+            socket.clone(),
+            local,
+            endpoint,
+            Dest::Relay(relay_client),
+            identity,
+            peer_static,
+            ticket,
+            attempt,
+        )
+        .await
+        {
+            Ok(handle) => return Ok((handle, PathKind::Relay)),
+            Err(err) => last_error = Some(err),
+        }
+    }
+    Err(EasyRemoteError::new(
+        ErrorCode::NetNoCandidatePair,
+        "no usable path to the peer",
+    )
+    .with_detail(
+        last_error
+            .map(|e| e.to_string())
+            .unwrap_or_else(|| "no candidate and no relay".to_string()),
+    ))
+}
+
+
+/// Strip the relay header from an inbound datagram. The relay is a dumb
+/// forwarder: it prepends [tag u32][slot u8] that the peers must validate.
+fn strip_relay<'a>(dest: &Dest, datagram: &'a [u8]) -> Result<&'a [u8]> {
+    match dest {
+        Dest::Direct(_) => Ok(datagram),
+        Dest::Relay(client) => {
+            let (header, payload) = er_net::relay::decode_datagram(datagram)?;
+            if header.tag != client.tag() {
+                return Err(EasyRemoteError::new(
+                    ErrorCode::NetRelayRejected,
+                    "relay tag mismatch",
+                ));
+            }
+            Ok(payload)
+        }
+    }
+}
+
+async fn send_via(dest: &Dest, socket: &UdpSocket, remote: SocketAddr, bytes: &[u8]) -> Result<()> {
+    match dest {
+        Dest::Direct(_) => {
+            socket.send_to(bytes, remote).await.map_err(|e| {
+                EasyRemoteError::new(ErrorCode::SessionHandshakeFailed, format!("send: {e}"))
+            })?;
+        }
+        Dest::Relay(client) => {
+            client.send(bytes).await?;
+        }
+    }
+    Ok(())
 }
 
 async fn drive_handshake(
     socket: &UdpSocket,
     remote: SocketAddr,
+    dest: &Dest,
     mut handshake: PeerHandshake,
     timeout: Duration,
 ) -> Result<Established> {
@@ -159,7 +398,7 @@ async fn drive_handshake(
         // Responder: wait for message 1 first.
         let mut attempts = 0u32;
         let msg1 = loop {
-            match recv_handshake_body(socket, remote, deadline).await {
+            match recv_handshake_body(socket, remote, dest, deadline).await {
                 Ok(body) => break body,
                 Err(e) => {
                     attempts += 1;
@@ -173,10 +412,8 @@ async fn drive_handshake(
         let msg2 = handshake.write_message(&[])?;
         let mut attempts = 0u32;
         loop {
-            socket.send_to(&mk(&msg2), remote).await.map_err(|e| {
-                EasyRemoteError::new(ErrorCode::SessionHandshakeFailed, format!("send handshake: {e}"))
-            })?;
-            match recv_handshake_body(socket, remote, deadline).await {
+            send_via(dest, socket, remote, &mk(&msg2)).await?;
+            match recv_handshake_body(socket, remote, dest, deadline).await {
                 Ok(body) if body.len() > 1 => {
                     handshake.read_message(&body)?;
                     break;
@@ -201,10 +438,8 @@ async fn drive_handshake(
     let msg1 = handshake.write_message(&[])?;
     let mut attempts = 0u32;
     let msg2 = loop {
-        socket.send_to(&mk(&msg1), remote).await.map_err(|e| {
-            EasyRemoteError::new(ErrorCode::SessionHandshakeFailed, format!("send handshake: {e}"))
-        })?;
-        match recv_handshake_body(socket, remote, deadline).await {
+        send_via(dest, socket, remote, &mk(&msg1)).await?;
+        match recv_handshake_body(socket, remote, dest, deadline).await {
             Ok(body) => break body,
             Err(_) => {
                 attempts += 1;
@@ -222,7 +457,7 @@ async fn drive_handshake(
     // Message 3 is the last one; send it a few times because the peer may have
     // lost the first copy while retransmitting message 2.
     for _ in 0..3 {
-        socket.send_to(&mk(&msg3), remote).await.ok();
+        send_via(dest, socket, remote, &mk(&msg3)).await.ok();
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     handshake
@@ -242,6 +477,7 @@ impl PeerConfirmation {
 async fn recv_handshake_body(
     socket: &UdpSocket,
     remote: SocketAddr,
+    dest: &Dest,
     deadline: Instant,
 ) -> Result<Vec<u8>> {
     let mut buf = vec![0u8; 4096];
@@ -255,7 +491,9 @@ async fn recv_handshake_body(
         }
         match tokio::time::timeout(wait, socket.recv_from(&mut buf)).await {
             Ok(Ok((n, from))) if from == remote => {
-                let (header, body) = MediaHeader::decode(bytes::Bytes::copy_from_slice(&buf[..n]))?;
+                let payload = strip_relay(dest, &buf[..n])?;
+                let (header, body) =
+                    MediaHeader::decode(bytes::Bytes::copy_from_slice(payload))?;
                 if header.kind != MediaKind::Handshake {
                     continue;
                 }
@@ -282,6 +520,7 @@ async fn build_session(
     socket: Arc<UdpSocket>,
     local: SocketAddr,
     remote: SocketAddr,
+    dest: Dest,
     config: SessionConfig,
     established: Established,
     keys: SessionKeys,
@@ -345,16 +584,12 @@ async fn build_session(
 
     // Media shares the session socket so the NAT mapping and the path stay
     // identical for control and video.
-    let media_sender = MediaSender::new(
-        socket.clone(),
-        Dest::Direct(remote),
-        video_out,
-        audio_out,
-        session_tag,
-    );
+    let media_sender =
+        MediaSender::new(socket.clone(), dest.clone(), video_out, audio_out, session_tag);
     let runner = SessionRunner {
         socket,
         remote,
+        dest,
         session_tag,
         control_out,
         control_in,
@@ -379,6 +614,7 @@ async fn build_session(
 struct SessionRunner {
     socket: Arc<UdpSocket>,
     remote: SocketAddr,
+    dest: Dest,
     session_tag: u32,
     control_out: PacketSender,
     control_in: PacketReceiver,
@@ -484,7 +720,7 @@ impl SessionRunner {
         let mut datagram = Vec::with_capacity(ad.len() + ciphertext.len());
         datagram.extend_from_slice(&ad);
         datagram.extend_from_slice(&ciphertext);
-        self.socket.send_to(&datagram, self.remote).await.map_err(|e| {
+        send_via(&self.dest, &self.socket, self.remote, &datagram).await.map_err(|e| {
             EasyRemoteError::new(ErrorCode::NetNoCandidatePair, format!("send control: {e}"))
         })?;
         Ok(())
@@ -497,6 +733,7 @@ impl SessionRunner {
     }
 
     async fn on_datagram(&mut self, datagram: &[u8]) -> Result<()> {
+        let datagram = strip_relay(&self.dest, datagram)?;
         let (header, ciphertext) = MediaHeader::decode(bytes::Bytes::copy_from_slice(datagram))?;
         match header.kind {
             MediaKind::Control => {
