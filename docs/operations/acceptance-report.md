@@ -300,3 +300,21 @@ npx playwright test remote-media --project=desktop-chrome
 
 **仍存在的限制**：主机同一时刻只处理一个会话；等待浏览器加入只有 10 秒。
 
+
+### 主机并发与加入窗口（2026-11-28 夜）
+
+**修复**：
+1. 主机不再串行处理会话——每个 IncomingSession 在独立任务里跑，信令循环继续处理下一台控制器。
+   会话任务用按会话构建的 `ControlClient`（仅 device token），不再与信令循环争用同一个客户端。
+2. 等待控制器/浏览器加入的窗口从硬编码 10 秒改为配置项 `browser_join_timeout_secs`
+   （默认 60，允许 5..=600）。
+
+**验证**：连续两次跑 Playwright 媒体用例，均通过：
+
+```
+=== run 1 === 1 passed (4.2s)  1280x720 streaming
+=== run 2 === 1 passed (3.7s)  1280x720 streaming
+```
+
+修复前第二次会被第一个仍在进行的会话挡住（信令循环被 await 占住）。
+

@@ -220,14 +220,38 @@ async fn run(config_path: &str) -> Result<()> {
                     continue;
                 }
                 let session_id = session.id;
-                if let Err(err) =
-                    run_session(&config, &mut client, &identity, &stored, session, device_id).await
-                {
-                    tracing::error!(code = %err.code.token(), message = %err.message, "session failed");
-                    let _ = client
-                        .end_session(session_id, Some(err.message.clone()))
-                        .await;
-                }
+                // Run each session on its own task. Awaiting it here meant a live
+                // session (which can last minutes) blocked the signalling loop:
+                // the host could not even see the next incoming session, let
+                // alone approve it, and every other controller timed out.
+                let session_config = config.clone();
+                let session_identity = identity.clone();
+                let session_stored = stored.clone();
+                let session_client = match build_session_client(&config, &stored) {
+                    Ok(client) => client,
+                    Err(err) => {
+                        tracing::error!(code = %err.code.token(), message = %err.message, "cannot build a session client");
+                        continue;
+                    }
+                };
+                tokio::spawn(async move {
+                    let mut client = session_client;
+                    if let Err(err) = run_session(
+                        &session_config,
+                        &mut client,
+                        &session_identity,
+                        &session_stored,
+                        session,
+                        device_id,
+                    )
+                    .await
+                    {
+                        tracing::error!(code = %err.code.token(), message = %err.message, "session failed");
+                        let _ = client
+                            .end_session(session_id, Some(err.message.clone()))
+                            .await;
+                    }
+                });
             }
             SignalServerToClient::Kicked { reason } => {
                 tracing::error!(reason, "device token was revoked; re-enrol to continue");
@@ -246,6 +270,17 @@ async fn run(config_path: &str) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// A control client scoped to one session.
+///
+/// Sessions run on their own task, so they cannot share the signalling client:
+/// that one is borrowed by the WebSocket loop. Session operations only need the
+/// device token, which the stored enrolment already has.
+fn build_session_client(config: &NodeConfig, stored: &StoredDevice) -> Result<ControlClient> {
+    let mut client = ControlClient::new(&config.server_url)?;
+    client.set_device_token(stored.device_token.clone());
+    Ok(client)
 }
 
 async fn run_session(
@@ -365,7 +400,8 @@ async fn run_session(
     let mut web_hello: Option<PeerMessage> = None;
     let mut udp_task = udp_task;
     if let Some(bridge_host) = bridge.as_mut() {
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        let join_window = Duration::from_secs(config.browser_join_timeout_secs.max(5));
+        let deadline = tokio::time::Instant::now() + join_window;
         loop {
             tokio::select! {
                 event = bridge_host.events.recv() => {
@@ -387,7 +423,10 @@ async fn run_session(
                     break;
                 }
                 _ = tokio::time::sleep_until(deadline) => {
-                    tracing::warn!("neither a browser nor a native controller arrived within 10s");
+                    tracing::warn!(
+                        seconds = join_window.as_secs(),
+                        "neither a browser nor a native controller arrived in time"
+                    );
                     break;
                 }
             }

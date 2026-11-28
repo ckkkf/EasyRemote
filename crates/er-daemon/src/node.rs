@@ -77,6 +77,10 @@ pub struct NodeConfig {
     /// announces itself as Platform::Web. Turning this off means browser
     /// sessions can no longer show a picture (they can still manage devices).
     pub web_media: bool,
+    /// How long the host keeps the session open for a controller to join after
+    /// it approves. A browser needs a few seconds to load the console and open
+    /// the media bridge, so 10 s was far too short; the default is 60 s.
+    pub browser_join_timeout_secs: u64,
     /// Start the bundled EasyTier sidecar so peers on different NATs can reach
     /// this node without the user configuring any network.
     pub sidecar_enabled: bool,
@@ -111,6 +115,7 @@ impl Default for NodeConfig {
             stun_servers: Vec::new(),
             bind_addr: None,
             web_media: true,
+            browser_join_timeout_secs: 60,
             sidecar_enabled: false,
             sidecar: SidecarConfig::default(),
         }
@@ -166,6 +171,12 @@ impl NodeConfig {
             return Err(EasyRemoteError::new(
                 ErrorCode::ConfigInvalid,
                 "capture_fps outside 1..=120",
+            ));
+        }
+        if !(5..=600).contains(&self.browser_join_timeout_secs) {
+            return Err(EasyRemoteError::new(
+                ErrorCode::ConfigInvalid,
+                "browser_join_timeout_secs must be within 5..=600",
             ));
         }
         if self.bitrate_kbps < 32 {
