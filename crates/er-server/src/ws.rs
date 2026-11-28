@@ -30,16 +30,33 @@ type WsSink = SplitSink<WebSocket, Message>;
 const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// HTTP entry point: auth, upgrade, then serve.
+///
+/// Browsers cannot attach headers to a WebSocket upgrade, so the console
+/// authenticates in the Hello message instead. That header-less path is only
+/// open to the configured console origins; every other client keeps the
+/// header-based handshake it already used.
 pub async fn handler(
     State(state): State<AppState>,
     headers: HeaderMap,
     ws: WebSocketUpgrade,
 ) -> Response {
+    if headers.contains_key(axum::http::header::ORIGIN)
+        && !headers.contains_key(axum::http::header::AUTHORIZATION)
+    {
+        if !origin_allowed(&state, &headers) {
+            return ApiError::new(
+                ErrorCode::AuthForbidden,
+                "origin is not allowed on the signalling socket",
+            )
+            .into_response();
+        }
+        return ws.on_upgrade(move |socket| serve(state, None, socket));
+    }
     match auth::authenticate(&state, &headers).await {
         Ok(auth_ctx) => match auth_ctx.device {
             Some(device) => {
                 let user_id = auth_ctx.user.id;
-                ws.on_upgrade(move |socket| serve(state, device, user_id, socket))
+                ws.on_upgrade(move |socket| serve(state, Some((device, user_id)), socket))
             }
             None => ApiError::new(
                 ErrorCode::AuthForbidden,
@@ -48,6 +65,25 @@ pub async fn handler(
             .into_response(),
         },
         Err(err) => ApiError::from(err).into_response(),
+    }
+}
+
+/// Only a configured console origin may skip the Authorization header.
+///
+/// A request without Origin keeps the header-based handshake, so command-line
+/// agents and tests are unaffected; browsers always send Origin, and a page
+/// from an unlisted origin must not be able to open the socket.
+fn origin_allowed(state: &AppState, headers: &HeaderMap) -> bool {
+    match headers.get(axum::http::header::ORIGIN) {
+        None => false,
+        Some(value) => match value.to_str() {
+            Ok(origin) => state
+                .config
+                .cors_origins
+                .iter()
+                .any(|allowed| allowed == origin),
+            Err(_) => false,
+        },
     }
 }
 
@@ -102,7 +138,11 @@ async fn send_error(sink: &mut WsSink, code: ErrorCode, message: &str, fatal: bo
     let _ = send_signal(sink, &signal).await;
 }
 
-async fn serve(state: AppState, device: DeviceRecord, user_id: UserId, socket: WebSocket) {
+async fn serve(
+    state: AppState,
+    authenticated: Option<(DeviceRecord, UserId)>,
+    socket: WebSocket,
+) {
     let (mut sink, mut stream) = socket.split();
     let handshake = tokio::time::timeout(HELLO_TIMEOUT, async {
         loop {
@@ -167,37 +207,59 @@ async fn serve(state: AppState, device: DeviceRecord, user_id: UserId, socket: W
         let _ = sink.close().await;
         return;
     }
-    if claimed_device != device.id {
-        send_error(
-            &mut sink,
-            ErrorCode::AuthTokenInvalid,
-            "hello device does not match the authenticated device",
-            true,
-        )
-        .await;
-        let _ = sink.close().await;
-        return;
-    }
-    match auth::verify_device_token(&state, claimed_device, &claimed_token).await {
-        Ok(verified) => {
-            if verified.id != device.id {
+    // With an upgrade header the device is already known and Hello must
+    // re-assert the same identity. Without one (browser) the Hello token is
+    // the credential and resolves the device here.
+    let (device, user_id) = match authenticated {
+        Some((device, user_id)) => {
+            if claimed_device != device.id {
                 send_error(
                     &mut sink,
-                    ErrorCode::SessionPermissionDenied,
-                    "device mismatch",
+                    ErrorCode::AuthTokenInvalid,
+                    "hello device does not match the authenticated device",
                     true,
                 )
                 .await;
                 let _ = sink.close().await;
                 return;
             }
+            match auth::verify_device_token(&state, claimed_device, &claimed_token).await {
+                Ok(verified) => {
+                    if verified.id != device.id {
+                        send_error(
+                            &mut sink,
+                            ErrorCode::SessionPermissionDenied,
+                            "device mismatch",
+                            true,
+                        )
+                        .await;
+                        let _ = sink.close().await;
+                        return;
+                    }
+                }
+                Err(err) => {
+                    send_error(&mut sink, err.code, &err.message, true).await;
+                    let _ = sink.close().await;
+                    return;
+                }
+            }
+            (device, user_id)
         }
-        Err(err) => {
-            send_error(&mut sink, err.code, &err.message, true).await;
-            let _ = sink.close().await;
-            return;
+        None => {
+            let verified = match auth::verify_device_token(&state, claimed_device, &claimed_token)
+                .await
+            {
+                Ok(verified) => verified,
+                Err(err) => {
+                    send_error(&mut sink, err.code, &err.message, true).await;
+                    let _ = sink.close().await;
+                    return;
+                }
+            };
+            let user_id = verified.user_id;
+            (verified, user_id)
         }
-    }
+    };
 
     let mut registration = state.hub.register(device.id, user_id);
     if registration.replaced {

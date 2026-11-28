@@ -78,12 +78,37 @@ pub fn b64url_decode(input: &str) -> std::result::Result<Vec<u8>, base64::Decode
     base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(input)
 }
 
+/// Decode base64 in any of the four common alphabets.
+///
+/// The control-plane contract only says "Base64" for a device public key.
+/// Browsers emit standard base64 from btoa (with '+', '/' and padding); the
+/// Rust agents emit URL-safe base64 without padding. Both spellings of the
+/// same 32 bytes must be accepted, otherwise the web console can never
+/// register a device.
+pub fn decode_base64_any(input: &str) -> std::result::Result<Vec<u8>, base64::DecodeError> {
+    use base64::Engine;
+    let engines = [
+        &base64::engine::general_purpose::STANDARD,
+        &base64::engine::general_purpose::STANDARD_NO_PAD,
+        &base64::engine::general_purpose::URL_SAFE,
+        &base64::engine::general_purpose::URL_SAFE_NO_PAD,
+    ];
+    let mut last = None;
+    for engine in engines {
+        match engine.decode(input) {
+            Ok(bytes) => return Ok(bytes),
+            Err(err) => last = Some(err),
+        }
+    }
+    Err(last.expect("at least one engine was tried"))
+}
+
 /// Decode a device public key upload; exactly 32 raw bytes are expected.
 pub fn decode_public_key(input: &str) -> Result<[u8; 32]> {
-    let raw = b64url_decode(input).map_err(|err| {
+    let raw = decode_base64_any(input).map_err(|err| {
         EasyRemoteError::new(
             ErrorCode::DeviceKeyMismatch,
-            "public_key is not valid base64url",
+            "public_key is not valid base64",
         )
         .with_detail(err.to_string())
     })?;
@@ -140,6 +165,32 @@ mod tests {
             assert_eq!(code.len(), 6);
             assert!(code.chars().all(|c| c.is_ascii_digit()));
         }
+    }
+
+    #[test]
+    fn public_key_accepts_standard_and_url_safe_base64() {
+        use base64::Engine;
+        // A key whose encoding contains '+' and '/' plus the mandatory '='
+        // padding is the case the browser produces from btoa and the case the
+        // server used to reject.
+        let mut key = [0u8; 32];
+        key[0] = 0xfb;
+        key[1] = 0xff;
+        key[2] = 0xfe;
+        let standard = base64::engine::general_purpose::STANDARD.encode(key);
+        assert!(standard.contains('+') && standard.ends_with('='));
+        assert_eq!(&decode_public_key(&standard).unwrap()[..], key.as_slice());
+        let standard_no_pad = standard.trim_end_matches('=');
+        assert_eq!(
+            &decode_public_key(standard_no_pad).unwrap()[..],
+            key.as_slice()
+        );
+        let url_safe = base64::engine::general_purpose::URL_SAFE.encode(key);
+        assert_eq!(&decode_public_key(&url_safe).unwrap()[..], key.as_slice());
+        assert_eq!(
+            &decode_public_key(&b64url_encode(&key)).unwrap()[..],
+            key.as_slice()
+        );
     }
 
     #[test]

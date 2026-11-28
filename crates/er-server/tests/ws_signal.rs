@@ -416,3 +416,97 @@ async fn websocket_rejects_missing_token_and_mismatched_hello() {
         other => panic!("expected fatal auth error, got {other:?}"),
     }
 }
+
+#[tokio::test]
+async fn browser_origin_upgrade_authenticates_from_hello_only() {
+    // A browser cannot set the Authorization header on a WebSocket upgrade, so
+    // the console must be able to authenticate with the Hello device token
+    // alone. Only an allow-listed Origin may take this path.
+    let state = support::state().await;
+    let api = support::router(&state);
+    let addr = start_server(&state).await;
+    let pair = support::register_user(&api, "ws-browser@example.com").await;
+    let host = support::register_device(
+        &api,
+        &pair.access_token,
+        "Browser Host",
+        er_proto::capability::Platform::Macos,
+    )
+    .await;
+    let controller = support::register_device(
+        &api,
+        &pair.access_token,
+        "Browser Controller",
+        er_proto::capability::Platform::Web,
+    )
+    .await;
+
+    let mut request = format!("ws://{addr}/api/v1/ws")
+        .into_client_request()
+        .expect("request");
+    request
+        .headers_mut()
+        .insert("origin", "http://127.0.0.1:5173".parse().unwrap());
+    let (mut socket, response) = connect_async(request).await.expect("browser upgrade");
+    assert_eq!(response.status(), StatusCode::SWITCHING_PROTOCOLS);
+
+    send_signal(
+        &mut socket,
+        &hello(controller.device.id, &controller.device_token),
+    )
+    .await;
+    match next_signal(&mut socket).await {
+        SignalServerToClient::Welcome { device_id, .. } => {
+            assert_eq!(device_id, controller.device.id)
+        }
+        other => panic!("expected welcome after hello-only auth, got {other:?}"),
+    }
+    // Presence snapshot for the other device of the account.
+    match next_signal(&mut socket).await {
+        SignalServerToClient::Presence { device_id, .. } => {
+            assert_eq!(device_id, host.device.id)
+        }
+        other => panic!("expected presence snapshot, got {other:?}"),
+    }
+
+    // The socket is fully functional: heartbeat roundtrip and session create.
+    send_signal(
+        &mut socket,
+        &SignalClientToServer::Ping {
+            nonce: 7,
+            sent_at_ms: 99,
+        },
+    )
+    .await;
+    match next_signal(&mut socket).await {
+        SignalServerToClient::Pong { nonce, sent_at_ms, .. } => {
+            assert_eq!(nonce, 7);
+            assert_eq!(sent_at_ms, 99);
+        }
+        other => panic!("expected pong, got {other:?}"),
+    }
+
+    let (status, body) =
+        support::create_session(&api, &controller.device_token, &host.device, "control").await;
+    assert_eq!(status, StatusCode::CREATED, "create failed: {body}");
+    let session = support::session_from(body);
+    assert_eq!(session.state, SessionState::Pending);
+}
+
+#[tokio::test]
+async fn browser_upgrade_from_a_foreign_origin_is_rejected() {
+    let state = support::state().await;
+    let addr = start_server(&state).await;
+    let mut request = format!("ws://{addr}/api/v1/ws")
+        .into_client_request()
+        .expect("request");
+    request
+        .headers_mut()
+        .insert("origin", "http://evil.example".parse().unwrap());
+    match connect_async(request).await {
+        Err(WsError::Http(response)) => {
+            assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        }
+        other => panic!("expected an HTTP 403, got {other:?}"),
+    }
+}
