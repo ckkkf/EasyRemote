@@ -338,3 +338,21 @@ bridge  {"input_events": 7, "control_messages": 9, "video_frames": 25}
 
 e2e 已把"点击画布 + 按键 → 桥接 input_events > 0"写成断言，随媒体用例一起通过。
 
+
+### 设备撤销（2026-11-28 夜，新增）
+
+以前只能用 DELETE 硬删设备：审计记录一起消失，而且被删设备的令牌会以
+`ER-1003（令牌无效）` 失败，看起来像"未知令牌"而不是"这台设备被撤销了"。
+
+现在新增 `POST /api/v1/devices/{id}/revoke`：
+
+- 保留设备行（列表里仍可见，带 `revoked: true`），审计追加 `device.revoke`；
+- 立即踢掉在线 WebSocket（`Kicked{{reason: device was revoked}}`）；
+- 该设备所有令牌此后返回 **ER-2003 DEVICE_REVOKED / HTTP 403**（此前该错误码不可达）。
+
+集成测试 `revoking_a_device_keeps_the_row_and_rejects_its_token` 覆盖：撤销前令牌可用 →
+撤销返回 revoked=true/online=false → 列表仍含该设备 → 令牌被 403 拒绝。
+
+**仍未做**：中继数据面不校验 `rly1` 令牌，只依赖 32 位 tag 与源地址绑定；
+要校验得改数据报格式（两端同时升级），已记录为待办。
+

@@ -39,6 +39,7 @@ pub fn app(state: AppState) -> Router {
                 .patch(devices::patch)
                 .delete(devices::remove),
         )
+        .route("/api/v1/devices/:id/revoke", post(devices::revoke))
         .route("/api/v1/pairings", post(pairings::start))
         .route("/api/v1/pairings/confirm", post(pairings::confirm))
         .route(

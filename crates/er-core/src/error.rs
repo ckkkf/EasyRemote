@@ -242,9 +242,11 @@ impl ErrorCode {
         use ErrorCode::*;
         match self {
             AuthInvalidCredentials | AuthTokenExpired | AuthTokenInvalid | AuthRefreshReuse => 401,
-            AuthForbidden | SessionPermissionDenied | FileAccessDenied | ClipboardPermissionDenied => {
-                403
-            }
+            AuthForbidden
+            | SessionPermissionDenied
+            | FileAccessDenied
+            | ClipboardPermissionDenied
+            | DeviceRevoked => 403,
             DeviceNotFound | SessionNotFound | FileNotFound => 404,
             DeviceOffline | SessionAlreadyActive => 409,
             AuthEmailTaken | DeviceAlreadyBound | FileAlreadyExists => 409,

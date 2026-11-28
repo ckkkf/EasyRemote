@@ -554,6 +554,16 @@ pub fn update_device(
     find_device(conn, id)
 }
 
+/// Mark a device as revoked. The row stays so the audit trail and the device
+/// list keep showing what happened; every token check now fails with ER-2003.
+pub fn revoke_device(conn: &Connection, id: DeviceId, now_ms: i64) -> Result<usize, DbError> {
+    let changed = conn.execute(
+        "UPDATE devices SET revoked = 1, last_seen = ?2 WHERE id = ?1 AND revoked = 0",
+        rusqlite::params![id.to_string(), now_ms],
+    )?;
+    Ok(changed)
+}
+
 pub fn delete_device(conn: &Connection, id: DeviceId) -> Result<usize, DbError> {
     Ok(conn.execute("DELETE FROM devices WHERE id = ?1", params![id.to_string()])?)
 }

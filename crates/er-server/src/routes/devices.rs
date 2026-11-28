@@ -179,6 +179,58 @@ pub async fn patch(
 }
 
 /// Remove a device and disconnect its socket.
+/// Revoke a device without deleting it.
+///
+/// Deleting a device used to be the only way to cut one off, which also erased
+/// the audit trail and made the revocation look like an unknown token (ER-1003)
+/// instead of an explicit "this device was revoked" (ER-2003). Revoking keeps
+/// the row, kicks the live socket and makes every future token check fail with
+/// the right code.
+pub async fn revoke(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> ApiResult<Json<DeviceDto>> {
+    let auth_ctx = authenticate(&state, &headers).await?;
+    let device_id = parse_device_id(&id)?;
+    owned_device(&state, &auth_ctx, device_id).await?;
+    let now = now_ms();
+    state
+        .db
+        .call_domain(move |conn| Ok(db::revoke_device(conn, device_id, now)?))
+        .await?;
+    if state.hub.is_online(device_id) {
+        let _ = state.hub.send(
+            device_id,
+            er_proto::control::SignalServerToClient::Kicked {
+                reason: "device was revoked".to_string(),
+            },
+        );
+    }
+    state.hub.unregister(device_id);
+    let reloaded = state
+        .db
+        .call_domain(move |conn| Ok(db::find_device(conn, device_id)?))
+        .await?
+        .ok_or_else(|| {
+            crate::error::ApiError::from(er_core::error::EasyRemoteError::new(
+                er_core::error::ErrorCode::DeviceNotFound,
+                "device disappeared while revoking it",
+            ))
+        })?;
+    crate::service::record_audit(
+        &state,
+        "device.revoke",
+        Some(auth_ctx.user.id),
+        None,
+        Some(device_id.to_string()),
+        None,
+        None,
+    )
+    .await;
+    Ok(Json(crate::service::device_dto(&reloaded, false)?))
+}
+
 pub async fn remove(
     State(state): State<AppState>,
     headers: HeaderMap,

@@ -77,6 +77,8 @@ pub struct DeviceDto {
     pub created_at: TimestampMs,
     /// True once the user approved this device for inbound connections.
     pub trusted: bool,
+    /// True once the device was revoked; its tokens no longer authenticate.
+    pub revoked: bool,
     /// First 16 hex chars of SHA-256 of the device public key, shown to the user
     /// so a paired device can be recognised out of band.
     pub fingerprint: String,

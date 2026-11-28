@@ -121,6 +121,7 @@ pub fn device_dto(device: &DeviceRecord, online: bool) -> Result<DeviceDto> {
         last_seen: device.last_seen,
         created_at: device.created_at,
         trusted: device.trusted,
+        revoked: device.revoked,
         fingerprint: device.fingerprint.clone(),
         capabilities: parse_capabilities(&device.capabilities)?,
     })

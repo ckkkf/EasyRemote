@@ -1047,3 +1047,63 @@ async fn expired_session_is_marked_and_cannot_be_approved() {
     assert_eq!(status, StatusCode::CONFLICT);
     support::assert_error(&body, "SESSION_ALREADY_ACTIVE");
 }
+
+#[tokio::test]
+async fn revoking_a_device_keeps_the_row_and_rejects_its_token() {
+    let state = support::state().await;
+    let router = support::router(&state);
+    let pair = support::register_user(&router, "revoke@example.com").await;
+    let device = support::register_device(
+        &router,
+        &pair.access_token,
+        "Revoked Host",
+        er_proto::capability::Platform::Macos,
+    )
+    .await;
+
+    // The token works before the revoke.
+    let (status, body) = support::call(
+        &router,
+        support::request("GET", "/api/v1/devices", Some(&device.device_token), None),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "token should work first: {body}");
+
+    let (status, body) = support::call(
+        &router,
+        support::request(
+            "POST",
+            &format!("/api/v1/devices/{}/revoke", device.device.id),
+            Some(&pair.access_token),
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "revoke failed: {body}");
+    assert_eq!(body["revoked"], true);
+    assert_eq!(body["online"], false);
+
+    // The device is still listed (the audit trail stays intact) but revoked.
+    let (status, body) = support::call(
+        &router,
+        support::request("GET", "/api/v1/devices", Some(&pair.access_token), None),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let devices = body.as_array().expect("device list");
+    let found = devices
+        .iter()
+        .find(|entry| entry["id"] == device.device.id.to_string())
+        .expect("revoked device must still be listed");
+    assert_eq!(found["revoked"], true);
+
+    // And its token is now refused with the explicit revocation code.
+    let (status, body) = support::call(
+        &router,
+        support::request("GET", "/api/v1/devices", Some(&device.device_token), None),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "revoked token must be refused: {body}");
+    support::assert_error(&body, "DEVICE_REVOKED");
+}
+
