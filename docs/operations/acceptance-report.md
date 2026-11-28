@@ -318,3 +318,23 @@ npx playwright test remote-media --project=desktop-chrome
 
 修复前第二次会被第一个仍在进行的会话挡住（信令循环被 await 占住）。
 
+
+### Web 端输入回传（2026-11-28 夜，已打通）
+
+浏览器现在不仅能看，还能操作：canvas 上的指针/滚轮/键盘事件被映射成
+`PeerMessage::Input`，经媒体桥的控制通道发给主机，由主机的 `InputSession` 注入。
+
+- 键盘用 USB HID usage（新增 `apps/web/src/lib/hid.ts`，7 项单测）：字母、数字、功能键、
+  方向键、修饰键、小键盘；未映射的键直接丢弃而不是猜。
+- 指针用归一化绝对坐标；按下时捕获指针，避免拖出画布丢失。
+- 客户端统计新增 `inputsSent`，与桥接的 `input_events` 对照，避免"以为发了"。
+
+实测（Windows 主机）：
+
+```
+client  {"inputsSent": 7}
+bridge  {"input_events": 7, "control_messages": 9, "video_frames": 25}
+```
+
+e2e 已把"点击画布 + 按键 → 桥接 input_events > 0"写成断言，随媒体用例一起通过。
+

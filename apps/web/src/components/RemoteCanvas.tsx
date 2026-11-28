@@ -5,6 +5,7 @@
 // browser cannot decode, it says so — a static placeholder would be a lie.
 
 import { useCallback, useEffect, useRef, useState } from "react";
+import { hidUsage, modifierBit, modifierMask } from "../lib/hid";
 import {
   emptyStats,
   MediaBridge,
@@ -53,6 +54,75 @@ export function RemoteCanvas({ sessionId, deviceId, deviceToken, active }: Remot
     bridgeRef.current?.requestKeyframe("user requested");
   }, []);
 
+  /** Normalised coordinates inside the canvas (0..1), the protocol's absolute form. */
+  const normalise = useCallback((event: { clientX: number; clientY: number }) => {
+    const canvas = canvasRef.current;
+    if (!canvas) return null;
+    const rect = canvas.getBoundingClientRect();
+    if (rect.width === 0 || rect.height === 0) return null;
+    const x = Math.min(1, Math.max(0, (event.clientX - rect.left) / rect.width));
+    const y = Math.min(1, Math.max(0, (event.clientY - rect.top) / rect.height));
+    return { x, y };
+  }, []);
+
+  const onPointerMove = useCallback(
+    (event: React.PointerEvent<HTMLCanvasElement>) => {
+      const point = normalise(event);
+      if (!point) return;
+      bridgeRef.current?.sendInput({
+        type: "pointer_move",
+        x: point.x,
+        y: point.y,
+        absolute: true,
+        display: 0,
+      });
+    },
+    [normalise],
+  );
+
+  const onPointerButton = useCallback(
+    (event: React.PointerEvent<HTMLCanvasElement>, pressed: boolean) => {
+      const point = normalise(event);
+      if (point) {
+        bridgeRef.current?.sendInput({
+          type: "pointer_move",
+          x: point.x,
+          y: point.y,
+          absolute: true,
+          display: 0,
+        });
+      }
+      const button = event.button === 2 ? "right" : event.button === 1 ? "middle" : "left";
+      bridgeRef.current?.sendInput({ type: "pointer_button", button, pressed });
+      if (pressed) event.currentTarget.setPointerCapture?.(event.pointerId);
+    },
+    [normalise],
+  );
+
+  const onWheel = useCallback((event: React.WheelEvent<HTMLCanvasElement>) => {
+    bridgeRef.current?.sendInput({
+      type: "wheel",
+      delta_x: Math.round(-event.deltaX),
+      delta_y: Math.round(-event.deltaY),
+    });
+  }, []);
+
+  const onKey = useCallback((event: React.KeyboardEvent<HTMLCanvasElement>, pressed: boolean) => {
+    const usage = hidUsage(event.code);
+    if (usage === null) return; // unmapped keys are dropped, never guessed
+    event.preventDefault();
+    const mask = modifierMask(event) | (pressed ? 0 : 0);
+    const bit = modifierBit(event.code);
+    bridgeRef.current?.sendInput({
+      type: "key",
+      code: usage,
+      pressed,
+      // Modifier keys carry their own bit while held; other keys report the
+      // modifiers currently down so the host can synthesise shortcuts.
+      modifiers: bit !== 0 ? (pressed ? mask | bit : mask & ~bit) : mask,
+    });
+  }, []);
+
   const statusLabel = (() => {
     if (!supported) return "浏览器不支持 WebCodecs";
     switch (stats.status) {
@@ -98,6 +168,14 @@ export function RemoteCanvas({ sessionId, deviceId, deviceToken, active }: Remot
           ref={canvasRef}
           className={showCanvas ? "remote__canvas" : "remote__canvas is-hidden"}
           aria-label="远程画面"
+          tabIndex={0}
+          onPointerMove={onPointerMove}
+          onPointerDown={(event) => onPointerButton(event, true)}
+          onPointerUp={(event) => onPointerButton(event, false)}
+          onContextMenu={(event) => event.preventDefault()}
+          onWheel={onWheel}
+          onKeyDown={(event) => onKey(event, true)}
+          onKeyUp={(event) => onKey(event, false)}
         />
         {!showCanvas ? (
           <div className="remote__placeholder">

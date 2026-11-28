@@ -50,6 +50,8 @@ export interface MediaStats {
   /** Bitrate of the last second, kbit/s. */
   bitrateKbps: number;
   codec: string;
+  /** Input events this client actually sent (diagnostic; never a guess). */
+  inputsSent: number;
   status: "idle" | "connecting" | "waiting-keyframe" | "streaming" | "error" | "unsupported";
   error: string | null;
 }
@@ -67,6 +69,7 @@ export function emptyStats(): MediaStats {
     frameIntervalMs: 0,
     bitrateKbps: 0,
     codec: "",
+    inputsSent: 0,
     status: "idle",
     error: null,
   };
@@ -267,6 +270,23 @@ export class MediaBridge {
     };
     const payload = new TextEncoder().encode(JSON.stringify(hello));
     this.socket.send(encodeFrame(KIND_CONTROL, payload));
+  }
+
+  /**
+   * Forward one input event to the host.
+   *
+   * The payload is a PeerMessage::Input, the same shape a native controller
+   * sends, so the host injects it through the same InputSession.
+   */
+  sendInput(event: unknown): void {
+    if (!this.socket || this.socket.readyState !== WebSocket.OPEN) {
+      console.warn("[easyremote] input dropped: media bridge is not open");
+      return;
+    }
+    const payload = new TextEncoder().encode(JSON.stringify({ type: "input", event }));
+    this.socket.send(encodeFrame(KIND_CONTROL, payload));
+    this.stats.inputsSent += 1;
+    this.publish();
   }
 
   /** Ask the host for a fresh IDR (sent as a control frame on the same socket). */

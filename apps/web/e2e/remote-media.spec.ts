@@ -142,6 +142,31 @@ test.describe("remote media", () => {
     expect(stats.status).toBe("streaming");
 
     await page.screenshot({ path: "test-results/remote-media.png", fullPage: false });
+
+    // Input: click and type into the canvas, then read the bridge counters. The
+    // bridge counts PeerMessage::Input frames it forwarded, so this proves the
+    // browser actually sent them (injection on the host is reported separately
+    // in the host's session report).
+    const canvas = page.locator("canvas.remote__canvas");
+    await canvas.click({ position: { x: 40, y: 40 } });
+    await canvas.press("KeyA");
+    await page.waitForTimeout(500);
+
+    await expect
+      .poll(
+        async () => {
+          const response = await request.get(
+            `${server}/api/v1/sessions/${session.id}/media/stats`,
+            { headers: { authorization: `Bearer ${device.device_token}` } },
+          );
+          if (!response.ok()) return -1;
+          const body = (await response.json()) as { stats?: { input_events?: number } };
+          return body.stats?.input_events ?? 0;
+        },
+        { timeout: 15_000, intervals: [500] },
+      )
+      .toBeGreaterThan(0);
+
     expect(consoleErrors, consoleErrors.join("\n")).toEqual([]);
   });
 });
