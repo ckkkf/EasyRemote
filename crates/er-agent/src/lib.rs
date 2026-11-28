@@ -4,5 +4,6 @@
 //! session, the media pipeline and the data services fit together. Everything
 //! below it is a library with its own tests.
 
+pub mod control;
 pub mod selftest;
 pub mod session;

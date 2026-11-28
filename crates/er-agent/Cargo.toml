@@ -19,3 +19,12 @@ tokio = { workspace = true }
 tracing = { workspace = true }
 rand = { workspace = true }
 bytes = { workspace = true }
+reqwest = { workspace = true }
+futures-util = { workspace = true }
+# 0.24 matches the lockfile entry already used by er-server's signalling tests;
+# the workspace declaration is 0.21 but no crate compiles that version.
+tokio-tungstenite = "0.24"
+
+[dev-dependencies]
+er-server = { workspace = true }
+axum = { workspace = true }

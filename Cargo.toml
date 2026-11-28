@@ -11,6 +11,7 @@ members = [
   "crates/er-input",
   "crates/er-server",
   "crates/er-agent",
+  "crates/er-daemon",
   "crates/er-cli",
 ]
 
@@ -33,6 +34,7 @@ er-media = { path = "crates/er-media" }
 er-input = { path = "crates/er-input" }
 er-server = { path = "crates/er-server" }
 er-agent = { path = "crates/er-agent" }
+er-daemon = { path = "crates/er-daemon" }
 er-cli = { path = "crates/er-cli" }
 
 anyhow = "1"
