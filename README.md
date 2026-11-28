@@ -28,7 +28,10 @@
 | 验收报告 `er-cli acceptance-report` + `scripts/acceptance.sh` | 已实现（本机实测 PASS，报告已生成） | 聚合 doctor 逐项、selftest、双机演练（路径类型/帧数/RTT/sha256/剪贴板）、当前 commit 与机器信息，输出 `docs/operations/acceptance-report.md` + JSON；无产物项标 SKIPPED 并写原因，跨网项恒为 SKIPPED（需两台物理设备）；12 项纯聚合单测 |
 | 发行资产（systemd unit / launchd plist / install.sh） | 模板已提供，签名未做 | `deploy/`；见 `docs/operations/deployment.md` 第 12 节（签名与公证**未执行**） |
 | Web 控制台（设备、会话、文件、诊断、设置） | 已实现，已与真实控制面端到端联调 | `apps/web`，58 项 vitest + 3 项 Playwright：冒烟 + **真实 er-server 端到端**（UI 注册账号 → WebCrypto Ed25519 注册 Web 设备 → 列表出现两台设备 → 建会话 pending → 主机经 API 批准 → 页面 approved → 诊断页显示真实候选/中继/RTT，媒体指标保持破折号）；截图在 `apps/web/test-results/` |
-| 桌面/移动原生外壳 | 未实现（计划） | 见 `docs/product/requirements.md` |
+| macOS 桌面外壳（原生窗口套 Web 控制台） | 已实现，本机实测可打开并加载 | `apps/desktop`，96 KB，`swiftc` 直接编译；菜单/服务器地址/原生错误页 |
+| EasyTier sidecar 托管（用户无需手动组网） | 已实现，18 项测试 | `crates/er-sidecar`：二进制发现、进程监管、复用已有网络、启动超时/早退/杀进程 |
+| 控制面托管 Web 控制台（同源，无 CORS） | 已实现，6 项集成测试 | `crates/er-server` 的 `web_dir` + SPA 回退 + 路径穿越防护 |
+| Windows/Linux 桌面外壳、移动端外壳 | 未实现（计划） | 见 `docs/product/requirements.md` |
 
 > 全仓 `cargo test --workspace` 共 517 项通过、0 失败、5 项忽略（平台/权限相关）；Web 端 58 项
 > vitest 与 3 项 Playwright（含真实控制面端到端）通过。
@@ -183,7 +186,8 @@ cargo test -p er-daemon --test e2e_duplex -- --nocapture
 * 编码/解码当前通过 ffmpeg 子进程（VideoToolbox/libx264），改码率会重启编码进程；
 * Windows/Linux 的采集与注入后端代码路径已写但未在本机验证；
 * Android 作为被控端只能观看（系统不向普通应用开放输入注入），iOS/Web 不作为被控端；
-* 桌面/移动原生外壳、系统托盘、开机自启仍属后续阶段；
+* 桌面外壳只有 macOS（Windows/Linux 待补）；托盘常驻、开机自启、签名公证仍未做；
+* EasyTier sidecar 已能托管进程，但**尚未把 `easytier-core` 二进制随包分发**，需用户机器上已安装或由安装脚本下载；
 * EasyTier / Sunshine / Moonlight 的复用策略见 ADR-0007（V1 未嵌入，网络与串流为本仓库实现）。
 
 ## 文档
