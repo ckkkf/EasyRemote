@@ -228,3 +228,24 @@ ssh -f -N -L 8787:127.0.0.1:8787 win
   新增回归测试 `auto_approved_session_still_reaches_the_host`。
 - 主机发布的候选地址依赖本机接口；若两端不在同一虚拟网且打洞失败，需要中继可达。
 
+
+## Web 观看（2026-11-28 夜，进行中）
+
+**已完成并有测试**：`apps/web/src/lib/mediaBridge.ts` 解析 ER 帧容器与 20 字节媒体头、
+从 SPS 推导 `avc1.xxxxxx`、WebCodecs `annexb` 解码、canvas 渲染、真实计数
+（收帧/解码/关键帧/解码错误/IDR 前丢弃/帧间隔/码率），暴露 `window.__erMediaStats`；
+18 项单元测试固定线格式与 64 位时间戳。控制台已打包进 `dist`（bundle 含 `remote__stage`）。
+
+**本轮修掉的两个真问题**：
+1. 主机加入媒体桥时只在 Join 消息里带设备令牌，没有 `Authorization` 头，
+   服务端以 ER-1003 拒绝升级 → 主机误判"桥不可用"，浏览器永远没有画面。
+   已改为在升级请求里带 Bearer 头（`crates/er-agent/src/ws_media.rs`），
+   Windows 实测日志从 `bridge=false` 变为 `bridge=true`。
+2. `SessionPage` 的 RemoteCanvas 接线此前**没有真正落盘**（批量编辑被语法错误整批跳过），
+   导致页面里根本没有该组件；现已补上，页面出现 `window.__erMediaStats` 且状态为 connecting。
+
+**仍未打通**：浏览器经 ssh 隧道连接 `ws://127.0.0.1:8788/api/v1/sessions/<id>/media`
+后停在 connecting，主机侧停留在 "waiting for ... a browser join"。
+下一步要查：隧道下的 WS 升级是否被 Origin 校验或代理中断；以及主机只等 10 秒、
+且同一时刻只处理一个会话（前一个会话会占住 WS 循环）。
+

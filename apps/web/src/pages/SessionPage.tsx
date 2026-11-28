@@ -9,6 +9,7 @@ import {
   type SessionDto,
   type SessionState,
 } from "../api/types";
+import { RemoteCanvas } from "../components/RemoteCanvas";
 import { subscribeSignals } from "../store/ws";
 import { useWsStore } from "../store/ws";
 import { useWebDeviceStore } from "../store/webDevice";
@@ -387,6 +388,17 @@ export function SessionPage(): JSX.Element {
             </KeyValue>
           </dl>
         </Card>
+
+        <RemoteCanvas
+          sessionId={sessionId}
+          deviceId={webDevice?.deviceId ?? ""}
+          deviceToken={webDevice?.deviceToken ?? ""}
+          active={
+            !!webDevice &&
+            (session.state === "approved" || session.state === "active") &&
+            session.permissions.video
+          }
+        />
 
         <Card>
           <SectionHeader

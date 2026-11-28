@@ -392,7 +392,19 @@ async fn dial_bridge(
     device_id: DeviceId,
     device_token: &str,
 ) -> Result<WsSocket> {
-    let request = url.into_client_request().map_err(map_ws_error)?;
+    let mut request = url.into_client_request().map_err(map_ws_error)?;
+    // The bridge authenticates the upgrade for native clients (a browser is
+    // recognised by its Origin header instead). Sending the token only inside
+    // the Join message made the server reject the handshake with ER-1003, so the
+    // host believed the bridge was unavailable and browser controllers never
+    // saw a picture.
+    let header = format!("Bearer {device_token}");
+    request.headers_mut().insert(
+        "authorization",
+        header.parse().map_err(|_| {
+            EasyRemoteError::new(ErrorCode::AuthTokenInvalid, "device token is not a valid header")
+        })?,
+    );
     let (mut socket, _response) =
         tokio::time::timeout(BRIDGE_CONNECT_TIMEOUT, connect_async(request))
             .await
