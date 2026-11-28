@@ -1,16 +1,24 @@
 //! Clipboard synchronisation state machine.
 //!
-//! Loop suppression has two independent layers:
+//! Loop suppression has three independent layers:
 //!
 //! 1. **origin tagging** — an update that comes back to the device that produced
 //!    it is dropped before it touches the clipboard;
-//! 2. **content digests** — after applying a remote update, the resulting local
-//!    clipboard is recorded, so the next poll sees "no change" and does not emit
-//!    the text back. A pending-echo string additionally absorbs backends that
-//!    normalise text (pbcopy/pbpaste may add a trailing newline).
+//! 2. **expected local changes** — before a remote update is written, its digest
+//!    (and its line-ending-normalised text) is registered with an expiry. The
+//!    watcher polls the OS clipboard on its own task, so it can observe the
+//!    write *before* [`ClipboardSync::apply_remote`] has updated its state: the
+//!    registration happens first, and it survives more than one read-back
+//!    (including the byte the backend normalised). Entries are purged once the
+//!    configured window expires, so memory stays bounded and a genuinely new
+//!    copy is never absorbed;
+//! 3. **content digests** — after applying a remote update the resulting local
+//!    digest is recorded, so the steady state ("nothing changed") does not emit.
 //!
-//! Together they make A -> B -> A terminate: B applies A's text, B's poll is
-//! suppressed, and even if it were not, A would drop its own origin.
+//! Together they make A -> B -> A terminate: B applies A's text, B's watcher
+//! sees the expected digest and stays silent, and even if it did emit, A would
+//! drop its own origin. The window is measured on an injectable [`Clock`], so
+//! the behaviour is tested by moving time, never by sleeping and guessing.
 
 use crate::backend::ClipboardBackend;
 use crate::config::SyncConfig;
@@ -18,22 +26,97 @@ use crate::permission::ClipboardPermission;
 use er_core::error::{EasyRemoteError, ErrorCode, Result};
 use er_core::ids::DeviceId;
 use er_proto::clipboard::{ClipboardContent, ClipboardUpdate};
-use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
+
+/// Upper bound on remembered expected changes. Applying more remote updates in
+/// one window than this keeps memory flat; the oldest entry is forgotten.
+const MAX_EXPECTED_CHANGES: usize = 8;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct SyncStats {
     pub polls: u64,
     pub emitted: u64,
     pub applied: u64,
+    /// Polls that did not emit: digest de-duplication plus echo absorption.
     pub suppressed: u64,
     pub duplicates: u64,
     pub echoes: u64,
     pub stale: u64,
     pub failures: u32,
+    /// Expected local changes registered after applying a remote update.
+    pub expected_registered: u64,
+    /// Polls absorbed by an expected change (the echo we predicted).
+    pub expected_matched: u64,
+    /// Expected changes dropped after their window expired.
+    pub expected_expired: u64,
+}
+
+/// Monotonic clock used for the echo-suppression window.
+///
+/// The trait exists so tests advance time explicitly instead of sleeping and
+/// hoping the OS read-back lands inside a guessed interval.
+pub trait Clock: Send + Sync + 'static {
+    /// Milliseconds since an arbitrary but fixed epoch.
+    fn now_ms(&self) -> u64;
+}
+
+/// Wall-clock implementation bound to the moment the engine was created.
+#[derive(Debug)]
+pub struct SystemClock {
+    start: Instant,
+}
+
+impl SystemClock {
+    pub fn new() -> Self {
+        Self {
+            start: Instant::now(),
+        }
+    }
+}
+
+impl Default for SystemClock {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Clock for SystemClock {
+    fn now_ms(&self) -> u64 {
+        self.start.elapsed().as_millis() as u64
+    }
+}
+
+/// Clock that only moves when a test moves it.
+#[derive(Debug, Default)]
+pub struct ManualClock {
+    now_ms: AtomicU64,
+}
+
+impl ManualClock {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Move time forward.
+    pub fn advance(&self, by: Duration) {
+        let delta = by.as_millis() as u64;
+        self.now_ms.fetch_add(delta, Ordering::SeqCst);
+    }
+
+    /// Jump to an absolute reading.
+    pub fn set(&self, now_ms: u64) {
+        self.now_ms.store(now_ms, Ordering::SeqCst);
+    }
+}
+
+impl Clock for ManualClock {
+    fn now_ms(&self) -> u64 {
+        self.now_ms.load(Ordering::SeqCst)
+    }
 }
 
 /// What happened to an incoming update.
@@ -49,18 +132,63 @@ pub enum ApplyOutcome {
     OutOfOrder,
 }
 
+/// One local clipboard change we caused ourselves by applying a remote update.
+#[derive(Debug, Clone)]
+struct ExpectedChange {
+    /// Digest of the exact text handed to the backend.
+    digest: [u8; 32],
+    /// The same text, compared after line-ending normalisation, so a backend
+    /// that appends a newline (pbcopy, PowerShell) still matches.
+    text: String,
+    origin: DeviceId,
+    registered_ms: u64,
+    expires_ms: u64,
+}
+
 #[derive(Debug, Default)]
 struct SyncState {
     seq: u64,
     last_local_digest: Option<[u8; 32]>,
     last_remote_digest: Option<[u8; 32]>,
     seen_seq: HashMap<DeviceId, u64>,
-    /// Text most recently written by a remote update, used to absorb backends
-    /// that normalise content (for example by appending a newline).
-    pending_echo: Option<String>,
+    /// Local changes predicted to appear when the OS clipboard is read back.
+    expected: VecDeque<ExpectedChange>,
     failures: u32,
     stats: SyncStats,
     last_error: Option<(ErrorCode, String)>,
+}
+
+impl SyncState {
+    fn expire_expected(&mut self, now_ms: u64) {
+        let before = self.expected.len();
+        self.expected.retain(|change| change.expires_ms > now_ms);
+        let expired = (before - self.expected.len()) as u64;
+        if expired > 0 {
+            self.stats.expected_expired += expired;
+        }
+    }
+
+    fn register_expected(&mut self, change: ExpectedChange) {
+        while self.expected.len() >= MAX_EXPECTED_CHANGES {
+            self.expected.pop_front();
+        }
+        self.expected.push_back(change);
+    }
+
+    /// Remove and return the expectation matching a clipboard read.
+    fn take_expected(&mut self, digest: [u8; 32], text: &str) -> Option<ExpectedChange> {
+        let index = self
+            .expected
+            .iter()
+            .position(|change| change.digest == digest || same_text(&change.text, text))?;
+        self.expected.remove(index)
+    }
+
+    fn forget_expected(&mut self, digest: [u8; 32]) -> bool {
+        let before = self.expected.len();
+        self.expected.retain(|change| change.digest != digest);
+        self.expected.len() != before
+    }
 }
 
 /// Text clipboard synchroniser for one device.
@@ -71,6 +199,7 @@ pub struct ClipboardSync<B: ClipboardBackend> {
     permission: ClipboardPermission,
     enabled: AtomicBool,
     text_enabled: AtomicBool,
+    clock: Arc<dyn Clock>,
     state: Mutex<SyncState>,
 }
 
@@ -96,6 +225,7 @@ impl<B: ClipboardBackend> ClipboardSync<B> {
             text_enabled: AtomicBool::new(config.text_enabled),
             config,
             permission: ClipboardPermission::default(),
+            clock: Arc::new(SystemClock::new()),
             state: Mutex::new(SyncState::default()),
         })
     }
@@ -105,6 +235,20 @@ impl<B: ClipboardBackend> ClipboardSync<B> {
     pub fn with_permission(self, allowed: bool) -> Self {
         self.permission.set(allowed);
         self
+    }
+
+    /// Replace the clock that measures the echo-suppression window.
+    ///
+    /// Tests move a [`ManualClock`] instead of sleeping: the window behaviour is
+    /// a state machine, not a timing guess.
+    pub fn with_clock(mut self, clock: Arc<dyn Clock>) -> Self {
+        self.clock = clock;
+        self
+    }
+
+    /// Number of expected local changes still inside their window.
+    pub fn expected_changes(&self) -> usize {
+        self.lock().expected.len()
     }
 
     pub fn backend(&self) -> &B {
@@ -229,8 +373,12 @@ impl<B: ClipboardBackend> ClipboardSync<B> {
     pub async fn write_local(&self, text: &str) -> Result<()> {
         self.validate_text(text)?;
         self.blocking_write(text.to_string()).await?;
-        // The user produced new content: the next poll should emit it.
-        self.lock().last_local_digest = None;
+        let mut state = self.lock();
+        // The user produced new content: the next poll should emit it. Any
+        // expectation left over from a remote update is void now - an explicit
+        // local write is authoritative.
+        state.last_local_digest = None;
+        state.expected.clear();
         Ok(())
     }
 
@@ -278,28 +426,40 @@ impl<B: ClipboardBackend> ClipboardSync<B> {
             return Err(err);
         }
         let digest = content.digest();
+        let now_ms = self.clock.now_ms();
 
         let assigned_seq = {
             let mut state = self.lock();
             state.stats.polls += 1;
-            if state.last_local_digest == Some(digest) {
-                state.stats.suppressed += 1;
-                None
-            } else if state
-                .pending_echo
-                .as_deref()
-                .map(|pending| same_text(pending, &text))
-                .unwrap_or(false)
-            {
-                // The change we are seeing is the write we performed while
-                // applying a remote update (possibly normalised by the
-                // backend).
-                state.pending_echo = None;
+            state.expire_expected(now_ms);
+            if let Some(change) = state.take_expected(digest, &text) {
+                // This read is the write we performed while applying a remote
+                // update. The expectation is registered before the write, so a
+                // watcher that runs concurrently with apply_remote still sees it.
+                if change.digest != digest {
+                    // The backend normalised the bytes (a trailing newline, for
+                    // example). Absorb the exact form as well so a second
+                    // read-back of the same write is not emitted either.
+                    state.register_expected(ExpectedChange {
+                        digest,
+                        text: text.clone(),
+                        origin: change.origin,
+                        registered_ms: now_ms,
+                        expires_ms: change.expires_ms,
+                    });
+                }
                 state.last_local_digest = Some(digest);
+                state.stats.suppressed += 1;
+                state.stats.expected_matched += 1;
+                tracing::debug!(
+                    origin = %change.origin,
+                    "clipboard poll matched an expected local change; not emitting"
+                );
+                None
+            } else if state.last_local_digest == Some(digest) {
                 state.stats.suppressed += 1;
                 None
             } else {
-                state.pending_echo = None;
                 state.last_local_digest = Some(digest);
                 state.seq += 1;
                 state.stats.emitted += 1;
@@ -351,16 +511,39 @@ impl<B: ClipboardBackend> ClipboardSync<B> {
         }
 
         let ClipboardContent::Text { text } = &update.content;
+        // Register the expected local change *before* touching the OS clipboard:
+        // the watcher polls on its own task, so the read-back can reach it while
+        // this write is still in flight. Registering afterwards left exactly
+        // that window open, and the watcher re-sent the peer's own text.
+        let now_ms = self.clock.now_ms();
+        let window_ms = self.config.echo_window.as_millis().max(1) as u64;
+        {
+            let mut state = self.lock();
+            state.expire_expected(now_ms);
+            state.register_expected(ExpectedChange {
+                digest,
+                text: text.clone(),
+                origin: update.origin,
+                registered_ms: now_ms,
+                expires_ms: now_ms.saturating_add(window_ms),
+            });
+            state.stats.expected_registered += 1;
+        }
+
         if let Err(err) = self.blocking_write(text.clone()).await {
+            // Nothing changed locally, so there is no echo to absorb.
+            let mut state = self.lock();
+            state.forget_expected(digest);
+            state.stats.expected_registered = state.stats.expected_registered.saturating_sub(1);
+            drop(state);
             self.record_failure(&err);
             return Err(err);
         }
 
         let mut state = self.lock();
         state.last_remote_digest = Some(digest);
-        // Absorb the change this write just caused locally.
+        // Steady state: the clipboard now holds this digest.
         state.last_local_digest = Some(digest);
-        state.pending_echo = Some(text.clone());
         state.seen_seq.insert(update.origin, update.seq);
         state.stats.applied += 1;
         state.failures = 0;
@@ -680,5 +863,254 @@ mod tests {
         assert!(same_text("a\r\nb", "a\nb"));
         assert!(same_text("line\n", "line"));
         assert!(!same_text("line", "lin"));
+    }
+
+    // --- echo-suppression window -------------------------------------------
+    //
+    // Time is measured on an injected ManualClock: every case below states the
+    // exact moment it observes the clipboard at, so nothing depends on sleeps.
+
+    fn sync_with_clock(seed: Option<&str>) -> (ClipboardSync<MemoryBackend>, Arc<ManualClock>) {
+        let clock = Arc::new(ManualClock::new());
+        let sync = sync_with(seed).with_clock(Arc::clone(&clock) as Arc<dyn Clock>);
+        (sync, clock)
+    }
+
+    #[tokio::test]
+    async fn expected_change_absorbs_the_readback_once_without_emitting() {
+        let (sync, _clock) = sync_with_clock(None);
+        sync.set_permission(true);
+        let origin = DeviceId::generate();
+        assert_eq!(
+            sync.apply_remote(&remote_text(origin, 1, "remote text"))
+                .await
+                .expect("apply"),
+            ApplyOutcome::Applied
+        );
+        assert_eq!(sync.expected_changes(), 1);
+
+        // The watcher reads the write apply_remote just performed.
+        assert!(sync.poll_once().await.expect("poll").is_none());
+        assert_eq!(sync.stats().emitted, 0);
+        assert_eq!(sync.stats().expected_matched, 1);
+        assert_eq!(sync.stats().suppressed, 1);
+        assert_eq!(sync.backend().write_count(), 1);
+
+        // A second read of the same content is steady state, still silent.
+        assert!(sync.poll_once().await.expect("poll").is_none());
+        assert_eq!(sync.stats().emitted, 0);
+    }
+
+    #[tokio::test]
+    async fn local_change_after_a_remote_apply_is_emitted() {
+        let (sync, _clock) = sync_with_clock(None);
+        sync.set_permission(true);
+        sync.apply_remote(&remote_text(DeviceId::generate(), 1, "from peer"))
+            .await
+            .expect("apply");
+        assert!(sync.poll_once().await.expect("poll").is_none());
+
+        // The user copies something else.
+        sync.backend().seed("typed locally");
+        let update = sync
+            .poll_once()
+            .await
+            .expect("poll")
+            .expect("local change must be emitted");
+        assert_eq!(
+            update.content,
+            ClipboardContent::Text {
+                text: "typed locally".into()
+            }
+        );
+        assert_eq!(update.seq, 1);
+        assert_eq!(update.origin, sync.local_device());
+        assert_eq!(sync.stats().emitted, 1);
+    }
+
+    #[tokio::test]
+    async fn consecutive_remote_updates_are_all_absorbed() {
+        let (sync, _clock) = sync_with_clock(None);
+        sync.set_permission(true);
+        let origin = DeviceId::generate();
+        for (seq, text) in [(1, "first"), (2, "second"), (3, "third")] {
+            assert_eq!(
+                sync.apply_remote(&remote_text(origin, seq, text))
+                    .await
+                    .expect("apply"),
+                ApplyOutcome::Applied
+            );
+            // Watch the clipboard after every single apply.
+            assert!(
+                sync.poll_once().await.expect("poll").is_none(),
+                "the read-back of {text} must not be emitted"
+            );
+        }
+        assert_eq!(sync.stats().applied, 3);
+        assert_eq!(sync.stats().expected_matched, 3);
+        assert_eq!(sync.stats().emitted, 0);
+        // Every expectation was consumed by its read-back.
+        assert_eq!(sync.expected_changes(), 0);
+
+        // The next genuinely local content still goes out.
+        sync.backend().seed("after the burst");
+        assert!(sync.poll_once().await.expect("poll").is_some());
+    }
+
+    #[tokio::test]
+    async fn expired_window_is_purged_and_new_content_still_flows() {
+        let (sync, clock) = sync_with_clock(None);
+        sync.set_permission(true);
+        sync.apply_remote(&remote_text(DeviceId::generate(), 1, "remote"))
+            .await
+            .expect("apply");
+        assert_eq!(sync.expected_changes(), 1);
+
+        // The read-back never arrived; the window expires.
+        clock.advance(sync.config().echo_window + Duration::from_millis(1));
+        sync.backend().seed("fresh local copy");
+        let update = sync
+            .poll_once()
+            .await
+            .expect("poll")
+            .expect("new content is emitted after the window");
+        assert_eq!(
+            update.content,
+            ClipboardContent::Text {
+                text: "fresh local copy".into()
+            }
+        );
+        let stats = sync.stats();
+        assert_eq!(stats.expected_expired, 1);
+        assert_eq!(stats.expected_matched, 0);
+        assert_eq!(stats.emitted, 1);
+        assert_eq!(sync.expected_changes(), 0);
+    }
+
+    /// A backend that pauses inside write_text so the test can run the watcher
+    /// while apply_remote is still in flight.
+    struct HookedBackend {
+        inner: MemoryBackend,
+        entered: Mutex<Option<std::sync::mpsc::Sender<()>>>,
+        proceed: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+    }
+
+    impl HookedBackend {
+        fn new() -> Self {
+            Self {
+                inner: MemoryBackend::new(),
+                entered: Mutex::new(None),
+                proceed: Mutex::new(None),
+            }
+        }
+
+        fn hook(
+            &self,
+            entered: std::sync::mpsc::Sender<()>,
+            proceed: std::sync::mpsc::Receiver<()>,
+        ) {
+            *self.entered.lock().unwrap() = Some(entered);
+            *self.proceed.lock().unwrap() = Some(proceed);
+        }
+    }
+
+    impl ClipboardBackend for HookedBackend {
+        fn read_text(&self) -> Result<Option<String>> {
+            self.inner.read_text()
+        }
+
+        fn write_text(&self, text: &str) -> Result<()> {
+            self.inner.write_text(text)?;
+            if let Some(entered) = self.entered.lock().unwrap().take() {
+                let _ = entered.send(());
+            }
+            if let Some(proceed) = self.proceed.lock().unwrap().take() {
+                let _ = proceed.recv_timeout(Duration::from_secs(5));
+            }
+            Ok(())
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn watcher_that_observes_the_write_before_the_state_update_is_suppressed() {
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (proceed_tx, proceed_rx) = std::sync::mpsc::channel();
+        let backend = Arc::new(HookedBackend::new());
+        backend.hook(entered_tx, proceed_rx);
+
+        let mut config = SyncConfig::default();
+        config.poll_interval = Duration::from_millis(10);
+        let sync = Arc::new(
+            ClipboardSync::new(
+                HookedBackendProbe(Arc::clone(&backend)),
+                DeviceId::generate(),
+                config,
+            )
+            .expect("sync")
+            .with_permission(true),
+        );
+
+        let update = remote_text(DeviceId::generate(), 1, "peer text");
+        let apply_task = {
+            let sync = Arc::clone(&sync);
+            tokio::spawn(async move { sync.apply_remote(&update).await })
+        };
+
+        // Wait until the OS write has happened but apply_remote has not returned.
+        tokio::task::spawn_blocking(move || entered_rx.recv_timeout(Duration::from_secs(5)))
+            .await
+            .expect("join")
+            .expect("the backend write must be reached");
+
+        // This is exactly the cross-machine failure: the watcher reads the new
+        // clipboard before apply_remote records its state.
+        let observed = sync.poll_once().await.expect("poll");
+        assert!(
+            observed.is_none(),
+            "the watcher re-sent the peer's own text: {observed:?}"
+        );
+        proceed_tx.send(()).expect("release the write");
+        assert_eq!(
+            apply_task.await.expect("join").expect("apply"),
+            ApplyOutcome::Applied
+        );
+        assert_eq!(sync.stats().expected_matched, 1);
+        assert_eq!(sync.stats().emitted, 0);
+    }
+
+    /// Adapter so the test can share one HookedBackend with the sync engine
+    /// (the engine takes ownership of the backend value).
+    struct HookedBackendProbe(Arc<HookedBackend>);
+
+    impl ClipboardBackend for HookedBackendProbe {
+        fn read_text(&self) -> Result<Option<String>> {
+            self.0.read_text()
+        }
+        fn write_text(&self, text: &str) -> Result<()> {
+            self.0.write_text(text)
+        }
+    }
+
+    #[tokio::test]
+    async fn counters_record_applied_and_suppressed() {
+        let (sync, _clock) = sync_with_clock(Some("before"));
+        sync.set_permission(true);
+        // Seed the engine's view, then apply two remote updates.
+        assert!(sync.poll_once().await.expect("poll").is_some());
+        sync.apply_remote(&remote_text(DeviceId::generate(), 1, "one"))
+            .await
+            .expect("apply");
+        assert!(sync.poll_once().await.expect("poll").is_none());
+        sync.apply_remote(&remote_text(DeviceId::generate(), 1, "two"))
+            .await
+            .expect("apply");
+        assert!(sync.poll_once().await.expect("poll").is_none());
+
+        let stats = sync.stats();
+        assert_eq!(stats.applied, 2);
+        assert_eq!(stats.expected_registered, 2);
+        assert_eq!(stats.expected_matched, 2);
+        assert!(stats.suppressed >= 2);
+        assert_eq!(stats.emitted, 1);
     }
 }

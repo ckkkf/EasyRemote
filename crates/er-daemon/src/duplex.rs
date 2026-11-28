@@ -135,6 +135,10 @@ pub struct HostReport {
     pub input_failures: u64,
     pub clipboard_updates: u64,
     pub clipboard_applied: u64,
+    /// Polls the engine deliberately did not send (de-duplication + echoes).
+    pub clipboard_suppressed: u64,
+    /// Polls absorbed by an expected local change (the predicted echo).
+    pub clipboard_expected_matched: u64,
     pub clipboard_last_text: Option<String>,
     pub files_received: Vec<ReceivedFile>,
     pub file_failures: u64,
@@ -516,6 +520,11 @@ impl<B: ClipboardBackend, P: EventPoster> HostRuntime<B, P> {
             }
         }
         if let Some(sync) = &self.clipboard {
+            let stats = sync.stats();
+            // The engine is the authority for the suppression evidence: both
+            // numbers come from the same state machine that made the decision.
+            report.clipboard_suppressed = stats.suppressed;
+            report.clipboard_expected_matched = stats.expected_matched;
             if let Ok(Some(text)) = sync.read_local().await {
                 report.clipboard_last_text = Some(text);
             }
@@ -630,6 +639,13 @@ pub struct ControllerStats {
     pub width: u32,
     pub height: u32,
     pub clipboard_applied: u64,
+    /// Polls the engine deliberately did not send (de-duplication + echoes).
+    pub clipboard_suppressed: u64,
+    /// Decoder restarts forced by a decode failure; each one asks the host for
+    /// a fresh IDR.
+    pub decoder_resets: u64,
+    /// RequestKeyframe messages this controller sent to the host.
+    pub keyframe_requests: u64,
     /// Last measured Ping/Pong round trip in microseconds (0 until measured).
     pub rtt_us: u64,
 }
@@ -644,6 +660,9 @@ struct Counters {
     width: AtomicU32,
     height: AtomicU32,
     clipboard_applied: AtomicU64,
+    clipboard_suppressed: AtomicU64,
+    decoder_resets: AtomicU64,
+    keyframe_requests: AtomicU64,
     rtt_us: AtomicU64,
 }
 
@@ -658,6 +677,9 @@ impl Counters {
             width: self.width.load(Ordering::Relaxed),
             height: self.height.load(Ordering::Relaxed),
             clipboard_applied: self.clipboard_applied.load(Ordering::Relaxed),
+            clipboard_suppressed: self.clipboard_suppressed.load(Ordering::Relaxed),
+            decoder_resets: self.decoder_resets.load(Ordering::Relaxed),
+            keyframe_requests: self.keyframe_requests.load(Ordering::Relaxed),
             rtt_us: self.rtt_us.load(Ordering::Relaxed),
         }
     }
@@ -701,6 +723,18 @@ pub struct ControllerSession<B: ClipboardBackend> {
 
 impl<B: ClipboardBackend> ControllerSession<B> {
     pub fn stats(&self) -> ControllerStats {
+        // Suppression happens on the publisher task as well as in this loop, so
+        // the engine's counters are the live truth; mirror them before the
+        // snapshot instead of reporting only what this task happened to see.
+        if let Some(sync) = &self.clipboard {
+            let stats = sync.stats();
+            self.counters
+                .clipboard_applied
+                .store(stats.applied, Ordering::Relaxed);
+            self.counters
+                .clipboard_suppressed
+                .store(stats.suppressed, Ordering::Relaxed);
+        }
         self.counters.snapshot()
     }
 

@@ -16,6 +16,15 @@ pub struct SyncConfig {
     pub max_text_bytes: usize,
     /// Ceiling for the exponential failure backoff.
     pub max_backoff: Duration,
+    /// How long an applied remote update is remembered as an "expected local
+    /// change".
+    ///
+    /// A shell-based backend (pbcopy/pbpaste, PowerShell) writes and reads the
+    /// OS clipboard asynchronously, so the read-back can land after the engine
+    /// updated its state. The expectation absorbs it; once the window expires
+    /// the entry is dropped so memory stays bounded and a genuinely new copy is
+    /// never suppressed forever.
+    pub echo_window: Duration,
 }
 
 impl Default for SyncConfig {
@@ -26,6 +35,7 @@ impl Default for SyncConfig {
             text_enabled: true,
             max_text_bytes: MAX_TEXT_BYTES,
             max_backoff: Duration::from_secs(30),
+            echo_window: Duration::from_secs(2),
         }
     }
 }
@@ -48,6 +58,12 @@ impl SyncConfig {
             return Err(EasyRemoteError::new(
                 ErrorCode::ConfigInvalid,
                 "clipboard backoff ceiling must not be shorter than the poll interval",
+            ));
+        }
+        if self.echo_window.is_zero() || self.echo_window > Duration::from_secs(60) {
+            return Err(EasyRemoteError::new(
+                ErrorCode::ConfigInvalid,
+                "clipboard echo window must be 1ms..=60s",
             ));
         }
         Ok(())
@@ -92,6 +108,27 @@ mod tests {
             ..SyncConfig::default()
         };
         assert!(fine.validate().is_ok());
+    }
+
+    #[test]
+    fn the_echo_window_is_bounded() {
+        let zero = SyncConfig {
+            echo_window: Duration::ZERO,
+            ..SyncConfig::default()
+        };
+        assert_eq!(
+            zero.validate().expect_err("zero window").code,
+            ErrorCode::ConfigInvalid
+        );
+        let huge = SyncConfig {
+            echo_window: Duration::from_secs(61),
+            ..SyncConfig::default()
+        };
+        assert_eq!(
+            huge.validate().expect_err("huge window").code,
+            ErrorCode::ConfigInvalid
+        );
+        assert!(SyncConfig::default().validate().is_ok());
     }
 
     #[test]
