@@ -63,6 +63,10 @@ pub struct ServerConfig {
     pub log_level: String,
     /// Emit JSON logs.
     pub log_json: bool,
+    /// Directory holding the built web console. When set, the control plane
+    /// serves it at "/" so the browser console is same-origin with the API
+    /// (no CORS, and the WebSocket URL is derived without guessing ports).
+    pub web_dir: Option<PathBuf>,
 }
 
 impl Default for ServerConfig {
@@ -90,6 +94,7 @@ impl Default for ServerConfig {
             ],
             log_level: "info".to_string(),
             log_json: false,
+            web_dir: None,
         }
     }
 }

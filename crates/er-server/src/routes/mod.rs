@@ -1,6 +1,7 @@
 //! HTTP surface. Every path is versioned under /api/v1.
 
 pub mod auth;
+pub mod console;
 pub mod devices;
 pub mod meta;
 pub mod pairings;
@@ -63,6 +64,7 @@ pub fn app(state: AppState) -> Router {
             get(crate::media_bridge::stats_handler),
         )
         .route("/api/v1/ws", get(crate::ws::handler))
+        .fallback(console::serve)
         .with_state(state)
         .layer(cors)
         .layer(TraceLayer::new_for_http())
