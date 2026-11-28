@@ -11,8 +11,12 @@ React + TypeScript + Vite console for the EasyRemote control plane. It is a
 npm run dev        # http://127.0.0.1:5173, proxies /api -> 127.0.0.1:8787
 npm run build      # tsc --noEmit + vite build
 npm test           # vitest: logic + loopback HTTP/WS integration
-npm run e2e        # Playwright smoke (uses system Chrome, no browser download)
+npm run e2e        # Playwright: smoke + the real control-plane run below
 ```
+
+`npm run e2e` needs the debug control plane binary (`cargo build -p er-server`
+from the repository root) and the system Chrome; the config uses
+`channel: "chrome"` because no Playwright browser bundle is cached here.
 
 ## Architecture
 
@@ -54,6 +58,63 @@ control-channel loss ratio.
 * With no backend the shell shows "控制面服务不可用"; pages show empty/error
   states. Nothing crashes.
 
+## Real control-plane run (联调)
+
+`e2e/control-plane.spec.ts` drives the console against a **real er-server**.
+Nothing is mocked and no route is stubbed.
+
+How it is wired:
+
+1. `e2e/global-setup.ts` starts `target/debug/er-server` with a temporary
+   SQLite database, a random HTTP port, a random UDP relay port, a 1 s
+   heartbeat and the console origin in `cors_origins`, waits for
+   `/api/v1/healthz` to report `ok`, and passes the coordinates to the workers
+   in `ER_E2E_API_BASE` / `ER_E2E_RELAY_ENDPOINT`. It stops the server and
+   deletes the temporary directory when the run ends. `test-results/control-plane.json`
+   records what ran.
+2. The spec points the bundle at that server with
+   `window.__ER_API_BASE__` (see `src/lib/apiBase.ts`); the signalling URL is
+   derived from the same base. That is the supported way to run the console
+   against a control plane on another origin, and it keeps the dev proxy out of
+   the test.
+3. Steps, all asserted on DOM **and** on the HTTP responses:
+   * register an account in the UI (`POST /auth/register`, 201);
+   * register the console as a Web device (`POST /devices`, real Ed25519 key
+     from WebCrypto, 201) and check the fingerprint and the `erd_` token it
+     stores locally;
+   * register a second **macOS** device through the REST API with a real
+     32-byte Ed25519 key and check that the returned fingerprint equals SHA-256
+     of the bytes the test generated;
+   * both devices appear in the device list;
+   * create a session from the quick-connect dialog: `201`, `state=pending`,
+     `controller_device_id` is the console, and the request really carried the
+     **device token** rather than the account token;
+   * the page shows `REST：等待批准` and the media tiles stay at `—`;
+   * the host approves over the API (`200`, `state=approved`, ticket issued);
+   * the page switches to `REST：已批准` (REST poll or WS `session_state`);
+   * the host submits a real candidate and allocates a real relay tag;
+   * the diagnostics page shows that candidate address, the relay endpoint of
+     this run, the live heartbeat RTT and the WS state, and still reports
+     "未收到 srflx 候选。" because no srflx candidate exists.
+4. Screenshots are written to `test-results/`: `devices.png`,
+   `session-pending.png`, `session-approved.png`, `diagnostics.png`.
+
+Contract fixes this run forced (each has a test):
+
+* `POST /sessions/{id}/relay` — the console used `GET` while er-server only
+  routes `POST`, so diagnostics could never show an allocation.
+* device `public_key` — the browser sends standard base64 (with `+`, `/`, `=`);
+  er-server only accepted URL-safe unpadded base64, so every registration
+  failed. The server now accepts both spellings of the same 32 bytes.
+* `/api/v1/ws` — a browser cannot set `Authorization` on a WebSocket upgrade.
+  An upgrade from a configured console origin may now authenticate in the
+  `hello` frame (token verified by hash); a foreign `Origin` gets 403 and
+  clients without `Origin` keep the old header handshake and 401.
+
+Platform limits, unchanged: a browser cannot act as a host (no capture),
+cannot inject input into the remote machine, and cannot join the peer channel,
+so resolution / fps / bitrate / media loss stay `—`.
+
 ## Session state machine
 
 `request → awaiting approval → connecting → connected → disconnected`
@@ -78,8 +139,9 @@ in `localStorage`, honouring `prefers-reduced-motion`.
 
 ## Known limitations
 
-1. er-server is not implemented yet; every screen has been verified against its
-   offline state and against a temporary mock for layout QA.
+1. er-server is implemented and the console is now exercised against it end to
+   end (see "Real control-plane run"); screens whose routes exist show live
+   data, the rest show the server's real error instead of a placeholder.
 2. File transfer routes are proposed (`POST/GET /sessions/{id}/files…`); the
    queue runs the real XHR/fetch transports and records the server's error.
 3. Change-password route is proposed (`POST /auth/password`).

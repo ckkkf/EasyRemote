@@ -136,3 +136,10 @@
   * 未完成（下一轮）：两台物理设备的跨网实跑（G10/G11，需外部硬件与公网控制面）；真实辅助功能
     注入的手工复验；Linux 上 systemd unit 实跑；发布签名/公证（需证书，属外部依赖）。
 
+
+
+- 轮次（2026-11-28，Web 联调）：新增 apps/web/e2e/control-plane.spec.ts 用真实 er-server 跑浏览器端
+  注册→设备→会话 pending→批准→approved→诊断页；修复三处真实不一致（浏览器 Ed25519 公钥 base64url、
+  无 Authorization 头的 WS 升级、relay 分配改用 POST 并由 API base 推导 socket URL）。
+  本轮被工具窗口截断，README / apps/web README / acceptance.sh 的收尾修改由 lead 提交。
+  下一步仍为：跨网双机实跑、辅助功能人工注入复验、Linux/Windows 服务实跑、签名公证。

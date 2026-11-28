@@ -14,7 +14,7 @@
 | 线协议（REST/WS/对端/媒体/文件/输入/剪贴板） | 已实现 | `crates/er-proto`，45 项测试 |
 | 设备身份、Noise 握手、记录层、票据、配对码、密钥存储 | 已实现 | `crates/er-crypto`，44 项测试 |
 | STUN、候选收集、路径健康、质量评分、中继客户端、可靠字节流、媒体分片/NACK/码率控制 | 已实现 | `crates/er-net`，42 项测试 |
-| 控制面：账号、设备、配对、会话、信令、UDP 中继、SQLite、审计 | 已实现 | `crates/er-server`，65 项测试 |
+| 控制面：账号、设备、配对、会话、信令、UDP 中继、SQLite、审计 | 已实现 | `crates/er-server`，68 项测试（含浏览器经 Hello 认证的 WS 升级、标准/URL-safe 两种 base64 设备公钥） |
 | 采集/编码/解码（ffmpeg 进程适配，macOS 采集已验证） | 已实现（macOS 生产路径） | `crates/er-media`；`scripts/verify_real_capture.sh` 实抓 3 秒得 136 帧、帧熵 4.1781 bits/byte（纯色误判有断言拦截） |
 | 输入映射与注入（macOS 真实注入；Win/Linux 代码路径未在本机验证） | 部分验证 | `crates/er-input`，49 项测试 |
 | 文件传输（断点续传、哈希校验、路径沙箱、冲突策略） | 已实现 | `crates/er-files`，62 项测试 |
@@ -27,11 +27,11 @@
 | 双机演练脚本（两个独立 data dir + 两个本地地址 + 真实控制面） | 已实现（同机双进程，本机实测 PASS） | `scripts/drill_two_hosts.sh`：direct P2P、10 帧解码、rtt 16.12 ms、文件 sha256 一致、剪贴板 1 条；跨物理设备未验（known-gaps G10/G11） |
 | 验收报告 `er-cli acceptance-report` + `scripts/acceptance.sh` | 已实现（本机实测 PASS，报告已生成） | 聚合 doctor 逐项、selftest、双机演练（路径类型/帧数/RTT/sha256/剪贴板）、当前 commit 与机器信息，输出 `docs/operations/acceptance-report.md` + JSON；无产物项标 SKIPPED 并写原因，跨网项恒为 SKIPPED（需两台物理设备）；12 项纯聚合单测 |
 | 发行资产（systemd unit / launchd plist / install.sh） | 模板已提供，签名未做 | `deploy/`；见 `docs/operations/deployment.md` 第 12 节（签名与公证**未执行**） |
-| Web 控制台（设备、会话、文件、诊断、设置） | 已实现 | `apps/web`，52 项测试 + Playwright 冒烟 |
+| Web 控制台（设备、会话、文件、诊断、设置） | 已实现，已与真实控制面端到端联调 | `apps/web`，58 项 vitest + 3 项 Playwright：冒烟 + **真实 er-server 端到端**（UI 注册账号 → WebCrypto Ed25519 注册 Web 设备 → 列表出现两台设备 → 建会话 pending → 主机经 API 批准 → 页面 approved → 诊断页显示真实候选/中继/RTT，媒体指标保持破折号）；截图在 `apps/web/test-results/` |
 | 桌面/移动原生外壳 | 未实现（计划） | 见 `docs/product/requirements.md` |
 
-> 全仓 `cargo test --workspace` 共 501 项通过、0 失败（5 项忽略：平台/权限相关，含需屏幕录制
-> 权限的真实采集用例）；Web 端 52 项 vitest 通过。
+> 全仓 `cargo test --workspace` 共 517 项通过、0 失败、5 项忽略（平台/权限相关）；Web 端 58 项
+> vitest 与 3 项 Playwright（含真实控制面端到端）通过。
 > 未在本机验证的能力（Windows/Linux 注入、iOS 解码、Android 主机）在文档与代码注释中均已标注，
 > 不作为已交付能力。双端 e2e 的直连与强制中继都走真实控制面与真实 UDP 中继；自动化用例的采集
 > 仍是合成帧源、注入是记录式后端（见 `docs/architecture/known-gaps.md` G8），真实采集由
@@ -97,9 +97,10 @@ cargo run -p er-cli -- doctor --json
 # 4. 双机演练（真实 er-server + 两个独立 data dir + 两个本地地址，自动打印诊断摘要）
 ./scripts/drill_two_hosts.sh
 
-# 4b. 一条命令跑完本机验收（doctor → selftest → 双机演练 → 报告）
+# 4b. 一条命令跑完本机验收（doctor → selftest → 双机演练 → Web 联调 → 报告）
 #     覆盖写 docs/operations/acceptance-report.md，JSON 落在 target/acceptance/；
-#     任一项失败即非零退出（1 失败 / 2 有跳过）
+#     任一项失败即非零退出（1 失败 / 2 有跳过）；--no-web 可跳过 Web 一步，
+#     缺 node/npm/node_modules/Chrome 时该步标 skipped 并说明
 ./scripts/acceptance.sh
 
 # 5. 启动控制面
@@ -108,6 +109,8 @@ curl -s localhost:8787/api/v1/healthz
 
 # 6. Web 控制台
 cd apps/web && npm ci && npm run dev   # http://127.0.0.1:5173
+#    端到端联调（自带临时库+随机端口的真实 er-server，需先 cargo build -p er-server）
+cd apps/web && npx playwright test
 
 # 7. 网络诊断（真实 STUN 与候选收集）与自检
 cargo run -p er-cli -- diagnose
