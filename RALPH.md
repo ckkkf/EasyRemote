@@ -49,3 +49,20 @@
   编译通过（仅警告），但双端测试在 host 任务 25s 处超时（e2e_duplex.rs:482），未达验收 3。
   下一轮起点：定位 host 任务阻塞点（会话批准→候选交换→establish_host 哪一步未推进），再跑 e2e。
 
+
+- 轮次 1（续，第二个 worker，2026-11-28）：
+  * 定位：卡点不在“批准/候选/establish_host”（测试里这三步早已通过，失败点在第 482 行主机任务收尾），
+    而是**会话关闭路径**——`ControllerSession::finish` 把 `End` 放进 control_out 后很快丢弃所有发送端，
+    `SessionRunner` 收到 `None` 就 `return`，而 `End` 只被 enqueue 进 `ReliableSender`，
+    真正发包的 tick 分支再也没跑到；主机端因此永远收不到 `controller-finished`，`HostRuntime` 一直等。
+  * 修复：`er-agent::session` 关闭改为“flush 阶段”——通道关闭后继续 poll 可靠发送器并应答 ACK，
+    直到排空（`CLOSE_FLUSH_TAIL`=250ms）或 `CLOSE_FLUSH_MAX`=1500ms 兜底，死掉的对端也不会挂住任务。
+  * 证据：`cargo test -p er-daemon --test e2e_duplex -- --nocapture` 通过（5.7s）；
+    RUST_LOG=debug 时间线显示 `session caller closed the control channel; flushing` →
+    主机 `host event loop ended closed="controller-finished"` → 47ms 内结束会话。
+  * 单测：er-hostd 4 项（argv 分发、配置校验、device token 0600 往返、身份只生成一次）、
+    er-control 4 项（子命令分发含 flag 值、flag 提取、配置校验与 ws/wss 推导、身份与令牌加载）。
+  * 全仓：`cargo test --workspace` 480 passed / 0 failed；`cargo run -p er-cli -- selftest` 通过。
+  * 文档：README 状态表/双端运行、known-gaps（G1 关闭、G3 接线、新增 G8/G9/G10 边界）、requirements 的 F5–F11 现状。
+  * 下一轮：G9（HostRuntime 空闲/心跳超时 + 用例）、强制中继的双端用例、真实桌面（屏幕录制/辅助功能权限）手工复验。
+

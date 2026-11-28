@@ -20,12 +20,16 @@
 | 文件传输（断点续传、哈希校验、路径沙箱、冲突策略） | 已实现 | `crates/er-files`，62 项测试 |
 | 剪贴板同步（文本、双向、回声抑制、权限） | 已实现 | `crates/er-clipboard`，29 项测试 |
 | 端到端会话（握手→输入→剪贴板→视频→文件） | 已实现 | `crates/er-agent/tests/session_e2e.rs` |
+| 主机守护进程 `er-hostd`（注册→批准→候选→建连→采集推流→注入→收文件） | 已实现（同机双进程验证） | `crates/er-hostd`，配置/身份/令牌单测 4 项 |
+| 控制端 `er-control`（登录→建会话→等批准→选路→解码统计→输入/剪贴板/文件） | 已实现（同机双进程验证） | `crates/er-control`，命令分发/配置/身份单测 4 项 |
+| 双端集成测试（真实 er-server + 两端 runtime，不 mock 传输） | 已实现 | `crates/er-daemon/tests/e2e_duplex.rs`：握手→10 帧解码→输入到达→文件 sha256 一致→剪贴板双向 |
 | Web 控制台（设备、会话、文件、诊断、设置） | 已实现 | `apps/web`，52 项测试 + Playwright 冒烟 |
 | 桌面/移动原生外壳 | 未实现（计划） | 见 `docs/product/requirements.md` |
 
-> 全仓 `cargo test --workspace` 共 453 项通过；Web 端 52 项 vitest 通过。
+> 全仓 `cargo test --workspace` 共 480 项通过（3 项按平台忽略）；Web 端 52 项 vitest 通过。
 > 未在本机验证的能力（Windows/Linux 注入、iOS 解码、Android 主机）在文档与代码注释中均已标注，
-> 不作为已交付能力。
+> 不作为已交付能力。双端 e2e 的边界同样明确：采集用合成帧源、注入用记录式后端（见
+> `docs/architecture/known-gaps.md` G8），编解码、Noise 握手、可靠流、文件与剪贴板都是真实实现。
 
 ## 架构一览
 
@@ -59,9 +63,13 @@ crates/
   er-clipboard   文本剪贴板同步引擎 + 平台后端
   er-server      控制面 + 中继（axum + SQLite）
   er-agent       会话编排（握手、可靠控制流、媒体、输入/文件/剪贴板接入）
+  er-daemon      双端运行时：采集→编码→会话（主机）、解码统计（控制端）、节点公共逻辑
+  er-hostd       主机守护进程可执行文件（`--config <path>`）
+  er-control     控制端可执行文件（`devices` / `connect --device <id|name>`）
   er-cli         命令行客户端与诊断工具
 apps/web         Web / 桌面控制台（Vite + React + TS）
-crates/er-agent/tests/session_e2e.rs   全链路集成测试
+crates/er-agent/tests/session_e2e.rs   会话层集成测试
+crates/er-daemon/tests/e2e_duplex.rs   双端集成测试（真实控制面 + 两个运行时）
 deploy/          Docker Compose、示例配置
 docs/            research / architecture / product / operations
 ```
@@ -81,8 +89,31 @@ curl -s localhost:8787/api/v1/healthz
 # 3. Web 控制台
 cd apps/web && npm ci && npm run dev   # http://127.0.0.1:5173
 
-# 4. 网络诊断（真实 STUN 与候选收集）
+# 4. 网络诊断（真实 STUN 与候选收集）与自检
 cargo run -p er-cli -- diagnose
+cargo run -p er-cli -- selftest
+```
+
+## 双端运行（同一台机器或两台机器）
+
+两个节点使用同一账号；主机端首次运行会生成设备身份（`identity.json`）并注册设备，
+把一次性 device token 写入 `device.json`（0600）。删除 `device.json` 即重新注册。
+
+```bash
+# 主机：打印配置模板，改 server_url / email / password / receive_dir 后启动
+cargo run -p er-hostd -- --print-config > /tmp/hostd.json
+cargo run -p er-hostd -- --config /tmp/hostd.json
+
+# 控制端：列设备，然后连接（--duration/--type/--clipboard/--send-file 可选）
+cargo run -p er-control -- --config /tmp/control.json devices
+cargo run -p er-control -- --config /tmp/control.json connect --device host-name
+```
+
+主机的批准策略来自配置（`auto_approve`）；剪贴板默认只读，远端写入需
+`clipboard_allow_remote_write = true`。双端集成测试（真实控制面 + 两个运行时）：
+
+```bash
+cargo test -p er-daemon --test e2e_duplex -- --nocapture
 ```
 
 ## 安全模型（摘要）
