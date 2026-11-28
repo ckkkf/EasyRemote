@@ -73,7 +73,7 @@ pub async fn handler(
 /// A request without Origin keeps the header-based handshake, so command-line
 /// agents and tests are unaffected; browsers always send Origin, and a page
 /// from an unlisted origin must not be able to open the socket.
-fn origin_allowed(state: &AppState, headers: &HeaderMap) -> bool {
+pub(crate) fn origin_allowed(state: &AppState, headers: &HeaderMap) -> bool {
     match headers.get(axum::http::header::ORIGIN) {
         None => false,
         Some(value) => match value.to_str() {

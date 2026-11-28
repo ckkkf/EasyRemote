@@ -53,6 +53,15 @@ pub fn app(state: AppState) -> Router {
             get(sessions::list_candidates).post(sessions::submit_candidates),
         )
         .route("/api/v1/sessions/:id/relay", post(sessions::relay))
+        // Browser controllers cannot use UDP: the WebSocket media fallback.
+        .route(
+            "/api/v1/sessions/:id/media",
+            get(crate::media_bridge::handler),
+        )
+        .route(
+            "/api/v1/sessions/:id/media/stats",
+            get(crate::media_bridge::stats_handler),
+        )
         .route("/api/v1/ws", get(crate::ws::handler))
         .with_state(state)
         .layer(cors)

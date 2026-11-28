@@ -69,6 +69,13 @@ pub struct NodeConfig {
     /// Two nodes on one machine can be pinned to distinct loopback/LAN addresses
     /// so a drill can prove they do not share a socket (scripts/drill_two_hosts.sh).
     pub bind_addr: Option<IpAddr>,
+    /// Host: allow the WebSocket media fallback for browser controllers.
+    ///
+    /// A browser cannot open the UDP peer session, so the host publishes its
+    /// frames through the control plane's media bridge whenever the peer
+    /// announces itself as Platform::Web. Turning this off means browser
+    /// sessions can no longer show a picture (they can still manage devices).
+    pub web_media: bool,
 }
 
 impl Default for NodeConfig {
@@ -97,6 +104,7 @@ impl Default for NodeConfig {
             session_secs: 30,
             stun_servers: Vec::new(),
             bind_addr: None,
+            web_media: true,
         }
     }
 }
@@ -188,6 +196,27 @@ impl NodeConfig {
 
     pub fn identity_path(&self) -> PathBuf {
         self.data_dir.join("identity.json")
+    }
+
+    /// WebSocket media bridge URL for one session, derived from server_url.
+    ///
+    /// Mirrors ws_url: http -> ws, https -> wss, and the path is the route the
+    /// control plane serves (see er-server routes).
+    pub fn media_bridge_url(&self, session: er_core::ids::SessionId) -> String {
+        let base = self.server_url.trim_end_matches('/');
+        let base = if let Some(rest) = base.strip_prefix("https://") {
+            format!("wss://{rest}")
+        } else if let Some(rest) = base.strip_prefix("http://") {
+            format!("ws://{rest}")
+        } else {
+            base.to_string()
+        };
+        format!("{base}/api/v1/sessions/{session}/media")
+    }
+
+    /// Directory the host writes one JSON report per finished session to.
+    pub fn session_report_dir(&self) -> PathBuf {
+        self.data_dir.join("sessions")
     }
 }
 
@@ -362,6 +391,37 @@ pub fn peer_addresses(candidates: &[CandidateDto], own: SocketAddr) -> Vec<Socke
     out
 }
 
+/// Write one JSON report per session so an operator (and the browser end-to-end
+/// test) can read measured counters after the session ended.
+pub fn write_session_report<T: Serialize>(
+    dir: &Path,
+    session: &str,
+    report: &T,
+) -> Result<PathBuf> {
+    std::fs::create_dir_all(dir).map_err(|err| {
+        EasyRemoteError::new(
+            ErrorCode::InternalStorage,
+            format!("cannot create {}: {err}", dir.display()),
+        )
+    })?;
+    let path = dir.join(format!("{session}.json"));
+    let body = serde_json::to_vec_pretty(report)?;
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, &body).map_err(|err| {
+        EasyRemoteError::new(
+            ErrorCode::InternalStorage,
+            format!("cannot write {}: {err}", tmp.display()),
+        )
+    })?;
+    std::fs::rename(&tmp, &path).map_err(|err| {
+        EasyRemoteError::new(
+            ErrorCode::InternalStorage,
+            format!("cannot publish {}: {err}", path.display()),
+        )
+    })?;
+    Ok(path)
+}
+
 /// Find a device by id or name in the account's device list.
 pub fn find_device<'a>(devices: &'a [DeviceDto], selector: &str) -> Option<&'a DeviceDto> {
     devices
@@ -408,6 +468,35 @@ mod tests {
 
         let wildcard = bind_media_socket(None).await.expect("bind wildcard");
         assert!(wildcard.local_addr().expect("wildcard addr").ip().is_unspecified());
+    }
+
+    #[test]
+    fn media_bridge_url_mirrors_the_ws_scheme() {
+        let session = er_core::ids::SessionId::generate();
+        let mut config = NodeConfig::default();
+        config.server_url = "http://127.0.0.1:8080".into();
+        assert_eq!(
+            config.media_bridge_url(session),
+            format!("ws://127.0.0.1:8080/api/v1/sessions/{session}/media")
+        );
+        config.server_url = "https://control.example.com/".into();
+        assert_eq!(
+            config.media_bridge_url(session),
+            format!("wss://control.example.com/api/v1/sessions/{session}/media")
+        );
+    }
+
+    #[test]
+    fn the_web_media_switch_is_on_by_default_and_round_trips() {
+        let dir = std::env::temp_dir().join(format!("er-node-web-media-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let path = dir.join("web.json");
+        std::fs::write(&path, r#"{"email":"a@b.c","password":"p"}"#).expect("write");
+        assert!(NodeConfig::load(&path).expect("defaults").web_media);
+        std::fs::write(&path, r#"{"email":"a@b.c","password":"p","web_media":false}"#)
+            .expect("write");
+        assert!(!NodeConfig::load(&path).expect("explicit off").web_media);
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     /// bind_addr is optional in the file and must never be silently defaulted to

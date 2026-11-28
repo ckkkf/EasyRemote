@@ -143,3 +143,9 @@
   无 Authorization 头的 WS 升级、relay 分配改用 POST 并由 API base 推导 socket URL）。
   本轮被工具窗口截断，README / apps/web README / acceptance.sh 的收尾修改由 lead 提交。
   下一步仍为：跨网双机实跑、辅助功能人工注入复验、Linux/Windows 服务实跑、签名公证。
+
+
+- 轮次（2026-11-28，Web 媒体回退）：开始实现"Web 端能看到画面"——会话层 WS 媒体回退（FrameKind::Video）、
+  er-daemon/node 与 er-hostd 接线、er-proto/er-server 配套改动；**本轮被工具窗口截断，未完成、未验证**，
+  由 lead 以 wip 提交保全，下一轮必须先 cargo check/test 确认状态再继续。
+  剩余：Web 端 WebCodecs 解码与 canvas 渲染、window.__erMediaStats、输入回传、Playwright 用例、文档。

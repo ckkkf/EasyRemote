@@ -12,6 +12,7 @@
 
 pub mod duplex;
 pub mod node;
+pub mod web_host;
 
 use er_core::error::{EasyRemoteError, ErrorCode, Result};
 use er_agent::session::{SessionEvent, SessionHandle};

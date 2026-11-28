@@ -23,6 +23,7 @@ use er_crypto::ticket::ticket_digest;
 use er_net::media_transport::{MediaReceiver, MediaSender, MediaEvent, ReceivedFrame};
 use er_net::path::PathKind;
 use er_net::reliable::{FrameReader, ReliableConfig, ReliableReceiver, ReliableSender};
+use crate::ws_media::{WsMediaChannel, WsMediaConfig};
 use er_net::Dest;
 use er_proto::framing::Frame;
 use er_proto::media::{MediaHeader, MediaKind};
@@ -55,6 +56,8 @@ pub struct SessionConfig {
     pub handshake_timeout: Duration,
     pub reliable: ReliableConfig,
     pub video_profile: er_proto::peer::VideoProfile,
+    /// WebSocket media fallback switch (browser peers cannot use UDP).
+    pub ws_media: WsMediaConfig,
 }
 
 impl SessionConfig {
@@ -66,6 +69,7 @@ impl SessionConfig {
             handshake_timeout: Duration::from_secs(5),
             reliable: ReliableConfig::default(),
             video_profile: er_proto::peer::VideoProfile::default(),
+            ws_media: WsMediaConfig::default(),
         }
     }
 }
@@ -88,6 +92,8 @@ pub struct SessionHandle {
     pub feedback_out: mpsc::Sender<er_proto::media::Feedback>,
     pub session_tag: u32,
     pub remote: SocketAddr,
+    /// In-flight budget for the WebSocket media fallback (see crate::ws_media).
+    pub ws_media: Arc<WsMediaChannel>,
     local: SocketAddr,
 }
 
@@ -578,6 +584,10 @@ async fn build_session(
     let (control_tx, control_rx) = mpsc::channel(256);
     let (video_tx, video_rx) = mpsc::channel(64);
     let (feedback_tx, feedback_rx) = mpsc::channel(16);
+    // One budget shared by the handle and the runner: the handle reserves bytes
+    // when it queues a fallback frame, the runner gives them back once the frame
+    // is handed to the reliable sender.
+    let ws_media = Arc::new(WsMediaChannel::new(config.ws_media));
 
     let handle = SessionHandle {
         events: event_rx,
@@ -586,6 +596,7 @@ async fn build_session(
         feedback_out: feedback_tx,
         session_tag,
         remote,
+        ws_media: Arc::clone(&ws_media),
         local,
     };
 
@@ -609,6 +620,7 @@ async fn build_session(
         control_rx,
         video_rx,
         feedback_rx,
+        ws_media,
         control_seq: 0,
         last_ack: Instant::now(),
         established_remote: established.remote_static,
@@ -634,6 +646,8 @@ struct SessionRunner {
     control_rx: mpsc::Receiver<Frame>,
     video_rx: mpsc::Receiver<(Vec<u8>, bool)>,
     feedback_rx: mpsc::Receiver<er_proto::media::Feedback>,
+    /// Fallback video budget: released as queued frames reach the sender.
+    ws_media: Arc<WsMediaChannel>,
     control_seq: u32,
     last_ack: Instant,
     established_remote: [u8; 32],
@@ -679,10 +693,31 @@ impl SessionRunner {
                 }
                 frame = self.control_rx.recv(), if closing.is_none() => {
                     match frame {
-                        Some(frame) => match frame.encode() {
-                            Ok(bytes) => self.reliable_out.enqueue(&bytes),
-                            Err(e) => { let _ = self.event_tx.send(SessionEvent::PathError(e.to_string())).await; }
-                        },
+                        Some(frame) => {
+                            let ws_accounted = if frame.kind == er_proto::framing::FrameKind::Video {
+                                // Only the sender knows when a fallback frame
+                                // actually left; paying the budget back here
+                                // turns a slow socket into backpressure
+                                // instead of a growing queue.
+                                Some(frame.payload.len())
+                            } else {
+                                None
+                            };
+                            match frame.encode() {
+                                Ok(bytes) => {
+                                    self.reliable_out.enqueue(&bytes);
+                                    if let Some(bytes) = ws_accounted {
+                                        self.ws_media.release(bytes);
+                                    }
+                                }
+                                Err(e) => {
+                                    if let Some(bytes) = ws_accounted {
+                                        self.ws_media.release(bytes);
+                                    }
+                                    let _ = self.event_tx.send(SessionEvent::PathError(e.to_string())).await;
+                                }
+                            }
+                        }
                         None => {
                             tracing::debug!("session caller closed the control channel; flushing");
                             closing = Some(Instant::now());

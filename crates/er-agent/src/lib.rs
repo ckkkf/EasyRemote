@@ -7,3 +7,4 @@
 pub mod control;
 pub mod selftest;
 pub mod session;
+pub mod ws_media;

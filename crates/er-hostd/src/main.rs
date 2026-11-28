@@ -15,20 +15,26 @@
 
 use er_agent::control::{ControlClient, SignalClient};
 use er_agent::session::{establish_host, Role, SessionConfig};
+use er_agent::ws_media::{MediaBridgeEvent, MediaBridgeHost, WsMediaConfig};
 use er_clipboard::{ClipboardSync, PlatformBackend, SyncConfig};
 use er_core::error::{EasyRemoteError, ErrorCode, Result};
 use er_crypto::identity::DeviceIdentity;
 use er_daemon::duplex::{
     default_input_policy, single_display_layout, HostRuntime, HostRuntimeConfig,
 };
-use er_daemon::node::{dial_candidates, ensure_device, NodeConfig};
-use er_input::PlatformInputSession;
+use er_daemon::node::{
+    dial_candidates, ensure_device, write_session_report, NodeConfig, StoredDevice,
+};
+use er_daemon::web_host::{run_web_host, WebHostConfig, WebHostInbound, WebHostOutbound};
+use er_input::{InputSession, PlatformInputSession, PlatformPoster};
 use er_media::capture::CaptureConfig;
 use er_media::encode::EncoderConfig;
 use er_proto::control::SignalServerToClient;
+use er_proto::peer::PeerMessage;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use tokio::sync::oneshot;
+use std::time::Duration;
+use tokio::sync::{mpsc, oneshot};
 
 const USAGE: &str = "EasyRemote 主机守护进程
 
@@ -206,7 +212,9 @@ async fn run(config_path: &str) -> Result<()> {
                     continue;
                 }
                 let session_id = session.id;
-                if let Err(err) = run_session(&config, &mut client, &identity, session, device_id).await {
+                if let Err(err) =
+                    run_session(&config, &mut client, &identity, &stored, session, device_id).await
+                {
                     tracing::error!(code = %err.code.token(), message = %err.message, "session failed");
                     let _ = client
                         .end_session(session_id, Some(err.message.clone()))
@@ -236,6 +244,7 @@ async fn run_session(
     config: &NodeConfig,
     client: &mut ControlClient,
     identity: &DeviceIdentity,
+    stored: &StoredDevice,
     session: er_proto::api::SessionDto,
     device_id: er_core::ids::DeviceId,
 ) -> Result<()> {
@@ -271,23 +280,106 @@ async fn run_session(
         SocketAddr::from(([127, 0, 0, 1], 9)),
     );
     session_config.handshake_timeout = std::time::Duration::from_secs(15);
+    session_config.ws_media = WsMediaConfig::enabled();
+
+    // A browser cannot start the UDP handshake, so the media bridge is opened
+    // first: by the time the page joins, the host must already be in the room.
+    let mut bridge = if config.web_media {
+        match MediaBridgeHost::connect(
+            &config.media_bridge_url(session.id),
+            session.id,
+            device_id,
+            &stored.device_token,
+            WsMediaConfig::enabled(),
+        )
+        .await
+        {
+            Ok(bridge) => Some(bridge),
+            Err(err) => {
+                tracing::warn!(
+                    code = %err.code.token(),
+                    message = %err.message,
+                    "the media bridge is unavailable; a browser controller can manage this device but will not see the screen"
+                );
+                None
+            }
+        }
+    } else {
+        tracing::info!("web_media = false: browser controllers get no video from this host");
+        None
+    };
+
     tracing::info!(
         session = %session.id,
         local = %local,
         relay = relay.is_some(),
-        "waiting for the controller handshake"
+        bridge = bridge.is_some(),
+        "waiting for the controller handshake or a browser join"
     );
-    let handle = establish_host(
-        Arc::clone(&socket),
-        local,
-        identity,
-        None,
-        &ticket,
-        session_config,
-        relay.as_ref().map(|(endpoint, _)| *endpoint),
-        relay.as_ref().map(|(_, tag)| *tag).unwrap_or(0),
-    )
-    .await?;
+    let udp_task = {
+        let socket = Arc::clone(&socket);
+        let identity = identity.clone();
+        let ticket = ticket.clone();
+        let relay = relay.clone();
+        tokio::spawn(async move {
+            establish_host(
+                socket,
+                local,
+                &identity,
+                None,
+                &ticket,
+                session_config,
+                relay.as_ref().map(|(endpoint, _)| *endpoint),
+                relay.as_ref().map(|(_, tag)| *tag).unwrap_or(0),
+            )
+            .await
+        })
+    };
+
+    // Whichever side announces first wins: a browser sends its peer Hello on the
+    // bridge, a native controller starts the Noise handshake.
+    let mut udp_result: Option<Result<er_agent::session::SessionHandle>> = None;
+    let mut web_hello: Option<PeerMessage> = None;
+    let mut udp_task = udp_task;
+    if let Some(bridge_host) = bridge.as_mut() {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            tokio::select! {
+                event = bridge_host.events.recv() => {
+                    match event {
+                        Some(MediaBridgeEvent::Message(message @ PeerMessage::Hello { .. })) => {
+                            web_hello = Some(message);
+                            break;
+                        }
+                        Some(MediaBridgeEvent::Closed(reason)) => {
+                            tracing::info!(reason, "the media bridge closed before a browser joined");
+                            break;
+                        }
+                        Some(_) => continue,
+                        None => break,
+                    }
+                }
+                result = &mut udp_task => {
+                    udp_result = Some(result.expect("host handshake task joins"));
+                    break;
+                }
+                _ = tokio::time::sleep_until(deadline) => {
+                    tracing::warn!("neither a browser nor a native controller arrived within 10s");
+                    break;
+                }
+            }
+        }
+    }
+
+    if let Some(hello) = web_hello {
+        udp_task.abort();
+        let bridge = bridge.take().expect("bridge is present when a hello arrived");
+        return run_web_session(config, client, session, bridge, hello).await;
+    }
+    let handle = match udp_result {
+        Some(result) => result?,
+        None => udp_task.await.expect("host handshake task joins")?,
+    };
     tracing::info!(session = %session.id, remote = %handle.remote, "session established");
 
     let capture = CaptureConfig {
@@ -352,6 +444,11 @@ async fn run_session(
     });
     let report = runtime.run(handle, shutdown_rx).await?;
     println!("{}", serde_json::to_string_pretty(&report)?);
+    if let Ok(path) =
+        write_session_report(&config.session_report_dir(), &session.id.to_string(), &report)
+    {
+        tracing::info!(path = %path.display(), "session report written");
+    }
     let _ = client
         .end_session(session.id, Some("host finished".to_string()))
         .await;
@@ -363,6 +460,179 @@ async fn run_session(
         "session finished"
     );
     Ok(())
+}
+
+/// Input backend for a browser session, plus the reason when there is none.
+fn build_platform_input(
+    config: &NodeConfig,
+) -> (Option<InputSession<PlatformPoster>>, Option<String>) {
+    let layout = single_display_layout(config.capture_width, config.capture_height);
+    match PlatformInputSession::platform(layout, default_input_policy()) {
+        Ok(session) => (Some(session), None),
+        Err(err) => {
+            let reason = format!("{}: {}", err.code.token(), err.message);
+            tracing::warn!(
+                code = %err.code.token(),
+                "input injection is unavailable (macOS Accessibility permission?): {}",
+                err.message
+            );
+            (None, Some(reason))
+        }
+    }
+}
+
+/// Serve a browser controller: capture -> encode -> media bridge, input back.
+///
+/// This is a different transport for the same product behaviour: the frames and
+/// the input events are the production ones, only the wire is a WebSocket.
+async fn run_web_session(
+    config: &NodeConfig,
+    client: &mut ControlClient,
+    session: er_proto::api::SessionDto,
+    bridge: MediaBridgeHost,
+    hello: PeerMessage,
+) -> Result<()> {
+    use er_daemon::duplex::CaptureSourceKind;
+    let capture = CaptureConfig {
+        width: config.capture_width,
+        height: config.capture_height,
+        fps: config.capture_fps,
+        ..Default::default()
+    };
+    let mut encoder = EncoderConfig::new(
+        config.capture_width,
+        config.capture_height,
+        config.capture_fps,
+        config.bitrate_kbps,
+    );
+    encoder.gop = config.gop;
+    let mut web_config = WebHostConfig::new(&config.device_name, capture, encoder);
+    web_config.source = if config.capture_source == CaptureSourceKind::Synthetic {
+        CaptureSourceKind::Synthetic
+    } else {
+        CaptureSourceKind::Platform
+    };
+    web_config.max_frames = config.max_frames;
+    web_config.permissions = session.permissions;
+    web_config.idle_timeout = duplex_idle_timeout(&config);
+    let (input, input_reason) = build_platform_input(config);
+    web_config.input_unavailable_reason = input_reason;
+
+    tracing::info!(
+        session = %session.id,
+        "browser controller joined the media bridge; starting capture"
+    );
+    let (in_tx, in_rx) = mpsc::channel(64);
+    let (out_tx, out_rx) = mpsc::channel(64);
+    // Re-inject the Hello that the transport-selection loop already consumed.
+    in_tx
+        .send(WebHostInbound::Message(hello))
+        .await
+        .map_err(|_| {
+            EasyRemoteError::new(ErrorCode::InternalError, "web session channel closed early")
+        })?;
+    let pump = tokio::spawn(pump_bridge(bridge, in_tx, out_rx));
+    let session_id = session.id;
+    let mut runtime = tokio::spawn(async move {
+        run_web_host(session_id, web_config, in_rx, out_tx, input).await
+    });
+    let (shutdown_tx, mut shutdown_rx) = oneshot::channel();
+    tokio::spawn(async move {
+        let _ = tokio::signal::ctrl_c().await;
+        tracing::info!("ctrl-c: ending the web session");
+        let _ = shutdown_tx.send(());
+    });
+    let report = tokio::select! {
+        report = &mut runtime => report.expect("web host runtime joins"),
+        _ = &mut shutdown_rx => {
+            runtime.abort();
+            pump.abort();
+            tracing::info!(session = %session.id, "web session stopped by ctrl-c");
+            return Ok(());
+        }
+    };
+    pump.abort();
+    println!("{}", serde_json::to_string_pretty(&report)?);
+    if let Ok(path) =
+        write_session_report(&config.session_report_dir(), &session.id.to_string(), &report)
+    {
+        tracing::info!(path = %path.display(), "web session report written");
+    }
+    let _ = client
+        .end_session(session.id, Some("host finished (web media)".to_string()))
+        .await;
+    tracing::info!(
+        session = %session.id,
+        hello = report.hello_acked,
+        frames = report.video_frames_sent,
+        input = report.input_events,
+        injected = report.input_injected,
+        skipped = report.input_skipped_reason.as_deref().unwrap_or("-"),
+        closed = report.closed.as_deref().unwrap_or("-"),
+        "web session finished"
+    );
+    Ok(())
+}
+
+/// Move messages between the bridge socket and the web-host runtime.
+async fn pump_bridge(
+    mut bridge: MediaBridgeHost,
+    in_tx: mpsc::Sender<WebHostInbound>,
+    mut out_rx: mpsc::Receiver<WebHostOutbound>,
+) {
+    loop {
+        tokio::select! {
+            event = bridge.events.recv() => {
+                match event {
+                    Some(MediaBridgeEvent::Joined { peer_present, .. }) => {
+                        if in_tx.send(WebHostInbound::Joined { peer_present }).await.is_err() {
+                            return;
+                        }
+                    }
+                    Some(MediaBridgeEvent::Message(message)) => {
+                        if in_tx.send(WebHostInbound::Message(message)).await.is_err() {
+                            return;
+                        }
+                    }
+                    Some(MediaBridgeEvent::Closed(reason)) => {
+                        let _ = in_tx.send(WebHostInbound::Closed(reason)).await;
+                        return;
+                    }
+                    None => {
+                        let _ = in_tx.send(WebHostInbound::Closed("bridge ended".into())).await;
+                        return;
+                    }
+                }
+            }
+            out = out_rx.recv() => {
+                match out {
+                    Some(WebHostOutbound::Video { data, keyframe, timestamp_us, codec }) => {
+                        match bridge.send_video(&data, keyframe, timestamp_us, codec).await {
+                            Ok(sent) if sent.is_queued() => {}
+                            Ok(_) => tracing::debug!("the media bridge refused a frame (backpressure)"),
+                            Err(err) => {
+                                let _ = in_tx.send(WebHostInbound::Closed(err.message)).await;
+                                return;
+                            }
+                        }
+                    }
+                    Some(WebHostOutbound::Control(message)) => {
+                        if bridge.send_control(&message).await.is_err() {
+                            return;
+                        }
+                    }
+                    Some(WebHostOutbound::Finish { .. }) => {
+                        bridge.close().await;
+                        return;
+                    }
+                    None => {
+                        bridge.close().await;
+                        return;
+                    }
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]

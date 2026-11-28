@@ -3,6 +3,7 @@
 use crate::config::ServerConfig;
 use crate::db::Db;
 use crate::hub::Hub;
+use crate::media_bridge::MediaBridge;
 use crate::relay::{RelayConfig, RelayService};
 use crate::util::now_ms;
 use er_core::error::EasyRemoteError;
@@ -16,6 +17,8 @@ pub struct AppState {
     pub config: Arc<ServerConfig>,
     pub db: Db,
     pub hub: Arc<Hub>,
+    /// WebSocket media fallback rooms (browser controllers).
+    pub media: Arc<MediaBridge>,
     pub relay: Option<Arc<RelayService>>,
     pub started_at_ms: i64,
 }
@@ -45,6 +48,7 @@ impl AppState {
             config: Arc::new(config),
             db,
             hub: Arc::new(Hub::new()),
+            media: Arc::new(MediaBridge::new()),
             relay,
             started_at_ms: now_ms(),
         })

@@ -648,6 +648,7 @@ dependencies = [
  "argon2",
  "axum",
  "base64 0.22.1",
+ "bytes",
  "er-core",
  "er-proto",
  "futures-util",

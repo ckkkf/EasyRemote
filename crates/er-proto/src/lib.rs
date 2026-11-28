@@ -24,6 +24,7 @@ pub mod file;
 pub mod framing;
 pub mod input;
 pub mod media;
+pub mod media_ws;
 pub mod peer;
 
 pub use er_core::error::{EasyRemoteError, ErrorCode};

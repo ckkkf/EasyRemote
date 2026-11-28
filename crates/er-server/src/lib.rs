@@ -14,6 +14,7 @@ pub mod config;
 pub mod db;
 pub mod error;
 pub mod hub;
+pub mod media_bridge;
 pub mod pairing;
 pub mod relay;
 pub mod routes;
