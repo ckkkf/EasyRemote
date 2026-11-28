@@ -39,6 +39,7 @@ connect 选项:
   --duration <秒>        会话保持时长（默认取配置 session_secs）
   --clipboard <文本>     向主机发送一次剪贴板文本
   --type <文本>          向主机发送一次文本输入
+  --pointer <x>,<y>      把主机光标移到归一化坐标（0.0-1.0，相对 display 0）
   --send-file <路径>     向主机发送文件并校验 SHA-256
   --expect-frames <N>    等待 N 帧解码完成（默认 10，超时只告警）
 ";
@@ -106,6 +107,7 @@ const VALUE_FLAGS: &[&str] = &[
     "--duration",
     "--clipboard",
     "--type",
+    "--pointer",
     "--send-file",
     "--expect-frames",
 ];
@@ -326,6 +328,18 @@ async fn connect(config: &NodeConfig, args: &[String]) -> Result<()> {
             .await?;
         println!("input: sent {} characters", text.chars().count());
     }
+    if let Some(spec) = flag(args, "--pointer") {
+        let (x, y) = parse_pointer(&spec)?;
+        session
+            .send_input(InputEvent::PointerMove {
+                x,
+                y,
+                absolute: true,
+                display: 0,
+            })
+            .await?;
+        println!("input: pointer moved to {x:.3},{y:.3} (normalised, display 0)");
+    }
     if let Some(path) = flag(args, "--send-file") {
         let path = PathBuf::from(path);
         let (bytes, sha256) = er_files::hash::hash_file(&path).await?;
@@ -383,6 +397,36 @@ fn parse_device_id(raw: &str) -> Result<er_core::ids::DeviceId> {
         )
         .with_detail(format!("{err:?}"))
     })
+}
+
+/// Parse the value of --pointer as two normalised fractions.
+///
+/// Normalised coordinates keep the CLI independent of the host's pixel
+/// geometry; the host maps them onto the display it is capturing.
+fn parse_pointer(spec: &str) -> Result<(f32, f32)> {
+    let mut parts = spec.split(',');
+    let (Some(x), Some(y), None) = (parts.next(), parts.next(), parts.next()) else {
+        return Err(EasyRemoteError::new(
+            ErrorCode::ConfigInvalid,
+            format!("--pointer needs \"x,y\", got {spec:?}"),
+        ));
+    };
+    let parse = |raw: &str, axis: &str| -> Result<f32> {
+        let value: f32 = raw.trim().parse().map_err(|_| {
+            EasyRemoteError::new(
+                ErrorCode::ConfigInvalid,
+                format!("--pointer {axis} is not a number: {raw:?}"),
+            )
+        })?;
+        if !(0.0..=1.0).contains(&value) {
+            return Err(EasyRemoteError::new(
+                ErrorCode::ConfigInvalid,
+                format!("--pointer {axis}={value} is outside 0.0-1.0"),
+            ));
+        }
+        Ok(value)
+    };
+    Ok((parse(x, "x")?, parse(y, "y")?))
 }
 
 fn path_label(kind: er_net::path::PathKind) -> &'static str {
@@ -513,6 +557,23 @@ mod tests {
             .expect_err("unknown command");
         assert_eq!(err.code, ErrorCode::ConfigInvalid);
         assert!(err.message.contains("teleport"));
+    }
+
+    #[test]
+    fn parse_pointer_accepts_normalised_pairs_and_rejects_the_rest() {
+        assert_eq!(parse_pointer("0.25,0.75").expect("pair"), (0.25, 0.75));
+        assert_eq!(parse_pointer("0,1").expect("edges"), (0.0, 1.0));
+        assert_eq!(parse_pointer(" 0.5 , 0.5 ").expect("spaces"), (0.5, 0.5));
+
+        for bad in ["", "0.5", "0.5,", ",0.5", "0.5,0.5,0.5", "a,0.5", "0.5,b", "1.5,0.5", "-0.1,0.5"] {
+            let err = parse_pointer(bad).expect_err("must be rejected");
+            assert_eq!(err.code, ErrorCode::ConfigInvalid, "input {bad:?}");
+        }
+        assert!(parse_pointer("2,2").unwrap_err().message.contains("outside"));
+        assert!(parse_pointer("0.5,0.5,0.5")
+            .unwrap_err()
+            .message
+            .contains("x,y"));
     }
 
     #[test]

@@ -41,12 +41,31 @@ if ($existing) {
 }
 
 # 1. winget
+#
+# winget downloads straight from the vendor's GitHub release, and a blocked or
+# very slow GitHub makes it hang without a deadline. The step therefore runs as
+# a background job with a hard timeout; on timeout the job is stopped and the
+# portable path below takes over. That is exactly what happened on the
+# acceptance machine (github.com unreachable, gyan.dev fine).
 $method = $null
 $winget = Get-Command winget -ErrorAction SilentlyContinue
 if ($winget) {
     Log 'trying winget (Gyan.FFmpeg)'
-    & $winget.Source install --id Gyan.FFmpeg -e --source winget --accept-source-agreements --accept-package-agreements --disable-interactivity --silent 2>&1 |
-        ForEach-Object { Log ('winget: ' + $_) }
+    $job = Start-Job -ScriptBlock {
+        param($exe)
+        & $exe install --id Gyan.FFmpeg -e --source winget `
+            --accept-source-agreements --accept-package-agreements `
+            --disable-interactivity --silent 2>&1
+    } -ArgumentList $winget.Source
+    $finished = Wait-Job -Job $job -Timeout 240
+    if ($finished) {
+        Receive-Job -Job $job | ForEach-Object { Log ('winget: ' + $_) }
+    } else {
+        Log 'winget did not finish within 240s; stopping it and falling back'
+        Stop-Job -Job $job -ErrorAction SilentlyContinue
+        Get-Process -Name winget -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+    }
+    Remove-Job -Job $job -Force -ErrorAction SilentlyContinue
     # winget updates the machine PATH; pick it up for this process.
     $env:PATH = [Environment]::GetEnvironmentVariable('PATH', 'Machine') + ';' +
                 [Environment]::GetEnvironmentVariable('PATH', 'User')
