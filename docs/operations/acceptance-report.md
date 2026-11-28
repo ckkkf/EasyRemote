@@ -205,3 +205,25 @@ ssh -f -N -L 8787:127.0.0.1:8787 win
 `acceptance-cursor-watch.ps1`（会话内采样 `GetCursorPos`）、`set-clipboard-text.ps1` /
 `read-clipboard-text.ps1`（会话内读写剪贴板）、`run-hostd-acceptance.cmd` /
 `run-server-acceptance.cmd`（`schtasks /IT` 用的启动器）。
+
+## 跨机器复验（2026-11-28 夜，当前 HEAD）
+
+拓扑：控制面跑在 Windows（127.0.0.1:8787 + 中继 0.0.0.0:3479），macOS 经 `ssh -L 8788` 访问；
+媒体走 EasyTier 虚拟网（Windows 10.126.126.3 ↔ macOS 10.126.126.2），sidecar 复用已有网络。
+
+| 项目 | 结果 | 证据 |
+|---|---|---|
+| 主机上线 | PASS | `host daemon ready device=dev_M92VBA2A1MPBMT0BTHE8CGWMZ0 name=win-acc2` |
+| 会话建立 | PASS | 需审批流程：主机收到 IncomingSession 后自动批准 |
+| 视频 | PASS | `frames_received=476, frames_decoded=226, keyframes=9, 1280x720` |
+| 往返延迟 | PASS | `rtt_us=53538`（53 ms，跨公网 + 虚拟网） |
+| 关键帧请求 | PASS | `keyframe_requests=1`（控制器请求后主机补发 IDR） |
+| 剪贴板回声抑制 | PASS | `clipboard_suppressed=85`，未出现回环刷屏 |
+| 剪贴板文本编码 | **发现缺陷并修复** | 旧实现用 `[Console]::In.ReadToEnd()`，按 OEM 代码页解码，中文变 `?`；改为 UTF-8 `StreamReader` 后实测 `中文测试 ABC 123 剪贴板` 往返一致 |
+
+### 已知未通过项
+
+- 服务端 `require_approval=false` 时自动批准**不会**向主机推送 IncomingSession，
+  主机因此不发布候选、控制器超时（本次踩到，改用审批流程后正常）。这是待修的行为不一致。
+- 主机发布的候选地址依赖本机接口；若两端不在同一虚拟网且打洞失败，需要中继可达。
+

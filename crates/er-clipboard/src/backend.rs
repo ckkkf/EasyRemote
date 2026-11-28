@@ -210,8 +210,15 @@ pub const WINDOWS_READ_SCRIPT: &str =
 /// PowerShell script that replaces the clipboard text with whatever arrives on
 /// stdin. Passing the text through the pipe avoids every quoting and
 /// command-line length limit that an argument would impose.
+///
+/// `[Console]::In` decodes stdin with the console input code page (an OEM
+/// code page on a default Windows install), so UTF-8 bytes from our pipe would
+/// be turned into '?' before they ever reach the clipboard. Reading the raw
+/// standard input through a UTF-8 `StreamReader` keeps non-ASCII text intact;
+/// this was observed in a real Windows-to-macOS run where Chinese text arrived
+/// as a row of question marks.
 #[cfg(any(target_os = "windows", test))]
-pub const WINDOWS_WRITE_SCRIPT: &str = "Set-Clipboard -Value ([Console]::In.ReadToEnd())";
+pub const WINDOWS_WRITE_SCRIPT: &str = "$sr=New-Object IO.StreamReader([Console]::OpenStandardInput(),[Text.Encoding]::UTF8); Set-Clipboard -Value $sr.ReadToEnd()";
 
 /// argv for one non-interactive PowerShell script.
 #[cfg(any(target_os = "windows", test))]
@@ -517,10 +524,22 @@ mod tests {
     }
 
     #[test]
-    fn windows_write_script_reads_the_text_from_stdin() {
+    fn windows_write_script_reads_stdin_as_utf8() {
         let args = windows_powershell_args(WINDOWS_WRITE_SCRIPT);
         assert!(args[3].contains("Set-Clipboard"));
-        assert!(args[3].contains("[Console]::In.ReadToEnd()"));
+        // UTF-8 must be explicit: [Console]::In uses the console input code
+        // page, which mangles non-ASCII text on a default Windows install.
+        assert!(
+            args[3].contains("[Text.Encoding]::UTF8"),
+            "write script must decode stdin as UTF-8: {}",
+            args[3]
+        );
+        assert!(args[3].contains("OpenStandardInput"));
+        assert!(
+            !args[3].contains("[Console]::In.ReadToEnd()"),
+            "the console reader must not be used: {}",
+            args[3]
+        );
     }
 
     #[test]
