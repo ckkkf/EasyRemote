@@ -10,6 +10,8 @@
 //! NSPasteboard backend later must not touch the sync engine.
 
 use er_core::error::{EasyRemoteError, ErrorCode, Result};
+#[cfg(target_os = "windows")]
+use std::path::PathBuf;
 use std::sync::Mutex;
 
 /// Blocking clipboard access.
@@ -194,6 +196,221 @@ impl ClipboardBackend for MacOsPbcopyBackend {
     }
 }
 
+/// PowerShell script that prints the clipboard text.
+///
+/// PowerShell 5.1 writes stdout in the console code page, so the encoding is
+/// forced to UTF-8 first. `[Console]::Out.Write` (rather than plain
+/// `Get-Clipboard -Raw`) keeps the bytes exact: the host does not append a
+/// newline, so the engine's content digest is stable for text without a
+/// trailing line break.
+#[cfg(any(target_os = "windows", test))]
+pub const WINDOWS_READ_SCRIPT: &str =
+    "[Console]::OutputEncoding=[Text.Encoding]::UTF8; [Console]::Out.Write((Get-Clipboard -Raw))";
+
+/// PowerShell script that replaces the clipboard text with whatever arrives on
+/// stdin. Passing the text through the pipe avoids every quoting and
+/// command-line length limit that an argument would impose.
+#[cfg(any(target_os = "windows", test))]
+pub const WINDOWS_WRITE_SCRIPT: &str = "Set-Clipboard -Value ([Console]::In.ReadToEnd())";
+
+/// argv for one non-interactive PowerShell script.
+#[cfg(any(target_os = "windows", test))]
+pub fn windows_powershell_args(script: &'static str) -> [&'static str; 4] {
+    ["-NoProfile", "-NonInteractive", "-Command", script]
+}
+
+/// Decode the UTF-8 bytes produced by [`WINDOWS_READ_SCRIPT`].
+///
+/// Empty output means "the clipboard is empty or holds a non-text payload":
+/// `Get-Clipboard -Raw` returns `$null` for those, and writing `$null` emits no
+/// bytes. A UTF-8 BOM is tolerated because older PowerShell hosts prepend one.
+#[cfg(any(target_os = "windows", test))]
+pub fn decode_windows_clipboard(bytes: &[u8]) -> Result<Option<String>> {
+    let body = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
+    if body.is_empty() {
+        return Ok(None);
+    }
+    std::str::from_utf8(body)
+        .map(|text| Some(text.to_string()))
+        .map_err(|_| {
+            EasyRemoteError::new(
+                ErrorCode::ClipboardUnsupportedFormat,
+                "clipboard content is not valid UTF-8",
+            )
+        })
+}
+
+/// Windows backend built on the PowerShell clipboard cmdlets, with `clip.exe` as
+/// a write-only fallback.
+///
+/// Limitations, documented on purpose: text only, one process spawn per read
+/// (the engine polls, so a poll interval of a few hundred milliseconds is
+/// assumed), and `Get-Clipboard -Raw` cannot report a change counter. The
+/// `clip.exe` fallback writes through the ANSI code page, so it is only chosen
+/// when PowerShell cannot run at all.
+#[cfg(target_os = "windows")]
+#[derive(Debug, Clone)]
+pub struct WindowsClipboardBackend {
+    powershell: PathBuf,
+    clip: PathBuf,
+}
+
+#[cfg(target_os = "windows")]
+impl Default for WindowsClipboardBackend {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl WindowsClipboardBackend {
+    pub fn new() -> Self {
+        Self {
+            powershell: PathBuf::from("powershell.exe"),
+            clip: PathBuf::from("clip.exe"),
+        }
+    }
+
+    /// Backend with explicit executables; used by tests to reach the error
+    /// paths without touching the real clipboard.
+    pub fn with_programs(powershell: impl Into<PathBuf>, clip: impl Into<PathBuf>) -> Self {
+        Self {
+            powershell: powershell.into(),
+            clip: clip.into(),
+        }
+    }
+
+    fn write_via_powershell(&self, text: &str) -> Result<()> {
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+
+        let mut child = Command::new(&self.powershell)
+            .args(windows_powershell_args(WINDOWS_WRITE_SCRIPT))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|err| backend_error("spawn powershell.exe Set-Clipboard", err))?;
+        {
+            let stdin = child.stdin.as_mut().ok_or_else(|| {
+                EasyRemoteError::new(
+                    ErrorCode::InternalError,
+                    "powershell.exe stdin is unavailable",
+                )
+            })?;
+            stdin
+                .write_all(text.as_bytes())
+                .and_then(|()| stdin.flush())
+                .map_err(|err| backend_error("write clipboard text to powershell.exe", err))?;
+        }
+        // Close the pipe so ReadToEnd() sees EOF and the script proceeds.
+        drop(child.stdin.take());
+        let output = child
+            .wait_with_output()
+            .map_err(|err| backend_error("wait for powershell.exe", err))?;
+        if !output.status.success() {
+            return Err(EasyRemoteError::new(
+                ErrorCode::InternalError,
+                format!("powershell.exe Set-Clipboard exited with {}", output.status),
+            )
+            .with_detail(String::from_utf8_lossy(&output.stderr).trim().to_string()));
+        }
+        Ok(())
+    }
+
+    fn write_via_clip(&self, text: &str) -> Result<()> {
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+
+        let mut child = Command::new(&self.clip)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|err| backend_error("spawn clip.exe", err))?;
+        {
+            let stdin = child.stdin.as_mut().ok_or_else(|| {
+                EasyRemoteError::new(ErrorCode::InternalError, "clip.exe stdin is unavailable")
+            })?;
+            stdin
+                .write_all(text.as_bytes())
+                .and_then(|()| stdin.flush())
+                .map_err(|err| backend_error("write clipboard text to clip.exe", err))?;
+        }
+        drop(child.stdin.take());
+        let output = child
+            .wait_with_output()
+            .map_err(|err| backend_error("wait for clip.exe", err))?;
+        if !output.status.success() {
+            return Err(EasyRemoteError::new(
+                ErrorCode::InternalError,
+                format!("clip.exe exited with {}", output.status),
+            )
+            .with_detail(String::from_utf8_lossy(&output.stderr).trim().to_string()));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl ClipboardBackend for WindowsClipboardBackend {
+    fn read_text(&self) -> Result<Option<String>> {
+        use std::process::{Command, Stdio};
+
+        let output = Command::new(&self.powershell)
+            .args(windows_powershell_args(WINDOWS_READ_SCRIPT))
+            .stdin(Stdio::null())
+            .output()
+            .map_err(|err| backend_error("spawn powershell.exe Get-Clipboard", err))?;
+        if !output.status.success() {
+            return Err(EasyRemoteError::new(
+                ErrorCode::InternalError,
+                format!("powershell.exe Get-Clipboard exited with {}", output.status),
+            )
+            .with_detail(String::from_utf8_lossy(&output.stderr).trim().to_string()));
+        }
+        decode_windows_clipboard(&output.stdout)
+    }
+
+    fn write_text(&self, text: &str) -> Result<()> {
+        match self.write_via_powershell(text) {
+            Ok(()) => Ok(()),
+            Err(primary) => {
+                let primary_detail = primary
+                    .detail
+                    .clone()
+                    .unwrap_or_else(|| primary.message.clone());
+                match self.write_via_clip(text) {
+                    Ok(()) => {
+                        tracing::warn!(
+                            error = %primary_detail,
+                            "powershell.exe could not write the clipboard; clip.exe succeeded"
+                        );
+                        Ok(())
+                    }
+                    Err(secondary) => {
+                        let secondary_detail = secondary
+                            .detail
+                            .clone()
+                            .unwrap_or_else(|| secondary.message.clone());
+                        Err(EasyRemoteError::new(
+                            ErrorCode::InternalError,
+                            "clipboard backend failed to write",
+                        )
+                        .with_detail(format!(
+                            "powershell.exe: {primary_detail}; clip.exe: {secondary_detail}"
+                        )))
+                    }
+                }
+            }
+        }
+    }
+
+    fn name(&self) -> &'static str {
+        "windows-powershell"
+    }
+}
+
 /// Backend used when the platform has no implementation yet.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct UnsupportedBackend;
@@ -221,7 +438,10 @@ impl ClipboardBackend for UnsupportedBackend {
 #[cfg(target_os = "macos")]
 pub type PlatformBackend = MacOsPbcopyBackend;
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "windows")]
+pub type PlatformBackend = WindowsClipboardBackend;
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
 pub type PlatformBackend = UnsupportedBackend;
 
 #[cfg(test)]
@@ -277,6 +497,93 @@ mod tests {
         backend.write_text("x").expect("write");
         backend.write_text("").expect("clear");
         assert_eq!(backend.read_text().expect("read"), Some(String::new()));
+    }
+
+    #[test]
+    fn windows_read_script_forces_utf8_and_exact_bytes() {
+        let args = windows_powershell_args(WINDOWS_READ_SCRIPT);
+        assert_eq!(args[0], "-NoProfile");
+        assert_eq!(args[1], "-NonInteractive");
+        assert_eq!(args[2], "-Command");
+        assert!(args[3].contains("Get-Clipboard -Raw"));
+        assert!(
+            args[3].contains("[Console]::OutputEncoding=[Text.Encoding]::UTF8"),
+            "read script must force UTF-8: {}",
+            args[3]
+        );
+        // Plain Get-Clipboard would let PowerShell append a newline to the
+        // text; the byte-exact form must be used instead.
+        assert!(args[3].contains("[Console]::Out.Write"));
+    }
+
+    #[test]
+    fn windows_write_script_reads_the_text_from_stdin() {
+        let args = windows_powershell_args(WINDOWS_WRITE_SCRIPT);
+        assert!(args[3].contains("Set-Clipboard"));
+        assert!(args[3].contains("[Console]::In.ReadToEnd()"));
+    }
+
+    #[test]
+    fn windows_output_decoding_handles_empty_bom_and_invalid_utf8() {
+        // Empty clipboard: Get-Clipboard -Raw is $null and prints nothing.
+        assert_eq!(decode_windows_clipboard(b"").expect("empty"), None);
+        // BOM only.
+        assert_eq!(
+            decode_windows_clipboard(&[0xEF, 0xBB, 0xBF]).expect("bom"),
+            None
+        );
+        // BOM plus content, and plain multi-byte content.
+        assert_eq!(
+            decode_windows_clipboard(&[0xEF, 0xBB, 0xBF, b'h', b'i']).expect("bom text"),
+            Some("hi".to_string())
+        );
+        let text = "剪贴板-café";
+        assert_eq!(
+            decode_windows_clipboard(text.as_bytes()).expect("utf8"),
+            Some(text.to_string())
+        );
+        // A non-UTF-8 payload is a format problem, not an internal failure.
+        let err = decode_windows_clipboard(&[0xFF, 0xFE, 0x41]).expect_err("invalid utf8");
+        assert_eq!(err.code, ErrorCode::ClipboardUnsupportedFormat);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn missing_powershell_reports_the_spawn_failure() {
+        let backend = WindowsClipboardBackend::with_programs(
+            "C:\\nonexistent\\powershell.exe",
+            "C:\\nonexistent\\clip.exe",
+        );
+        let err = backend.read_text().expect_err("read must fail");
+        assert_eq!(err.code, ErrorCode::InternalError);
+        assert_eq!(
+            err.message,
+            "clipboard backend failed to spawn powershell.exe Get-Clipboard"
+        );
+        let detail = err.detail.unwrap_or_default();
+        assert!(
+            !detail.is_empty(),
+            "the spawn error must be preserved as detail"
+        );
+
+        // Write tries PowerShell first and then clip.exe; both are missing, so
+        // the combined failure names both programs.
+        let err = backend.write_text("x").expect_err("write must fail");
+        assert_eq!(err.code, ErrorCode::InternalError);
+        let detail = err.detail.unwrap_or_default();
+        assert!(detail.contains("powershell.exe"), "{detail}");
+        assert!(detail.contains("clip.exe"), "{detail}");
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn real_clipboard_roundtrips_through_powershell() {
+        let backend = WindowsClipboardBackend::new();
+        let payload = "easyremote-windows-clipboard-测试";
+        backend.write_text(payload).expect("write");
+        assert_eq!(backend.read_text().expect("read"), Some(payload.to_string()));
+        backend.write_text("").expect("clear");
+        assert_eq!(backend.name(), "windows-powershell");
     }
 
     #[test]

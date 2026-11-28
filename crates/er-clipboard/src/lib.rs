@@ -24,9 +24,11 @@ pub mod config;
 pub mod engine;
 pub mod permission;
 
-pub use backend::{
-    ClipboardBackend, MacOsPbcopyBackend, MemoryBackend, PlatformBackend, UnsupportedBackend,
-};
+pub use backend::{ClipboardBackend, MemoryBackend, PlatformBackend, UnsupportedBackend};
+#[cfg(target_os = "macos")]
+pub use backend::MacOsPbcopyBackend;
+#[cfg(target_os = "windows")]
+pub use backend::WindowsClipboardBackend;
 pub use config::SyncConfig;
 pub use engine::{ApplyOutcome, ClipboardSync, SyncStats};
 pub use permission::ClipboardPermission;
