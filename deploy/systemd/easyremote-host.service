@@ -1,0 +1,55 @@
+# EasyRemote host daemon as a systemd *user* unit.
+#
+# Install with deploy/install.sh, then:
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now easyremote-host.service
+#   systemctl --user status easyremote-host.service
+#   journalctl --user -u easyremote-host.service -f
+#
+# Platform note: screen capture and input injection are only implemented for
+# macOS in this build. On Linux the daemon starts, enrols and answers sessions,
+# but the capture/injection channels report ER-5002 / ER-8001 instead of
+# pretending to work (docs/architecture/known-gaps.md, section 2).
+#
+# This unit is NOT signed and NOT a system service: it runs as the desktop user
+# so it can reach that user's session bus, ffmpeg and display.
+
+[Unit]
+Description=EasyRemote host daemon
+Documentation=https://example.invalid/easyremote/docs/operations/deployment.md
+After=network-online.target graphical-session.target
+Wants=network-online.target
+PartOf=graphical-session.target
+
+[Service]
+Type=simple
+# %h = the user's home. install.sh writes the config here, mode 0600: it holds
+# the account password used to obtain an access token.
+Environment=EASYREMOTE_CONFIG=%h/.config/easyremote/hostd.json
+ExecStart=%h/.local/bin/er-hostd --config %h/.config/easyremote/hostd.json
+Restart=on-failure
+RestartSec=5
+# A crash loop must not spin: stop after 5 restarts in 60s.
+StartLimitIntervalSec=60
+StartLimitBurst=5
+TimeoutStopSec=20
+KillSignal=SIGTERM
+# Session reports go to stdout as JSON; keep them in the journal.
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=er-hostd
+# Hardening that does not block the legitimate job: the daemon needs the user's
+# session (ffmpeg children, TCC/pipewire), so ProtectHome stays off but the
+# writable surface is limited to the data dirs.
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectControlGroups=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+# Files it must write: received files, identity + device token.
+ReadWritePaths=%h/.local/share/easyremote %h/Downloads/EasyRemote
+
+[Install]
+WantedBy=default.target

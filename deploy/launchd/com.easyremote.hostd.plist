@@ -1,0 +1,59 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  EasyRemote host daemon as a per-user LaunchAgent (template).
+
+  deploy/install.sh replaces __BINDIR__ and __CONFIGDIR__ with real paths and
+  installs this file as ~/Library/LaunchAgents/com.easyremote.hostd.plist.
+  Manual use:
+
+    launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.easyremote.hostd.plist
+    launchctl print gui/$(id -u)/com.easyremote.hostd
+    launchctl kickstart -k gui/$(id -u)/com.easyremote.hostd
+    launchctl bootout gui/$(id -u)/com.easyremote.hostd
+
+  macOS permissions (TCC) are granted per *application*: grant Screen Recording
+  and Accessibility to the terminal/launchd host that starts er-hostd, or sign
+  the binary with a stable identifier and grant it to that bundle. A plist alone
+  cannot pre-grant permissions.
+
+  This file is NOT signed/notarized: the binaries are copied as-is.
+-->
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.easyremote.hostd</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>__BINDIR__/er-hostd</string>
+    <string>--config</string>
+    <string>__CONFIGDIR__/hostd.json</string>
+  </array>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <dict>
+    <key>SuccessfulExit</key>
+    <false/>
+  </dict>
+  <key>ThrottleInterval</key>
+  <integer>10</integer>
+  <key>ProcessType</key>
+  <string>Interactive</string>
+  <!-- Session reports are JSON on stdout; keep them in the unified log. -->
+  <key>StandardOutPath</key>
+  <string>~/Library/Logs/easyremote/hostd.log</string>
+  <key>StandardErrorPath</key>
+  <string>~/Library/Logs/easyremote/hostd.err.log</string>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <!-- ffmpeg is spawned by name; launchd starts with a minimal PATH. -->
+    <key>PATH</key>
+    <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
+    <key>RUST_LOG</key>
+    <string>info</string>
+  </dict>
+  <key>AbandonProcessGroup</key>
+  <false/>
+</dict>
+</plist>
