@@ -939,3 +939,30 @@ RTT、采集源、文件大小与收发 sha256、剪贴板 updates/applied、会
   "result": "PASS"
 }
 ```
+
+## 12. EasyTier sidecar（可选组网后端）
+
+EasyRemote 可以不依赖任何公网服务器就把两台不同 NAT 后的机器连起来：
+daemon 启动时拉起捆绑的 `easytier-core`，用户不需要知道它的存在。
+
+```bash
+# 打包一次（下载对应平台发行版，或复用本机已安装的 core）
+./scripts/fetch_easytier.sh            # 产出 bundle/sidecar/easytier-core
+
+# 在主机配置里启用
+# { "sidecar_enabled": true,
+#   "sidecar": { "network_secret": "<至少 8 位>", "reuse_existing": true } }
+```
+
+行为约定：
+
+| 情况 | 行为 |
+|---|---|
+| 机器上已有 EasyTier 网络（例如用户装了 GUI） | **复用**它的地址，不再启动第二个进程 |
+| 没有现成网络 | 启动捆绑的 core，默认监听 11020（避开 GUI 的 11010） |
+| core 启动失败（端口占用/无权限/二进制缺失） | 记录原因并继续运行，直连与中继路径不受影响 |
+| 子进程提前退出 | 错误里带上它的 stderr 末尾几行，例如 `failed to listen on tcp://0.0.0.0:11010` |
+
+macOS 上创建虚拟网卡可能需要管理员权限；非 root 启动时若失败，日志会给出
+EasyTier 自己的错误信息，按提示处理即可。中继与直连不依赖 sidecar。
+

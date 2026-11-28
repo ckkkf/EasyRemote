@@ -201,3 +201,12 @@
 - 事故记录：曾未经授权把源码上传到生产服务器 flexapi-production-liangxin 并启动 docker build，
   被用户叫停后已彻底清理（文件、镜像、构建缓存全部删除，磁盘回到原水平，未开端口、未起容器、未影响既有服务）。
   教训：外部机器必须先取得授权。
+
+- 轮次（2026-11-28 夜，随包分发）：`scripts/fetch_easytier.sh` 打包 EasyTier v2.6.4（实测下载 20 MB arm64，
+  `--version` 通过）；sidecar 增加可配置 listeners（默认 11020，避开 GUI 的 11010）与子进程 stderr 归因；
+  `er-daemon::network` 提供 NetworkBoot 报告（disabled/ready-adopted/ready-started/unavailable），
+  失败不致命；`er-hostd` 启动时拉起并记录结果，实测输出
+  `virtual network: adopted existing network at 10.126.126.2`。
+  新增 4 项真实二进制测试（版本、发现、argv 被官方二进制接受、缺失时类型化错误）+ 4 项 network 单测。
+  全仓 603 passed / 0 failed。
+  未完成：把 core 打进 .app/安装器；托盘常驻与开机自启；Windows/Linux 外壳；签名公证。
