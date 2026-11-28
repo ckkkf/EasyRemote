@@ -1,5 +1,8 @@
 [workspace]
 resolver = "2"
+# Vendored upstreams keep their own workspace: EasyTier's crates inherit from
+# third_party/EasyTier/Cargo.toml, not from ours.
+exclude = ["third_party"]
 members = [
   "crates/er-core",
   "crates/er-proto",
@@ -13,6 +16,8 @@ members = [
   "crates/er-agent",
   "crates/er-daemon",
   "crates/er-sidecar",
+  "crates/er-sunshine",
+  "crates/er-mesh",
   "crates/er-hostd",
   "crates/er-control",
   "crates/er-cli",
@@ -39,6 +44,8 @@ er-server = { path = "crates/er-server" }
 er-agent = { path = "crates/er-agent" }
 er-daemon = { path = "crates/er-daemon" }
 er-sidecar = { path = "crates/er-sidecar" }
+er-sunshine = { path = "crates/er-sunshine" }
+er-mesh = { path = "crates/er-mesh" }
 er-cli = { path = "crates/er-cli" }
 
 anyhow = "1"

@@ -1,0 +1,18 @@
+[package]
+name = "er-mesh"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+er-core = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+sha2 = { workspace = true }
+if-addrs = "0.13"
+
+# EasyTier is vendored under third_party/ and linked as a library: the network
+# layer is part of this build, not a separate binary we shell out to.
+easytier-ffi = { path = "../../third_party/EasyTier/easytier-contrib/easytier-ffi", default-features = false, features = ["c-abi"] }

@@ -49,3 +49,6 @@ apps/android/debug.keystore
 # Windows packaging scratch
 build/
 dist/windows/
+
+# Vendored upstream sources (cloned by scripts/vendor_upstreams.sh)
+third_party/
