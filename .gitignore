@@ -37,3 +37,6 @@ apps/desktop/dist/
 
 # Bundled sidecar binary (fetched by scripts/fetch_easytier.sh)
 bundle/
+
+# Distribution artifacts
+dist/

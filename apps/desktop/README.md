@@ -90,3 +90,24 @@ macOS 的两项授权是按**应用**授予的，终端里有权限不代表这�
 实测（本机）：窗口标题为「权限检查」，两项均正确显示 ⚠️——因为 TCC 授权是
 按 bundle 授予的，终端/独立小程序的授权不会传递给这个未签名的 .app。
 
+
+## 安装（macOS，未签名版本）
+
+```bash
+./scripts/fetch_easytier.sh      # 可选：虚拟网络 core
+./scripts/make_dmg.sh            # 产出 dist/EasyRemote-0.1.0.dmg（15 MB）
+```
+
+dmg 里包含 App、Applications 快捷方式和《安装说明.txt》。安装步骤：
+
+1. 把 `EasyRemote.app` 拖进「应用程序」；
+2. 首次打开若提示「无法验证开发者」（当前未签名），右键点 App → 打开 → 再点「打开」，
+   或执行 `xattr -dr com.apple.quarantine /Applications/EasyRemote.app`；
+3. 首次启动会弹「权限检查」，按提示打开屏幕录制与辅助功能；
+4. 菜单栏 `○` → 启动主机服务，输入账号，这台机器就上线了。
+
+实测：从 dmg 复制出的 App 在写入 quarantine 属性后，用上面的命令清除即可正常启动。
+
+> 未签名版本只适合内部试用。对外分发必须用开发者证书签名并公证，
+> 否则用户每次安装都要手工绕过 Gatekeeper。
+
