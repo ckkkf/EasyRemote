@@ -1,12 +1,12 @@
 # EasyRemote 桌面外壳
 
-一个薄的原生窗口（WKWebView）套住 Web 控制台。外壳本身不含产品逻辑：
-设备、会话、诊断全在控制台里，所以每个功能只有一份实现。
+一个薄的原生窗口（WKWebView）套住 Web 控制台，外加菜单栏里的主机服务开关。
+外壳本身不含产品逻辑：设备、会话、诊断全在控制台里，所以每个功能只有一份实现。
 
 ## 为什么不用 Electron / Tauri
 
 - 不需要 Node 运行时、不需要打包器、不需要额外下载；
-- 用系统 SDK 编译，2 秒出包，产物 96 KB；
+- 用系统 SDK 编译，几秒出包；
 - 没有 WebView 之外的攻击面。
 
 代价：只支持 macOS；Windows/Linux 外壳后续用同样的思路（WebView2 / GTK WebKit）补。
@@ -14,33 +14,56 @@
 ## 构建
 
 ```bash
-./apps/desktop/build.sh            # 产出 apps/desktop/dist/EasyRemote.app
+./scripts/fetch_easytier.sh      # 可选：打包虚拟网络 core（20 MB）
+./apps/desktop/build.sh          # 产出 apps/desktop/dist/EasyRemote.app
 open apps/desktop/dist/EasyRemote.app
 ```
 
-需要 macOS 13+ 与命令行工具（`swiftc`）。
+`build.sh` 会一起打包：
+
+| 位置 | 内容 |
+|---|---|
+| `Contents/MacOS/EasyRemote` | 外壳（菜单、窗口、状态栏） |
+| `Contents/Resources/bin/er-hostd` | 主机守护进程 |
+| `Contents/Resources/bin/er-server` | 控制面（本机自建时用） |
+| `Contents/Resources/bin/easytier-core` | 虚拟网络 core（若已 fetch） |
+| `Contents/Resources/web/` | 构建好的控制台静态资源 |
+
+需要 macOS 13+ 与命令行工具（`swiftc`）。`--debug` 参数可改用 debug 构建的二进制。
+
+## 菜单栏
+
+状态栏图标：
+
+- `○` 主机服务未运行
+- `●` 主机服务运行中
+
+菜单项：
+
+- 启动/停止主机服务
+- 登录时启动（写入 `~/Library/LaunchAgents/com.easyremote.desktop.plist`）
+- 显示窗口 / 退出
+
+第一次点「启动主机服务」时会询问账号密码，写入
+`~/Library/Application Support/EasyRemote/host.json`（0600）。守护进程退出时，
+菜单栏图标会变回 `○`，并弹出它自己的日志末尾几行——不会静默失败。
 
 ## 它连到哪里
 
-默认连 `http://127.0.0.1:8787`（本机控制面）。菜单里可以改地址：
+默认连 `http://127.0.0.1:8787`（本机控制面）。菜单 → 设置服务器地址…（⌘,）可改。
 
-- 菜单 → 设置服务器地址…（⌘,）
-- 视图 → 重新加载（⌘R）／在浏览器中打开（⌘B）
+控制面必须把 `web_dir` 指向控制台目录，这样页面与 API 同源，WebSocket 直接连
+`/api/v1/ws`，不需要 CORS 也不需要第二个端口。
 
-控制面必须把 `web_dir` 指向 `apps/web/dist`，这样页面与 API 同源，
-WebSocket 直接连 `/api/v1/ws`，不需要 CORS 也不需要第二个端口。
+## 实测（本机）
 
-```json
-{ "bind": "127.0.0.1:8787", "web_dir": "apps/web/dist" }
-```
+- 打开 App → 控制面日志出现 `GET /`、JS、CSS 请求；
+- 菜单栏自动启动主机服务 → `er-hostd` 以 bundle 内二进制运行，
+  账号下出现设备 `app-host`。
 
-## 连不上时
+## 未做
 
-窗口会显示一个原生错误页，写明目标地址与错误原因，并提示启动命令，
-而不是留一个白屏。
-
-## 未做（后续）
-
-- 托盘常驻与开机自启（`deploy/launchd` 模板已就绪，尚未接进外壳）；
 - 代码签名与公证（需开发者证书，见 `docs/operations/deployment.md`）；
-- 权限引导（屏幕录制/辅助功能）目前由 `easyremote doctor` 报告，未做成引导页。
+- 打包成 .dmg 安装器；
+- 权限引导页（屏幕录制/辅助功能目前由 `easyremote doctor` 报告）；
+- Windows/Linux 外壳。

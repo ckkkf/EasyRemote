@@ -1,39 +1,61 @@
 // EasyRemote desktop shell.
 //
-// A thin native window around the same web console the browser uses. The shell
-// deliberately contains no product logic: it owns the window, the menu, the
-// server address and the error page. Everything else (devices, sessions,
-// diagnostics) lives in the console, so there is exactly one implementation of
-// each feature.
+// A thin native window around the same web console the browser uses, plus a
+// menu-bar item that starts and stops the host daemon. The shell deliberately
+// contains no product logic: devices, sessions and diagnostics live in the
+// console, so each feature has exactly one implementation.
 //
-// Why not Electron/Tauri: this needs no bundler, no Node runtime and no extra
-// download; it compiles against the system SDK in a couple of seconds and the
-// resulting app is a few hundred kilobytes.
+// Why not Electron/Tauri: no bundler, no Node runtime, no extra download; it
+// compiles against the system SDK and the whole app stays small.
 
 import Cocoa
 import WebKit
 
 let defaultServer = "http://127.0.0.1:8787"
 let serverDefaultsKey = "EasyRemoteServerURL"
+let autoStartKey = "EasyRemoteAutoStartHost"
 
 final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate {
     private var window: NSWindow!
     private var webView: WKWebView!
     private var statusItem: NSStatusItem!
+    private var hostProcess: Process?
+    private var hostLog = ""
+    private var startItem: NSMenuItem!
+    private var autoStartItem: NSMenuItem!
 
     private var serverURL: String {
         get { UserDefaults.standard.string(forKey: serverDefaultsKey) ?? defaultServer }
         set { UserDefaults.standard.set(newValue, forKey: serverDefaultsKey) }
     }
 
+    private var hostConfigPath: URL {
+        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("EasyRemote", isDirectory: true)
+        try? FileManager.default.createDirectory(at: base, withIntermediateDirectories: true)
+        return base.appendingPathComponent("host.json")
+    }
+
+    private var bundledBinaries: URL {
+        Bundle.main.bundleURL.appendingPathComponent("Contents/Resources/bin", isDirectory: true)
+    }
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         buildMenu()
+        buildStatusItem()
         buildWindow()
         loadConsole()
+        if UserDefaults.standard.bool(forKey: autoStartKey) {
+            startHost()
+        }
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
-        true
+        false
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        stopHost()
     }
 
     // MARK: - Window
@@ -50,6 +72,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate {
         window.titlebarAppearsTransparent = true
         window.minSize = NSSize(width: 900, height: 600)
         window.center()
+        window.isReleasedWhenClosed = false
 
         let configuration = WKWebViewConfiguration()
         configuration.preferences.setValue(true, forKey: "developerExtrasEnabled")
@@ -59,6 +82,234 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate {
         webView.allowsBackForwardNavigationGestures = false
 
         window.contentView = webView
+        window.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+    }
+
+    // MARK: - Status item
+
+    private func buildStatusItem() {
+        statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        statusItem.button?.title = "○"
+        statusItem.button?.toolTip = "EasyRemote 主机服务未运行"
+
+        let menu = NSMenu()
+        startItem = NSMenuItem(title: "启动主机服务", action: #selector(toggleHost), keyEquivalent: "")
+        startItem.target = self
+        menu.addItem(startItem)
+
+        autoStartItem = NSMenuItem(title: "登录时启动", action: #selector(toggleAutoStart), keyEquivalent: "")
+        autoStartItem.target = self
+        autoStartItem.state = UserDefaults.standard.bool(forKey: autoStartKey) ? .on : .off
+        menu.addItem(autoStartItem)
+
+        menu.addItem(.separator())
+        let showItem = NSMenuItem(title: "显示窗口", action: #selector(showWindow), keyEquivalent: "")
+        showItem.target = self
+        menu.addItem(showItem)
+
+        let quitItem = NSMenuItem(title: "退出", action: #selector(quit), keyEquivalent: "q")
+        quitItem.target = self
+        menu.addItem(quitItem)
+
+        statusItem.menu = menu
+    }
+
+    private func updateStatus() {
+        let running = hostProcess?.isRunning ?? false
+        statusItem.button?.title = running ? "●" : "○"
+        statusItem.button?.toolTip = running ? "EasyRemote 主机服务运行中" : "EasyRemote 主机服务未运行"
+        startItem?.title = running ? "停止主机服务" : "启动主机服务"
+    }
+
+    // MARK: - Host daemon
+
+    @objc private func toggleHost() {
+        if hostProcess?.isRunning == true {
+            stopHost()
+        } else {
+            startHost()
+        }
+    }
+
+    private func startHost() {
+        guard hostProcess?.isRunning != true else { return }
+        let binary = bundledBinaries.appendingPathComponent("er-hostd")
+        guard FileManager.default.isExecutableFile(atPath: binary.path) else {
+            presentError("应用包内缺少 er-hostd", detail: "请用 apps/desktop/build.sh 重新打包。")
+            return
+        }
+        ensureHostConfig()
+        if !hasCredentials() {
+            guard promptCredentials() else { return }
+        }
+
+        let process = Process()
+        process.executableURL = binary
+        process.arguments = ["--config", hostConfigPath.path]
+        var environment = ProcessInfo.processInfo.environment
+        environment["RUST_LOG"] = environment["RUST_LOG"] ?? "info"
+        // The bundled sidecar sits next to the daemon; tell the daemon where to
+        // look so it works no matter what the current directory is.
+        environment["EASYREMOTE_EASYTIER_CORE"] = bundledBinaries
+            .appendingPathComponent("easytier-core").path
+        process.environment = environment
+
+        let pipe = Pipe()
+        process.standardOutput = pipe
+        process.standardError = pipe
+        pipe.fileHandleForReading.readabilityHandler = { [weak self] handle in
+            let data = handle.availableData
+            guard !data.isEmpty, let text = String(data: data, encoding: .utf8) else { return }
+            DispatchQueue.main.async {
+                self?.hostLog.append(text)
+                if let log = self?.hostLog, log.count > 20_000 {
+                    self?.hostLog = String(log.suffix(10_000))
+                }
+            }
+        }
+        process.terminationHandler = { [weak self] finished in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.hostProcess = nil
+                self.updateStatus()
+                // A daemon that dies immediately is almost always a configuration
+                // problem (no credentials, unreachable control plane). Say so with
+                // its own log tail instead of silently flipping the dot back to ○.
+                if finished.terminationStatus != 0 {
+                    let tail = self.hostLog
+                        .split(separator: "\n")
+                        .suffix(6)
+                        .joined(separator: "\n")
+                    self.presentError(
+                        "主机服务已退出（状态 \(finished.terminationStatus)）",
+                        detail: tail.isEmpty ? "没有输出；检查控制面地址与账号。" : tail
+                    )
+                }
+            }
+        }
+
+        do {
+            try process.run()
+            hostProcess = process
+            updateStatus()
+        } catch {
+            presentError("无法启动主机服务", detail: error.localizedDescription)
+        }
+    }
+
+    private func stopHost() {
+        guard let process = hostProcess, process.isRunning else { return }
+        process.terminate()
+        hostProcess = nil
+        updateStatus()
+    }
+
+    /// Whether the host configuration already carries an account.
+    private func hasCredentials() -> Bool {
+        guard let data = try? Data(contentsOf: hostConfigPath),
+              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+        else { return false }
+        let email = (object["email"] as? String) ?? ""
+        let password = (object["password"] as? String) ?? ""
+        return !email.isEmpty && !password.isEmpty
+    }
+
+    /// Ask for the account the host daemon should enrol with, and persist it.
+    ///
+    /// The file is written 0600 because it holds the password; a signed release
+    /// should move this into the Keychain (see ADR-0006).
+    private func promptCredentials() -> Bool {
+        let alert = NSAlert()
+        alert.messageText = "主机服务需要账号"
+        alert.informativeText = "用 EasyRemote 账号登录后，这台机器才能被你的其他设备连接。"
+        alert.addButton(withTitle: "保存并启动")
+        alert.addButton(withTitle: "取消")
+
+        let container = NSView(frame: NSRect(x: 0, y: 0, width: 360, height: 56))
+        let emailField = NSTextField(frame: NSRect(x: 0, y: 30, width: 360, height: 24))
+        emailField.placeholderString = "邮箱"
+        let passwordField = NSSecureTextField(frame: NSRect(x: 0, y: 0, width: 360, height: 24))
+        passwordField.placeholderString = "密码"
+        container.addSubview(emailField)
+        container.addSubview(passwordField)
+        alert.accessoryView = container
+        alert.window.initialFirstResponder = emailField
+
+        guard alert.runModal() == .alertFirstButtonReturn else { return false }
+        let email = emailField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        let password = passwordField.stringValue
+        guard !email.isEmpty, !password.isEmpty else { return false }
+
+        var object: [String: Any] = [:]
+        if let data = try? Data(contentsOf: hostConfigPath),
+           let existing = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+            object = existing
+        }
+        object["email"] = email
+        object["password"] = password
+        if let data = try? JSONSerialization.data(withJSONObject: object, options: [.prettyPrinted]) {
+            try? data.write(to: hostConfigPath)
+            try? FileManager.default.setAttributes(
+                [.posixPermissions: 0o600], ofItemAtPath: hostConfigPath.path)
+        }
+        return true
+    }
+
+    /// Write a default host configuration on first run.
+    private func ensureHostConfig() {
+        let path = hostConfigPath
+        if FileManager.default.fileExists(atPath: path.path) { return }
+        let secret = UUID().uuidString.replacingOccurrences(of: "-", with: "")
+        let config: [String: Any] = [
+            "server_url": serverURL,
+            "email": "",
+            "password": "",
+            "device_name": Host.current().localizedName ?? "EasyRemote Host",
+            "data_dir": path.deletingLastPathComponent().appendingPathComponent("host-data").path,
+            "receive_dir": FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask)[0]
+                .appendingPathComponent("EasyRemote").path,
+            "sidecar_enabled": true,
+            "sidecar": [
+                "network_name": "easyremote",
+                "network_secret": String(secret.prefix(24)),
+                "reuse_existing": true,
+            ],
+        ]
+        if let data = try? JSONSerialization.data(withJSONObject: config, options: [.prettyPrinted]) {
+            try? data.write(to: path)
+        }
+    }
+
+    @objc private func toggleAutoStart() {
+        let enabled = !UserDefaults.standard.bool(forKey: autoStartKey)
+        UserDefaults.standard.set(enabled, forKey: autoStartKey)
+        autoStartItem.state = enabled ? .on : .off
+        updateLaunchAgent(enabled: enabled)
+    }
+
+    /// A LaunchAgent is used instead of SMAppService because it works for an
+    /// unsigned development build; a signed release can switch to SMAppService.
+    private func updateLaunchAgent(enabled: Bool) {
+        let dir = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/LaunchAgents")
+        let plist = dir.appendingPathComponent("com.easyremote.desktop.plist")
+        if !enabled {
+            try? FileManager.default.removeItem(at: plist)
+            return
+        }
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let content: [String: Any] = [
+            "Label": "com.easyremote.desktop",
+            "ProgramArguments": ["/usr/bin/open", "-a", Bundle.main.bundlePath],
+            "RunAtLoad": true,
+        ]
+        if let data = try? PropertyListSerialization.data(fromPropertyList: content, format: .xml, options: 0) {
+            try? data.write(to: plist)
+        }
+    }
+
+    @objc private func showWindow() {
         window.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
     }
@@ -81,7 +332,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate {
         body { margin:0; height:100vh; display:flex; align-items:center; justify-content:center;
                background:#0b0d12; color:#e6e8ee;
                font: 15px/1.6 -apple-system, "PingFang SC", sans-serif; }
-        .card { max-width: 520px; padding: 32px 36px; border-radius: 16px;
+        .card { max-width: 560px; padding: 32px 36px; border-radius: 16px;
                 background: #141821; border: 1px solid #232838; }
         h1 { font-size: 18px; margin: 0 0 12px; font-weight: 600; }
         p { margin: 0 0 10px; color: #9aa3b2; }
@@ -90,25 +341,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate {
         <h1>无法连接控制面</h1>
         <p>\(message)</p>
         <p>\(detail)</p>
-        <p>启动方式：<code>easyremote-server --config server.json</code></p>
-        <p>或在本机运行桌面版自带的控制面后重试。</p>
+        <p>菜单栏的 ○ 图标可以启动本机主机服务；也可以指向一台已部署的控制面。</p>
+        <p>命令行：<code>easyremote-server --config server.json</code></p>
         </div></body></html>
         """
         webView.loadHTMLString(html, baseURL: nil)
+    }
+
+    private func presentError(_ message: String, detail: String) {
+        let alert = NSAlert()
+        alert.messageText = message
+        alert.informativeText = detail
+        alert.alertStyle = .warning
+        alert.runModal()
     }
 
     // MARK: - Navigation delegate
 
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
         let nsError = error as NSError
-        // -1009 = offline, -1004 = cannot connect, -1001 = timed out.
         if [-1009, -1004, -1001].contains(nsError.code) {
             showError("目标：\(serverURL)", detail: "错误：\(nsError.localizedDescription)")
         }
     }
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
-        // Keep the window title in sync with the console's own title.
         if let title = webView.title, !title.isEmpty, title != "EasyRemote" {
             window.title = title
         }
