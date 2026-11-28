@@ -77,6 +77,12 @@ pub struct NodeConfig {
     /// announces itself as Platform::Web. Turning this off means browser
     /// sessions can no longer show a picture (they can still manage devices).
     pub web_media: bool,
+    /// Run the bundled Sunshine host engine (capture, encode, GameStream).
+    pub sunshine_enabled: bool,
+    /// Base port for Sunshine's port block; the rest are derived from it.
+    pub sunshine_base_port: u16,
+    /// Preferred encoder name passed to Sunshine (empty = its own choice).
+    pub sunshine_encoder: String,
     /// Optional PIN a controller must submit before it may control this host.
     ///
     /// Empty disables the gate. Watching (video) is allowed before the PIN; only
@@ -122,6 +128,9 @@ impl Default for NodeConfig {
             bind_addr: None,
             web_media: true,
             session_pin: String::new(),
+            sunshine_enabled: true,
+            sunshine_base_port: 57_989,
+            sunshine_encoder: String::new(),
             browser_join_timeout_secs: 60,
             sidecar_enabled: false,
             sidecar: SidecarConfig::default(),

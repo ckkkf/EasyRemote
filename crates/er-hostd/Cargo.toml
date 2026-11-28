@@ -16,6 +16,8 @@ er-net = { workspace = true }
 er-agent = { workspace = true }
 er-daemon = { workspace = true }
 er-sidecar = { workspace = true }
+er-sunshine = { workspace = true }
+rand = { workspace = true }
 er-media = { workspace = true }
 er-input = { workspace = true }
 er-clipboard = { workspace = true }

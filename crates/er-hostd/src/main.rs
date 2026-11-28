@@ -141,6 +141,41 @@ async fn run(config_path: &str) -> Result<()> {
             format!("cannot create {}: {err}", config.receive_dir.display()),
         )
     })?;
+    // Sunshine is the host engine: capture, hardware encode and the GameStream
+    // endpoint. It runs from the build in this repository (see
+    // scripts/build_sunshine.sh), configured by us so the user never sees a port
+    // or a password.
+    let _sunshine = if config.sunshine_enabled {
+        let password = format!("er-{:016x}", rand::random::<u64>());
+        let sunshine_config = er_sunshine::SunshineConfig {
+            work_dir: config.data_dir.join("sunshine"),
+            sunshine_name: config.device_name.clone(),
+            base_port: config.sunshine_base_port,
+            username: "easyremote".to_string(),
+            password,
+            encoder: config.sunshine_encoder.clone(),
+            ..Default::default()
+        };
+        match er_sunshine::SunshineHost::new(sunshine_config) {
+            Ok(mut host) => match host.start().await {
+                Ok(pid) => {
+                    tracing::info!(pid, web = %host.web_url(), "Sunshine host engine is running");
+                    Some(host)
+                }
+                Err(err) => {
+                    tracing::warn!(error = %err, "Sunshine could not start; the host will not stream");
+                    None
+                }
+            },
+            Err(err) => {
+                tracing::warn!(error = %err, "invalid Sunshine configuration");
+                None
+            }
+        }
+    } else {
+        None
+    };
+
     // Optional virtual network. A failure here is reported and the daemon keeps
     // running: direct paths and the control-plane relay do not depend on it.
     let (_sidecar, network) =
