@@ -18,6 +18,9 @@
 # Usage: scripts/drill_two_hosts.sh [--frames N]
 #   --frames N   decoded frames the controller must reach (default 10)
 #
+# Artifacts: <run dir>/summary.txt (human), drill.json (machine readable, read by
+# "er-cli acceptance-report --drill-dir <run dir>"), plus every node/server log.
+#
 # Exit codes: 0 all assertions passed, 1 an assertion failed, 2 the environment
 # could not support the drill (missing binaries, control plane did not start).
 set -uo pipefail
@@ -270,6 +273,7 @@ with open(sys.argv[1], "wb") as fh:
     fh.write(os.urandom(262144))
 PY
 payload_sha="$(shasum -a 256 "$payload" | cut -d' ' -f1)"
+payload_bytes="$(wc -c < "$payload" | tr -d ' ')"
 clipboard_text="drill-clipboard-$(date +%s)"
 say "      payload $payload (262144 bytes, sha256 $payload_sha)"
 
@@ -291,7 +295,7 @@ wait "$host_pid" 2>/dev/null
 host_pid=""
 
 # ---------------------------------------------------------------- 8. summary
-say "[8/8] summarising"
+say "[8/8] summarising (summary.txt + drill.json)"
 
 host_report="$(python3 - "$host_log" <<'PY'
 import json, sys
@@ -377,6 +381,75 @@ fi
 [ -n "$hostd_files" ] || hostd_files="0"
 [ -n "$hostd_clip_updates" ] || hostd_clip_updates="0"
 [ -n "$hostd_clip_applied" ] || hostd_clip_applied="0"
+
+# Machine-readable artifact for "er-cli acceptance-report --drill-dir". It only
+# restates what was just extracted from the real logs; nothing is invented here,
+# and an empty field stays empty so the report can fail on it.
+drill_json="$run_dir/drill.json"
+python3 - "$drill_json" "$run_dir" "$host_ip" "$ctrl_ip" "$address_note" "$base_url" \
+  "127.0.0.1:$udp_port/udp" "$path_kind" "$frames_decoded" "$expect_frames" \
+  "$hostd_frames" "$rtt_line" "$hostd_capture" "$hostd_fallback" "$payload_bytes" \
+  "$payload_sha" "$hostd_sha" "$hostd_received" "$hostd_clip_updates" \
+  "$hostd_clip_applied" "${#clipboard_text}" "$hostd_closed" "$status" <<'PY'
+import datetime
+import json
+import re
+import sys
+
+(
+    out_path, run_dir, host_ip, ctrl_ip, note, base, relay, path_kind, frames, expect,
+    sent, rtt_line, capture, fallback, fbytes, sha_sent, sha_recv, host_path,
+    clip_updates, clip_applied, clip_bytes, closed, status,
+) = sys.argv[1:24]
+
+
+def as_int(text):
+    try:
+        return int(str(text).strip())
+    except (TypeError, ValueError):
+        return 0
+
+
+def as_rtt(text):
+    match = re.search(r"([0-9]+(?:.[0-9]+)?)", text or "")
+    return float(match.group(1)) if match else None
+
+
+payload = as_int(fbytes)
+verified = bool(sha_sent) and sha_sent == sha_recv
+artifact = {
+    "schema": 1,
+    "kind": "easyremote.drill",
+    "run_dir": run_dir,
+    "generated_at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+    "topology": "single-machine-two-process",
+    "host_address": host_ip,
+    "controller_address": ctrl_ip,
+    "address_note": note,
+    "control_plane": base,
+    "relay": relay,
+    "path_kind": path_kind,
+    "frames_decoded": as_int(frames),
+    "expected_frames": as_int(expect),
+    "host_frames_sent": as_int(sent),
+    "rtt_ms": as_rtt(rtt_line),
+    "capture_source": capture,
+    "capture_fallback": fallback or None,
+    "file_bytes": payload,
+    "file_sha256_sent": sha_sent,
+    "file_sha256_received": sha_recv,
+    "file_verified": verified,
+    "file_host_path": host_path,
+    "clipboard_updates": as_int(clip_updates),
+    "clipboard_applied": as_int(clip_applied),
+    "clipboard_text_bytes": as_int(clip_bytes),
+    "session_closed_by": closed,
+    "result": "PASS" if as_int(status) == 0 else "FAIL",
+}
+with open(out_path, "w", encoding="utf-8") as handle:
+    json.dump(artifact, handle, ensure_ascii=False, indent=2, sort_keys=True)
+    handle.write("\n")
+PY
 
 {
   echo "EasyRemote two-host drill"
