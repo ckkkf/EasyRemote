@@ -10,6 +10,8 @@
 
 import Cocoa
 import WebKit
+import ApplicationServices
+import CoreGraphics
 
 let defaultServer = "http://127.0.0.1:8787"
 let serverDefaultsKey = "EasyRemoteServerURL"
@@ -23,6 +25,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate {
     private var hostLog = ""
     private var startItem: NSMenuItem!
     private var autoStartItem: NSMenuItem!
+    private var permissionsWindow: PermissionsWindowController?
 
     private var serverURL: String {
         get { UserDefaults.standard.string(forKey: serverDefaultsKey) ?? defaultServer }
@@ -45,6 +48,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate {
         buildStatusItem()
         buildWindow()
         loadConsole()
+        // First launch: tell the user what macOS still has to grant, instead of
+        // letting them discover a black screen later.
+        if !currentPermissions().allGranted
+            && !UserDefaults.standard.bool(forKey: "EasyRemotePermissionPrompted") {
+            UserDefaults.standard.set(true, forKey: "EasyRemotePermissionPrompted")
+            showPermissions()
+        }
         if UserDefaults.standard.bool(forKey: autoStartKey) {
             startHost()
         }
@@ -104,6 +114,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate {
         menu.addItem(autoStartItem)
 
         menu.addItem(.separator())
+        let permsItem = NSMenuItem(title: "检查权限…", action: #selector(showPermissions), keyEquivalent: "")
+        permsItem.target = self
+        menu.addItem(permsItem)
+
         let showItem = NSMenuItem(title: "显示窗口", action: #selector(showWindow), keyEquivalent: "")
         showItem.target = self
         menu.addItem(showItem)
@@ -309,6 +323,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate {
         }
     }
 
+    @objc private func showPermissions() {
+        if permissionsWindow == nil {
+            permissionsWindow = PermissionsWindowController()
+        }
+        permissionsWindow?.showWindow(nil)
+        permissionsWindow?.window?.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+    }
+
     @objc private func showWindow() {
         window.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
@@ -381,6 +404,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate {
         appMenu.addItem(withTitle: "关于 EasyRemote", action: #selector(showAbout), keyEquivalent: "")
         appMenu.addItem(.separator())
         appMenu.addItem(withTitle: "设置服务器地址…", action: #selector(showSettings), keyEquivalent: ",")
+        appMenu.addItem(withTitle: "检查权限…", action: #selector(showPermissions), keyEquivalent: "")
         appMenu.addItem(.separator())
         appMenu.addItem(withTitle: "退出 EasyRemote", action: #selector(quit), keyEquivalent: "q")
         for item in appMenu.items where item.action != nil {
@@ -454,6 +478,147 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate {
     @objc private func zoomIn() { webView.pageZoom = min(2.0, webView.pageZoom + 0.1) }
     @objc private func zoomOut() { webView.pageZoom = max(0.5, webView.pageZoom - 0.1) }
     @objc private func quit() { NSApp.terminate(nil) }
+}
+
+
+// MARK: - Permissions onboarding
+
+/// The two macOS grants EasyRemote cannot work without.
+///
+/// Screen Recording is required to capture the display; Accessibility is
+/// required to inject input. Neither can be granted programmatically: the user
+/// has to flip a switch in System Settings, so the job here is to say exactly
+/// what is missing and take them straight to the right pane.
+struct PermissionStatus {
+    var screenRecording: Bool
+    var accessibility: Bool
+
+    var allGranted: Bool { screenRecording && accessibility }
+
+    var summary: String {
+        switch (screenRecording, accessibility) {
+        case (true, true): return "屏幕录制与辅助功能均已授权"
+        case (true, false): return "缺少「辅助功能」：可以看画面，但不能操作被控端"
+        case (false, true): return "缺少「屏幕录制」：可以操作，但看不到画面"
+        case (false, false): return "缺少「屏幕录制」与「辅助功能」：画面和操作都不可用"
+        }
+    }
+}
+
+func currentPermissions() -> PermissionStatus {
+    PermissionStatus(
+        screenRecording: CGPreflightScreenCaptureAccess(),
+        accessibility: AXIsProcessTrusted()
+    )
+}
+
+/// Ask the system to show its own prompt (it only appears once per app run).
+func requestScreenRecording() {
+    _ = CGRequestScreenCaptureAccess()
+}
+
+func requestAccessibility() {
+    let options = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true]
+    _ = AXIsProcessTrustedWithOptions(options as CFDictionary)
+}
+
+func openPrivacyPane(_ anchor: String) {
+    if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?\(anchor)") {
+        NSWorkspace.shared.open(url)
+    }
+}
+
+final class PermissionsWindowController: NSWindowController {
+    private let statusLabel = NSTextField(labelWithString: "")
+    private let screenLabel = NSTextField(labelWithString: "")
+    private let accessibilityLabel = NSTextField(labelWithString: "")
+    private let screenButton = NSButton(title: "打开设置", target: nil, action: nil)
+    private let accessibilityButton = NSButton(title: "打开设置", target: nil, action: nil)
+    private var refreshTimer: Timer?
+
+    convenience init() {
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 480, height: 260),
+            styleMask: [.titled, .closable],
+            backing: .buffered,
+            defer: false
+        )
+        window.title = "权限检查"
+        window.center()
+        self.init(window: window)
+        buildUI()
+        refresh()
+        // Re-check while the window is open: the user is flipping switches in
+        // System Settings right now and should see the tick appear.
+        refreshTimer = Timer.scheduledTimer(withTimeInterval: 1.5, repeats: true) { [weak self] _ in
+            self?.refresh()
+        }
+    }
+
+    deinit { refreshTimer?.invalidate() }
+
+    private func buildUI() {
+        guard let content = window?.contentView else { return }
+        statusLabel.frame = NSRect(x: 24, y: 200, width: 432, height: 40)
+        statusLabel.font = NSFont.systemFont(ofSize: 13)
+        statusLabel.textColor = .secondaryLabelColor
+        statusLabel.lineBreakMode = .byWordWrapping
+        statusLabel.maximumNumberOfLines = 2
+        content.addSubview(statusLabel)
+
+        for (index, pair) in [
+            (screenLabel, screenButton), (accessibilityLabel, accessibilityButton),
+        ].enumerated() {
+            let y = 140 - index * 56
+            pair.0.frame = NSRect(x: 24, y: y + 8, width: 300, height: 22)
+            pair.0.font = NSFont.systemFont(ofSize: 14)
+            pair.1.frame = NSRect(x: 340, y: y, width: 116, height: 30)
+            pair.1.bezelStyle = .rounded
+            content.addSubview(pair.0)
+            content.addSubview(pair.1)
+        }
+        screenButton.target = self
+        screenButton.action = #selector(openScreenSettings)
+        accessibilityButton.target = self
+        accessibilityButton.action = #selector(openAccessibilitySettings)
+
+        let refreshButton = NSButton(title: "重新检查", target: self, action: #selector(refreshNow))
+        refreshButton.frame = NSRect(x: 340, y: 20, width: 116, height: 32)
+        refreshButton.bezelStyle = .rounded
+        content.addSubview(refreshButton)
+
+        let hint = NSTextField(labelWithString: "授权后无需重启应用，回到这里即可看到变化。")
+        hint.frame = NSRect(x: 24, y: 24, width: 300, height: 20)
+        hint.font = NSFont.systemFont(ofSize: 11)
+        hint.textColor = .tertiaryLabelColor
+        content.addSubview(hint)
+    }
+
+    func refresh() {
+        let status = currentPermissions()
+        statusLabel.stringValue = status.summary
+        screenLabel.stringValue = status.screenRecording ? "屏幕录制  ✅" : "屏幕录制  ⚠️"
+        accessibilityLabel.stringValue = status.accessibility ? "辅助功能  ✅" : "辅助功能  ⚠️"
+        screenButton.isEnabled = !status.screenRecording
+        accessibilityButton.isEnabled = !status.accessibility
+        if status.allGranted {
+            statusLabel.textColor = .systemGreen
+        } else {
+            statusLabel.textColor = .secondaryLabelColor
+        }
+    }
+
+    @objc private func refreshNow() { refresh() }
+
+    @objc private func openScreenSettings() {
+        requestScreenRecording()
+        openPrivacyPane("Privacy_ScreenCapture")
+    }
+
+    @objc private func openAccessibilitySettings() {
+        requestAccessibility()
+        openPrivacyPane("Privacy_Accessibility")
+    }
 }
 
 let application = NSApplication.shared
