@@ -187,6 +187,7 @@ export class MediaBridge {
     this.socket = socket;
 
     socket.onopen = () => {
+      console.info(`[easyremote] media bridge open ${this.options.url}`);
       const join = {
         type: "join",
         device_id: this.options.deviceId,
@@ -202,12 +203,19 @@ export class MediaBridge {
       this.onBytes(new Uint8Array(event.data as ArrayBuffer));
     };
     socket.onerror = () => {
+      // The browser deliberately hides the reason from script; the close event
+      // that follows carries the code, which is what actually diagnoses a
+      // rejected upgrade (1006 = transport, 1008 = policy, etc.).
       this.update({ status: "error", error: "媒体通道连接失败" });
     };
-    socket.onclose = () => {
+    socket.onclose = (event) => {
       if (this.closed) return;
-      if (this.stats.status === "streaming" || this.stats.status === "waiting-keyframe") {
-        this.update({ status: "error", error: "媒体通道已断开" });
+      const detail = `媒体通道关闭 code=${event.code} reason=${event.reason || "无"} wasClean=${event.wasClean}`;
+      console.warn(`[easyremote] ${detail} url=${this.options.url}`);
+      if (this.stats.framesDecoded === 0) {
+        this.update({ status: "error", error: detail });
+      } else {
+        this.update({ status: "error", error: detail });
       }
     };
   }
@@ -218,6 +226,47 @@ export class MediaBridge {
     this.decoder = null;
     this.socket?.close();
     this.socket = null;
+  }
+
+  /** Announce this controller to the host (PeerMessage::Hello). */
+  private sendHello(): void {
+    if (!this.socket || this.socket.readyState !== WebSocket.OPEN) return;
+    const hello = {
+      type: "hello",
+      protocol_version: 1,
+      device_name: navigator.userAgent.slice(0, 64),
+      platform: "web",
+      app_version: "0.1.0",
+      capabilities: {
+        platform: "web",
+        os_version: navigator.userAgent,
+        arch: "wasm32",
+        app_version: "0.1.0",
+        can_host: false,
+        can_control: true,
+        capture_backends: [],
+        encoders: [],
+        decoders: ["h264"],
+        audio_capture: false,
+        audio_playback: true,
+        clipboard_text: true,
+        clipboard_image: false,
+        file_transfer: true,
+        gamepad: false,
+        multiple_displays: false,
+        hardware_cursor: false,
+      },
+      requested: {
+        video: true,
+        audio: true,
+        input: true,
+        clipboard: false,
+        files: true,
+        files_write: false,
+      },
+    };
+    const payload = new TextEncoder().encode(JSON.stringify(hello));
+    this.socket.send(encodeFrame(KIND_CONTROL, payload));
   }
 
   /** Ask the host for a fresh IDR (sent as a control frame on the same socket). */
@@ -246,6 +295,10 @@ export class MediaBridge {
   }
 
   private onFrame(frame: FrameContainer): void {
+    if (frame.kind === KIND_SIGNAL) {
+      this.onSignal(frame.payload);
+      return;
+    }
     if (frame.kind !== KIND_VIDEO) return;
     const video = parseWsVideoHeader(frame.payload);
     if (!video) return;
@@ -277,6 +330,36 @@ export class MediaBridge {
       this.stats.decodeErrors += 1;
       this.update({ error: String(err) });
       this.resetDecoder();
+    }
+  }
+
+  /**
+   * Bridge handshake replies. They used to be dropped, which made a rejected
+   * Join look like a dead network: the canvas stayed on "connecting" with no
+   * explanation.
+   */
+  private onSignal(payload: Uint8Array): void {
+    let message: { type?: string; code?: string; message?: string; peer_present?: boolean };
+    try {
+      message = JSON.parse(new TextDecoder().decode(payload)) as typeof message;
+    } catch {
+      return;
+    }
+    if (message.type === "joined") {
+      console.info(
+        `[easyremote] media bridge joined (peer_present=${message.peer_present ?? false})`,
+      );
+      this.update({ status: "waiting-keyframe" });
+      // The host waits for the controller's peer Hello before it starts capture:
+      // that message carries the capabilities and the permissions being asked
+      // for. Without it the room is joined but nothing is ever streamed.
+      this.sendHello();
+      return;
+    }
+    if (message.type === "error") {
+      const detail = `桥接拒绝：${message.code ?? "未知"} ${message.message ?? ""}`.trim();
+      console.warn(`[easyremote] ${detail}`);
+      this.update({ status: "error", error: detail });
     }
   }
 

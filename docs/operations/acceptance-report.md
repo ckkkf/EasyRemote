@@ -249,3 +249,23 @@ ssh -f -N -L 8787:127.0.0.1:8787 win
 下一步要查：隧道下的 WS 升级是否被 Origin 校验或代理中断；以及主机只等 10 秒、
 且同一时刻只处理一个会话（前一个会话会占住 WS 循环）。
 
+
+### Web 观看：本轮定位与修复（续）
+
+按顺序修掉三处，链路已推进到"主机开始采集"：
+
+| 现象 | 根因 | 修复 |
+|---|---|---|
+| 主机日志 `bridge=false` | 升级请求没带 Authorization，服务端 ER-1003 拒绝 | 升级时带 Bearer 头（ws_media.rs） |
+| 页面里没有 `.remote` | SessionPage 接线被批量编辑跳过，组件被 tree-shaking | 补上导入与渲染 |
+| 停在 connecting，无任何提示 | 客户端只处理视频帧，桥接的 Joined/Error 被丢弃 | 处理 FrameKind::Signal |
+| 加入房间但主机不推流 | 浏览器从不发 `PeerMessage::Hello`，主机在等它 | joined 后发送 Hello |
+
+修复后主机日志出现：
+`browser controller joined the media bridge; starting capture`
+
+**新的阻塞点（下一步）**：Windows 主机上平台采集启动失败——
+`ER-5002: C:\EasyRemote\ffmpeg\bin\ffmpeg.exe exited during start-up (-22)`
+（该机是 SSH/非交互会话，gdigrab 拿不到桌面），主机降级为 synthetic 源后浏览器仍未收到帧。
+需要查：降级后是否真的推流、以及桥接是否把帧转发出去。
+
