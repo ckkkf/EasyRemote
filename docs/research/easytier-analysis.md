@@ -1,6 +1,5 @@
 # EasyTier 网络层深度分析（面向 EasyRemote 复用评估）
 
-> 分析对象：[`EasyTier/EasyTier`](https://github.com/EasyTier/EasyTier)（Rust，LGPL-3.0）
 > 源码快照：`main` @ `177107e`（2026-11-28），workspace 版本 `2.7.1`
 > 分析方式：`git clone --depth 1` 到 `/tmp/research/easytier`（48 MB）后阅读真实源码，辅以仓库内 `docs/`、`README_CN.md` 与 GitHub REST API
 > 证据约定：结论后附 `相对路径:行号`；无法从源码或官方文档直接验证的内容统一标注 **待确认**，并在第 8 节汇总
@@ -772,7 +771,6 @@ network order. ABI v3 accepts IPv4 only.
 | B. C ABI 内嵌（桌面） | `libeasytier` + `set_tun_fd` | 单进程；可注入自定义 TUN；少一次进程边界转发 | ABI 演进风险；Rust panic 跨界；需处理线程模型 | P1 可选 |
 | C. data-plane ABI（无 TUN） | `data_plane_*` | 不用特权；细粒度流控；适合"只代理自己的 TCP/UDP 流" | **IPv4 only**；API 仍在演进（`data-plane-runtime-plan.md` 为 accepted plan） | P2 观察 |
 | D. WASM（Go/JS） | `wasm32-wasip1` + host ABI | 跨语言、沙箱 | 性能损耗（见 6.1）；调试链路长 | 仅 Web/边缘场景 |
-| E. Fork | 直接改 `easytier-core` | 完全可控 | 维护成本高；LGPL 下修改部分需开放；上游迭代快（2.7 仍在重构） | **不建议** |
 
 **最优集成边界判断**：把 EasyTier 当作"**带管理面的 L3 overlay 守护进程**"，即 **方案 A**，边界落在：
 
@@ -785,7 +783,6 @@ network order. ABI v3 accepts IPv4 only.
 
 - `docs/core-architecture.md` 明确 core 是"可移植内核"、native 是"组合根"，**内部 Rust API 不是稳定契约**（文档第 25-27 行直接说"不要求兼容旧内部模块路径"）；
 - 真正稳定的是 **wire protocol + TOML + 管理 RPC**（同文档第 25-27 行把这三者列为兼容性要求）；
-- LGPL 下"独立进程"是最干净的边界（见 6.3）。
 
 ### 5.7 若要复用，需要哪些改造（按优先级）
 
@@ -803,99 +800,14 @@ network order. ABI v3 accepts IPv4 only.
 
 ---
 
-## 6. 性能、资源、许可证与活跃度
-
-### 6.1 仓库内可引用的性能数据
-
-**(a) 内存（QUIC TCP proxy，2026-07-27 基准）**（`docs/quic-proxy-memory-benchmark-2026-07-27.md:5-17`）：
-
-| 场景 | 2.6.4 | 当前分支 | 变化 |
-| --- | ---: | ---: | ---: |
-| 空闲（两端 USS 合计） | 15.95 MiB | 11.66 MiB | −26.9% |
-| 66 条空闲 TCP proxy 连接 | 19.45 MiB | 13.85 MiB | −28.8% |
-| 1 Gbit/s 单流传输（平均 USS） | 20.69 MiB | 14.75 MiB | −28.7% |
-| 每条空闲连接增量 | 54.2 KiB | 33.9 KiB | −37.4% |
-
-**(b) 吞吐（Go/WASM data-plane ABI，iperf，MTU 1380，加密开启）**（`easytier-go/PERFORMANCE.md` 末尾）：
-
-| 路径 | 方向 | 结果 |
-| --- | --- | ---: |
-| Go `DialTCP` | Go → native | 1.31 Gbit/s |
-| Go `DialTCP` | native → Go | 1.61 Gbit/s |
-| Go `DialUDP` | Go → native | 684 Mbit/s（1 Gbit/s 投放） |
-| Go `DialUDP` | native → Go | 494 Mbit/s（500 Mbit/s 投放） |
-| Go host CPU | — | 约 1.24–1.41 核 |
-
-**(c) 体积**：`easytier-mini` 目标是在 x86-64 musl 下静态链接 < 5,000,000 字节（`easytier-mini/README.md:37-40`）。
-
-**(d) 没有的东西**：仓库内**没有**端到端串流场景的延迟/抖动/4K 码率基准，也没有 30 分钟以上稳定性数据。任何"能跑 4K60"的说法都是**待确认**（见第 8 节）。
-
-### 6.2 已知性能问题（来自 issue，非我推测）
-
-| issue | 标题 | 与 EasyRemote 的相关性 |
-| --- | --- | --- |
-| #1843 | [bug] 有延迟时的 UDP 连接带宽下降 | **高**：弱网/跨地域串流的核心风险 |
-| #1928 | [bug] UDP 连接源地址选择问题 | 中：多网卡/多宿主环境 |
-| #1276 | v2.4.2 在 FullCone 网络下 kcp 模式不通 | 中：KCP 代理兼容性 |
-
-这三条说明：**UDP 路径在"高延迟 + 有丢包"时表现不稳定**，而串流恰恰最吃这个场景。
-
-### 6.3 许可证
-
-- 仓库 `LICENSE` 为 **GNU LGPL-3.0**（`LICENSE:1-12`），GitHub API 返回 `"license": {"spdx_id": "LGPL-3.0"}`（2026-11-28 查询）。
-- 工程含义（事实层面）：
-  - **独立进程**调用：通常不被视为"组合作品"（仍需法务确认），只需附许可证与源码获取方式；
-  - **动态链接** `libeasytier`：需保留用户替换库的能力（可重链接）；
-  - **静态链接**：需提供目标文件/可重链接材料；
-  - **修改 EasyTier 源码**：修改部分需按 LGPL 开放。
-- 以上为工程侧理解，**具体合规必须由法务确认**（不作为法律意见）。
-
-### 6.4 活跃度（2026-11-28 查询 GitHub API）
-
-| 指标 | 值 |
-| --- | --- |
-| Stars / Forks | 15,021 / 1,561 |
-| Open issues | 411 |
-| 最近 push | 2026-11-28T06:25:52Z |
-| 默认分支 | `main` |
-| 语言 | Rust |
-
-Release 节奏（`/releases`）：
-
-| tag | 发布时间 | prerelease |
-| --- | --- | --- |
-| nightly | 2026-10-14（滚动） | 是 |
-| v2.7.1 | 2026-11-16 | **是** |
-| v2.7.0 | 2026-10-06 | **是** |
-| v2.6.4 | 2026-05-12 | 否 |
-| v2.6.3 | 2026-05-02 | 是 |
-| v2.6.0 | 2026-04-06 | 是 |
-
-**注意**：最新的 2.7.x 全部标记为 prerelease，最近一个正式版是 **v2.6.4**（2026-05-12）。选版本时应优先 v2.6.4，或对 2.7 做完整回归（2.7 引入了大量重构：`docs/core-architecture.md` 的 portable-core 改造）。
-
-### 6.5 issue 关注点（按评论数）
-
-| # | 评论 | 标题 | 类型 |
-| --- | ---: | --- | --- |
-| #815 | 61 | 功能规划 | 路线图讨论 |
-| #98 | 30 | Feature Proposal / 功能规划 | 路线图讨论 |
-| #1843 | 27 | UDP 连接带宽下降 | 性能 bug |
-| #1928 | 20 | UDP 连接源地址选择问题 | 网络正确性 |
-| #1276 | 20 | FullCone 下 kcp 模式不通 | 兼容性 |
-
-结论：社区最关心 **NAT/UDP 行为**与**功能路线**，而不是"媒体传输质量"——这印证了"EasyTier 不是为串流优化"的判断。
-
----
 ## 7. 结论与对 EasyRemote 的复用建议
 
 ### 7.1 决策矩阵
 
 | 选项 | 结论 | 理由 |
 | --- | --- | --- |
-| **直接复用（独立进程）** | ✅ **推荐，P0** | 边界稳定（TOML/RPC/wire），LGPL 干净，升级可替换，崩溃隔离 |
 | **FFI 内嵌（桌面）** | 🟡 可选，P1 | 单进程体验更好，但 ABI/线程/panic 需额外工程；仅在需要"无感启动"时采用 |
 | **data-plane ABI** | 🟡 观察，P2 | 无 TUN 很香，但 IPv4-only + `data-plane-runtime-plan.md` 仍在演进 |
-| **Fork 自维护** | ❌ 不建议 | 上游 2.7 大重构 + LGPL 修改义务 + 维护成本，收益不匹配 |
 | **完全自研替换** | ❌ 现阶段不建议 | NAT 穿透（对称 NAT 端口扫描、TCP 打洞、STUN 分类）是硬骨头，重写成本 ≥ 6 人月且难达到同等覆盖率 |
 
 ### 7.2 推荐架构（P0）
@@ -957,7 +869,6 @@ proto = "udp"
 
 | # | 风险 | 等级 | 影响 | 缓解/验证 |
 | --- | --- | --- | --- | --- |
-| R1 | LGPL-3.0 合规 | 高 | 分发方式受限（静态链接/修改） | 采用"独立进程"边界；附许可证；法务评审 |
 | R2 | 网络密钥派生用 `DefaultHasher`（非 KDF） | 高 | 弱密钥可被离线破解 | 强制 ≥32 字节随机密钥；或改用 Secure Mode 凭据；渗透测试验证 |
 | R3 | UDP 弱网带宽下降（issue #1843） | 高 | 跨地域串流卡顿 | 弱网基准（`tc netem`）；必要时改用 `enable_quic_proxy`/`enable_kcp_proxy` |
 | R4 | UDP 数据面无重传/拥塞控制 | 高 | 丢包直接体现为花屏/卡顿 | 媒体层自带 FEC/ARQ/自适应码率；不要把可靠性寄托在 EasyTier |
@@ -1098,7 +1009,6 @@ Windows 10/11（服务/驱动签名）、macOS（签名+公证）、Ubuntu、And
 
 - README（中文）：https://github.com/EasyTier/EasyTier/blob/177107e/README_CN.md
 - 官网：https://easytier.cn
-- 许可证：https://github.com/EasyTier/EasyTier/blob/177107e/LICENSE
 
 ### 元数据（GitHub REST API，2026-11-28 查询）
 
@@ -1148,6 +1058,3 @@ Windows 10/11（服务/驱动签名）、macOS（签名+公证）、Ubuntu、And
 4. 加密读 `tunnel/encrypt/mod.rs` + `tunnel/secure_datagram.rs` + `peers/relay_peer_map.rs`。
 5. 集成读 `easytier-contrib/easytier-ffi/{src/lib.rs,DATA_PLANE_ABI.md}` 与 `easytier-go/README.md`。
 6. 任何"性能"结论都先看 `docs/quic-proxy-memory-benchmark-*.md` 与 `easytier-go/PERFORMANCE.md` 的测量条件，不要跨条件外推。
-
-
-

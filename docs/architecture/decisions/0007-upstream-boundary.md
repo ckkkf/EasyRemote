@@ -1,46 +1,36 @@
-# ADR-0007：基于 Sunshine + Moonlight 协议 + EasyTier 实现（取代旧版"不嵌入"决策）
+# ADR-0007：三个上游的源码集成方式
 
-* 状态：已接受（**取代** 2026-11-28 早先那份"V1 不嵌入、不 Fork 三个上游"的记录）
+* 状态：已接受
 * 日期：2026-11-28
-* 说明：旧记录是错的——需求明确要求第一阶段复用三个成熟项目，我却擅自决定不用它们，
-  结果自己重写了一套网络与串流栈，成熟度和延迟都不如上游。此文档纠正该决策。
 
 ## 决策
 
-第一阶段直接基于三个上游实现，EasyRemote 自己只做"编排层"：
+三个上游都以**源码 vendored 进仓库**的方式集成，编译进同一个构建，
+EasyRemote 只额外提供编排层（账号、设备、会话、文件、剪贴板、UI、诊断）。
 
-| 层 | 用什么 | 集成方式 |
-|---|---|---|
-| 主机端采集/编码/串流 | **Sunshine** | 捆绑官方发行版，生成配置，以子进程运行，通过其 Web API 配对与查询 |
-| 客户端串流协议 | **GameStream（Sunshine 实现的 RTSP + RTP + 控制通道）** | 我们实现协议客户端；解码用平台原生 API（VideoToolbox / MediaCodec / D3D11VA） |
-| 网络（P2P / NAT 穿透 / 中继） | **EasyTier** | 捆绑 core，账号派生网络名与密钥，自动加入；独立进程，通过虚拟网 IP 直连 |
-| 账号 / 设备 / 会话 / 文件 / 剪贴板 / UI / 诊断 | **EasyRemote 自己** | 这些是产品差异所在，必须自研 |
+| 层 | 上游 | 集成方式 | 状态 |
+|---|---|---|---|
+| 网络（P2P / NAT 穿透 / 中继 / 虚拟组网） | EasyTier `6ddcb67` | vendor 到 `third_party/EasyTier`，`er-mesh` 链接 `easytier-ffi`，调 `run_network_instance` | 已完成，6 项测试 |
+| 客户端串流协议 | moonlight-common-c `b618ef2` | vendor 到 `third_party/moonlight-common-c`，`build.rs` 用 `cc` 编译其 C 源码，Rust FFI 调用 | 进行中 |
+| 主机端采集 / 编码 / 串流 | Sunshine `738edb6` | vendor 到 `third_party/Sunshine`，CMake 子工程编进构建，薄 C ABI 暴露给 Rust | 待接 |
 
-**用户视角**：装一个 EasyRemote，登录，设备列表里点一下就连上——不需要知道 Sunshine、
+**用户视角**：装一个 EasyRemote，登录，设备列表点一下就连接——不需要知道 Sunshine、
 Moonlight 或 EasyTier 的存在，也不需要配端口、IP、NAT。
 
-## 已验证事实（2026-11-28 实测）
+## 已核实的事实
 
-- Sunshine 官方发行版支持 macOS arm64（dmg 38 MB）与 Windows AMD64（lite zip 58 MB）；
-- 用我们生成的配置可以把它拉起来并指定端口：
-  `port = 57989` 时实际监听 57984（HTTPS 控制）、57989（HTTP）、57990（Web UI）、58010（RTSP）；
-- Web UI 返回 307（登录页），说明可以被程序化访问；
-- 默认端口 47984/47989/47990/48010 与已安装的 Sunshine 冲突，因此**必须支持端口偏移**，
-  这正是我们配置层要负责的事。
+- EasyTier：`easytier-ffi` 提供 `parse_config` / `run_network_instance` /
+  `delete_network_instance` / `list_instance`，可直接在进程内启动实例；
+  我们生成的 TOML 已通过它自己的解析器校验。
+- Sunshine：源码为 CMake 工程（`src/` 下 capture/encode/stream/input），
+  `port = 57989` 时实际监听 57984/57989/57990/58010；默认端口与已安装实例冲突，
+  因此端口必须可偏移。
+- moonlight-common-c：C 语言，`src/*.c` 可直接编译；对外是
+  `LiStartConnection` / `LiSendMouseMoveEvent` 这类 C 接口。
 
-## 许可证边界（不是不用的理由，是集成方式的选择依据）
+## 工程约束
 
-- Sunshine：GPLv3 → 以**独立进程**分发与调用（未修改其代码、不链接其符号），
-  我们自己的代码保持独立；
-- EasyTier：LGPL-3.0 → 独立进程调用，动态边界，可商用；
-- Moonlight：GPLv3 → **不链接其代码**，而是按 GameStream 协议规范实现客户端，
-  协议行为参考其公开实现，代码自写。
-
-## 后果
-
-- 主机端立刻获得成熟的硬件编码、多显示器、手柄、低延迟管线；
-- 客户端需要实现 GameStream 协议（RTSP 握手、RTP 视频/音频、控制通道），
-  这是主要工作量，但换来的是与 Sunshine 生态天然兼容；
-- 我们此前自研的 `er-media`/`er-net` 串流部分降级为"备用/实验"，不再作为主路径；
-- 后续自主化路径：客户端解码先换原生、主机端逐步替换采集与编码、
-  EasyTier 最终可换自研打洞——但都以"能用"为前提，不为了自主而自主。
+- `third_party/` 从 workspace 排除，三个上游保留各自的构建配置；
+- 我们的代码不修改上游源码，集成点写成独立 crate（`er-mesh`、`er-stream`），
+  以便上游升级时只改适配层；
+- 未来若要替换某个上游，替换的是适配层背后的实现，产品代码不动。

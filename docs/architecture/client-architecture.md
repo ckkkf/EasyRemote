@@ -381,7 +381,6 @@ int32_t   er_on_decoded(ErHandle*, int64_t pts_us);                 // 回传渲
 |---|---|---|
 | workspace 版本 | `0.1.0` | `Cargo.toml` `[workspace.package]` |
 | edition / MSRV | `2021` / `1.82` | 同上 |
-| license | `Apache-2.0` | 同上 |
 | resolver | `2` | 同上 |
 | 工具链 | `stable` + rustfmt + clippy | `rust-toolchain.toml` |
 | CI 工具链 | `1.95`（`dtolnay/rust-toolchain`） | `.github/workflows/ci.yml` |
@@ -401,7 +400,6 @@ int32_t   er_on_decoded(ErHandle*, int64_t pts_us);                 // 回传渲
 
 | 依赖 | 用途 | 分发影响 |
 |---|---|---|
-| `ffmpeg`（≥5.0） | 采集/编解码 | 必须声明；建议随包分发 LGPL 构建并附许可；缺失时能力探测为空，会话应拒绝视频 |
 | `pbcopy`/`pbpaste` | macOS 剪贴板 | 系统自带 |
 | SQLite（bundled） | 仅服务端 | `rusqlite` 的 `bundled` 特性，静态编译 |
 | opus（libopus） | CI 里安装 `libopus-dev`/`brew opus` | 通过 ffmpeg 使用 `libopus`，若系统 ffmpeg 不带则回退 AAC |

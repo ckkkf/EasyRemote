@@ -42,13 +42,11 @@
 
 验收 1-6 全部满足，且 cargo test --workspace 与 cargo run -p er-cli -- selftest 在最后一轮实测通过。
 
-
 ## 进度记录
 
 - 轮次 1（2026-11-28）：搭出 crates/er-hostd、crates/er-control、er-daemon 的 node/duplex 模块与 tests/e2e_duplex.rs；
   编译通过（仅警告），但双端测试在 host 任务 25s 处超时（e2e_duplex.rs:482），未达验收 3。
   下一轮起点：定位 host 任务阻塞点（会话批准→候选交换→establish_host 哪一步未推进），再跑 e2e。
-
 
 - 轮次 1（续，第二个 worker，2026-11-28）：
   * 定位：卡点不在“批准/候选/establish_host”（测试里这三步早已通过，失败点在第 482 行主机任务收尾），
@@ -65,7 +63,6 @@
   * 全仓：`cargo test --workspace` 480 passed / 0 failed；`cargo run -p er-cli -- selftest` 通过。
   * 文档：README 状态表/双端运行、known-gaps（G1 关闭、G3 接线、新增 G8/G9/G10 边界）、requirements 的 F5–F11 现状。
   * 下一轮：G9（HostRuntime 空闲/心跳超时 + 用例）、强制中继的双端用例、真实桌面（屏幕录制/辅助功能权限）手工复验。
-
 
 - 轮次 2（第三个 worker，2026-11-28）：
   * G9（主机会话空闲超时）：运行时与用例在起点提交 `0dbb2aa` 已存在，本轮实测复验后关闭文档条目：
@@ -87,7 +84,6 @@
   * 文档：README 状态表/快速开始、known-gaps（G3/G8/G9 与已修复项）、本文件。
   * 剩余（未完成，需下一轮）：真实输入注入仍未在辅助功能权限下复验（G8 剩余部分）；
     双机/跨网中继与 NAT 穿透未复验（G10）；真实桌面端到端（er-hostd + er-control 双进程）未在本轮重跑。
-
 
 - 轮次 3（第四个 worker，2026-11-28；发行与验收工程）：
   * `er-cli doctor`（提交 `e1527af`）：真实探测 8 项——屏幕录制 `CGPreflightScreenCaptureAccess`、
@@ -136,14 +132,11 @@
   * 未完成（下一轮）：两台物理设备的跨网实跑（G10/G11，需外部硬件与公网控制面）；真实辅助功能
     注入的手工复验；Linux 上 systemd unit 实跑；发布签名/公证（需证书，属外部依赖）。
 
-
-
 - 轮次（2026-11-28，Web 联调）：新增 apps/web/e2e/control-plane.spec.ts 用真实 er-server 跑浏览器端
   注册→设备→会话 pending→批准→approved→诊断页；修复三处真实不一致（浏览器 Ed25519 公钥 base64url、
   无 Authorization 头的 WS 升级、relay 分配改用 POST 并由 API base 推导 socket URL）。
   本轮被工具窗口截断，README / apps/web README / acceptance.sh 的收尾修改由 lead 提交。
   下一步仍为：跨网双机实跑、辅助功能人工注入复验、Linux/Windows 服务实跑、签名公证。
-
 
 - 轮次（2026-11-28，Web 媒体回退）：开始实现"Web 端能看到画面"——会话层 WS 媒体回退（FrameKind::Video）、
   er-daemon/node 与 er-hostd 接线、er-proto/er-server 配套改动；**本轮被工具窗口截断，未完成、未验证**，

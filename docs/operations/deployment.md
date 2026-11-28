@@ -965,4 +965,3 @@ daemon 启动时拉起捆绑的 `easytier-core`，用户不需要知道它的存
 
 macOS 上创建虚拟网卡可能需要管理员权限；非 root 启动时若失败，日志会给出
 EasyTier 自己的错误信息，按提示处理即可。中继与直连不依赖 sidecar。
-

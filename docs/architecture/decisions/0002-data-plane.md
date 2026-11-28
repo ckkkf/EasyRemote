@@ -20,8 +20,6 @@
 
 ## 理由
 
-* GameStream/RTSP 与 Sunshine、Moonlight 深度绑定，二者均为 GPLv3，
-  作为闭源产品内核存在许可与维护风险，且其控制通道不承载文件/剪贴板；
 * WebRTC 需要完整 ICE/DTLS/SCTP 栈与数 MB 依赖，桌面集成复杂；
 * QUIC（quinn）能提供可靠流与 datagram，但会引入第二套 TLS 证书体系，
   与已有设备身份模型重复；

@@ -228,7 +228,6 @@ ssh -f -N -L 8787:127.0.0.1:8787 win
   新增回归测试 `auto_approved_session_still_reaches_the_host`。
 - 主机发布的候选地址依赖本机接口；若两端不在同一虚拟网且打洞失败，需要中继可达。
 
-
 ## Web 观看（2026-11-28 夜，进行中）
 
 **已完成并有测试**：`apps/web/src/lib/mediaBridge.ts` 解析 ER 帧容器与 20 字节媒体头、
@@ -249,7 +248,6 @@ ssh -f -N -L 8787:127.0.0.1:8787 win
 下一步要查：隧道下的 WS 升级是否被 Origin 校验或代理中断；以及主机只等 10 秒、
 且同一时刻只处理一个会话（前一个会话会占住 WS 循环）。
 
-
 ### Web 观看：本轮定位与修复（续）
 
 按顺序修掉三处，链路已推进到"主机开始采集"：
@@ -268,7 +266,6 @@ ssh -f -N -L 8787:127.0.0.1:8787 win
 `ER-5002: C:\EasyRemote\ffmpeg\bin\ffmpeg.exe exited during start-up (-22)`
 （该机是 SSH/非交互会话，gdigrab 拿不到桌面），主机降级为 synthetic 源后浏览器仍未收到帧。
 需要查：降级后是否真的推流、以及桥接是否把帧转发出去。
-
 
 ### Web 观看：已打通（2026-11-28 夜）
 
@@ -300,7 +297,6 @@ npx playwright test remote-media --project=desktop-chrome
 
 **仍存在的限制**：主机同一时刻只处理一个会话；等待浏览器加入只有 10 秒。
 
-
 ### 主机并发与加入窗口（2026-11-28 夜）
 
 **修复**：
@@ -317,7 +313,6 @@ npx playwright test remote-media --project=desktop-chrome
 ```
 
 修复前第二次会被第一个仍在进行的会话挡住（信令循环被 await 占住）。
-
 
 ### Web 端输入回传（2026-11-28 夜，已打通）
 
@@ -338,7 +333,6 @@ bridge  {"input_events": 7, "control_messages": 9, "video_frames": 25}
 
 e2e 已把"点击画布 + 按键 → 桥接 input_events > 0"写成断言，随媒体用例一起通过。
 
-
 ### 设备撤销（2026-11-28 夜，新增）
 
 以前只能用 DELETE 硬删设备：审计记录一起消失，而且被删设备的令牌会以
@@ -355,7 +349,6 @@ e2e 已把"点击画布 + 按键 → 桥接 input_events > 0"写成断言，随�
 
 **仍未做**：中继数据面不校验 `rly1` 令牌，只依赖 32 位 tag 与源地址绑定；
 要校验得改数据报格式（两端同时升级），已记录为待办。
-
 
 ### 会话 PIN（2026-11-28 夜，新增）
 
@@ -382,4 +375,3 @@ SendInput 失败，与之前采集失败同源，不是 PIN 逻辑问题。
 
 **未做**：`er-control` 还没有 `--pin` 参数（浏览器端已完整）；PIN 仅用于 Web 媒体回退路径，
 UDP 原生路径尚未接入同一门控。
-

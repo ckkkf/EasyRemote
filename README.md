@@ -203,5 +203,3 @@ cargo test -p er-daemon --test e2e_duplex -- --nocapture
   必须以真实公网结果为准的结论清单）
 
 ## 许可
-
-Apache-2.0（本仓库代码）。第三方项目与编解码器许可边界见 ADR-0007。

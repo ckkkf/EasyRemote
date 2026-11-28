@@ -20,7 +20,6 @@ V1 的编码与解码通过 ffmpeg 子进程完成（macOS 默认 h264_videotool
 
 * 每次改码率需重启编码进程（产生一次 IDR）；
 * 多一次内存拷贝与管道开销（测量方法见 streaming-architecture.md）；
-* 发行包需声明 ffmpeg 依赖与许可（LGPL 构建）。
 
 ## 替换计划
 

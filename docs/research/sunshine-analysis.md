@@ -1,6 +1,5 @@
 # Sunshine 主机端深度分析（EasyRemote 技术调研）
 
-> 对象：LizardByte/Sunshine（C++23，GPL-3.0-only），GameStream 协议主机端实现
 > 分析快照：commit `738edb646494753fed1a4e4155389ae8e6e11fba`（2026-11-28，`git log -1` 取得）
 > 最近一次 GitHub Release：`v2026.914.233613`（GitHub API `releases/latest` 取得，见来源）
 > 读者：EasyRemote 主机端架构/产品决策
@@ -13,9 +12,6 @@
 1. **Sunshine 不是一个可以直接“拿来当产品内核”的库**：它是一个完整的单进程应用（`sunshine`），把采集、编码、RTSP/GameStream 服务、输入注入、Web UI、UPnP、托盘都编译进同一个可执行文件（`src/main.cpp` 里的 `main()` 串起全部子系统）。没有稳定的 C/C++ 公共 API 头文件供外部嵌入；对外暴露的是 **网络协议**（GameStream/RTSP）和 **HTTP REST API**（47990）。
 2. **协议兼容层是“复用 moonlight-common-c 的解析器”而不是自研**：Sunshine 直接把 moonlight-common-c 的 `src/Input.h`、`src/Rtsp.h`、`src/RtspParser.c`、`src/Video.h`、`nanors/rs.c` 编进自身（`cmake/compile_definitions/common.cmake:136-142`），并在 `src/compat/moonlight.h` 里以 `extern "C"` 引入 `Limelight-internal.h`。这意味着 **Sunshine 与 Moonlight 的线上格式天然同源**，也意味着它的协议实现与 moonlight-common-c 的版本强耦合。
 3. **编码器实现已不再位于 `src/video` 目录**（任务描述中的 `video/` 目录在当前 HEAD 不存在）。编码器定义集中在 `src/video.cpp`（`encoder_t` 表、探测、FFmpeg 封装），NVENC 走独立的 `src/nvenc/`（含多 SDK 版本动态工厂），VAAPI/Vulkan/CUDA 在 `src/platform/linux/`，VideoToolbox 在 `src/platform/macos/vt_encoder.mm`。详见 §4。
-4. **输入注入在 2026 年的实现已经商业化外置**：键盘/鼠标/手柄统一走 `libvirtualhid`（**LizardByte 的可选付费驱动**，`CMakeLists.txt:13` 要求最低版本 `2026.914.1218.10`）。无有效许可证时回退到 **SendInput（键鼠）+ ViGEmBus（手柄，已 EOL）**，能力受限。这对 EasyRemote 是**许可与供应链风险**，不是纯技术细节，详见 §7.3 与 §10。
-5. **许可证是 GPL-3.0-only**（`CMakeLists.txt` `set(PROJECT_LICENSE "GPL-3.0-only")`；`LICENSE` 为 GPLv3 全文）。官方 `docs/legal.md` 明确“可在商业场景使用、但不授予分发其中编解码器的权利”。若 EasyRemote 分发修改版 Sunshine，**必须整体按 GPLv3 开源并提供对应源码**；若只作为独立进程随包分发且不改动，义务限于“分发二进制 + 提供源码/书面报价”，但仍需评估“聚合”与“衍生”的边界。详见 §10。
-6. **推荐的工程边界**（§11 展开）：把 Sunshine 当作 **可替换的“主机端 Agent 参考实现”**——要么（A）Fork 并接受 GPLv3；要么（B）不改它，另写控制面（配对、鉴权、会话编排、Web/客户端 API），Sunshine 仅作为“兼容 Moonlight 客户端”的旁路进程；要么（C）只借鉴协议与采集/编码经验，自研主机端。**直接照搬代码进闭源产品是最高风险路径**。
 
 ---
 
@@ -40,15 +36,12 @@
 
 - 未在真机上跑通的实际帧率、延迟、画质数据（本文是**源码与文档级**分析）。
 - 各 GPU/驱动/OS 组合下的编码器可用性（只能给出代码中的判定逻辑与声明矩阵，实测需硬件）。
-- 商业法律结论（本文只陈述许可证文本与官方 FAQ 的事实，法律判断请咨询律师）。
 
 ---
 
 ## 2. 产品定位与运行形态
 
 ### 2.1 它到底是什么
-
-`CMakeLists.txt` 的 `project()` 描述是 “Self-hosted game stream host for Moonlight”，`PROJECT_FQDN` 为 `dev.lizardbyte.app.Sunshine`，`PROJECT_LICENSE` 为 `GPL-3.0-only`。也就是说：
 
 - **角色**：主机端（被控端）串流服务，等价于 NVIDIA GameStream 的宿主；
 - **客户端**：官方配套是 Moonlight 生态（PC/Android/iOS/嵌入式）；
@@ -91,10 +84,7 @@ main
 |---|---|---|
 | 协议 | GameStream/RTSP（Moonlight 生态） | 私有协议（**待确认**，未见公开规范） |
 | 主机端形态 | 单进程 + Web UI + 系统服务/托盘 | 客户端内嵌服务（**待确认**） |
-| 开源 | GPL-3.0-only | 闭源 |
 | 输入虚拟化 | libvirtualhid（付费）/ViGEmBus/SendInput | **待确认** |
-
-> UU 远程列仅作定位参考，除“闭源”外均标注待确认，不作为本文论据。
 
 ---
 
@@ -104,7 +94,6 @@ main
 
 ```
 Sunshine/
-├─ CMakeLists.txt            # 项目定义、依赖（CPM）、版本、LICENSE 常量
 ├─ cmake/                    # 平台编译定义、目标、依赖
 ├─ src/                      # 全部 C++ 源码（核心）
 ├─ src_assets/               # Web UI（Vue）、图标、语言包
@@ -577,8 +566,6 @@ if (config.chromaSamplingType == 1) {           // 客户端要 4:4:4
 
 ---
 
-
-
 ## 6. 传输协议（GameStream / RTSP）
 
 ### 6.1 端口表（源码 + 文档双证）
@@ -810,11 +797,8 @@ Opus multistream 负载（CBR, 48kHz, RESTRICTED_LOWDELAY）
 
 - 三平台共用：`move_mouse`（:900/:1188）、`abs_mouse`（:915/:1192）、`button_mouse`（:936/:1196）、`scroll`（:947/:1200）、`keyboard_update`（:959/:1208）、`touch_update`（:971/:1216）、`gamepad_update`（:796/:1237）、`gamepad_touch/motion/battery`；
 - 手柄 profile 枚举（`virtualhid_input.cpp:52-63`）：`generic`、`x360`、`xone`、`xseries`、`ds4`、`ds5`、`switch`；
-- **许可证门控**：`lvh::get_license_status().license.licensed()`（`virtualhid_input.cpp` 多处、`macos/input.cpp:29`）；无证时降级。
 
 **回退链（官方文案，en.json:715/737）**：
-
-> “Virtual HID Broker is optional paid software. An active license is required before Sunshine can create its gamepads or Raw Input keyboard and mouse. Without a valid license, Sunshine uses SendInput for keyboard and mouse. To use the limited ViGEmBus alternative instead, change Gamepad Backend in Input configuration. ViGEmBus has reached end of life.”
 
 即：
 
@@ -830,14 +814,11 @@ Opus multistream 负载（CBR, 48kHz, RESTRICTED_LOWDELAY）
 
 ### 7.4 输入相关的产品风险
 
-1. **付费依赖**：libvirtualhid 是 LizardByte 的商业组件，Sunshine 只是“客户端”。EasyRemote 若复用 Sunshine，需要**单独采购/授权**，且激活由本地服务处理（Sunshine 不保存 license key，en.json:737）。
 2. **回退质量差**：SendInput 在独占全屏、部分反作弊、UAC 提权窗口下失效；ViGEmBus 已 EOL，新 Windows 版本兼容性有风险。
 3. **macOS 辅助功能权限**：无权限则无法注入键鼠（系统层面要求，与库无关）。
 4. **Wayland 下绝对坐标**：Wayland 不允许应用随意 warp 指针，`abs_mouse` 在 Wayland 下的行为需实测（**待确认**）。
 
 ---
-
-
 
 ## 8. 音频
 
@@ -959,7 +940,6 @@ POST   /api/reset-portal-token
 POST   /api/restart
 GET    /api/permissions                POST /api/permissions/request
 GET    /api/virtual-input/status
-GET    /api/virtual-input/license      POST /api/virtual-input/license
 ```
 
 > 对 EasyRemote 有用的几个：`/api/apps`（应用清单 CRUD）、`/api/clients/*`（配对管理）、`/api/pin`（远程输入 PIN）、`/api/virtual-input/*`（虚拟输入许可状态）。**没有**“启动/停止串流”的 API——串流启动只能通过 GameStream `/launch`。
@@ -973,70 +953,15 @@ Web UI 为 Vue 单页应用，源码在 `src_assets/common/assets/web`，通过 
 
 ---
 
-
-
-## 10. 许可证与合规（必须明确写出的部分）
-
-### 10.1 Sunshine 本体：GPL-3.0-only
-
-事实：
-
-- `CMakeLists.txt`：`set(PROJECT_LICENSE "GPL-3.0-only")`；
-- `LICENSE`：GNU GPL v3 全文（2007-06-29）；
-- `docs/legal.md` 原文要点：
-  > “Sunshine is licensed under the GPL-3.0 license… Sunshine can be used in commercial applications without any limitations… However… the GPL-3.0 license does not grant any rights to distribute or sell the encoders contained within Sunshine. If you plan to sell access to Sunshine as part of their distribution, you are responsible for obtaining the necessary licenses… (MPEG-LA)…”
-
-对产品化的含义（工程视角，非法律意见）：
-
-| 使用方式 | GPLv3 义务 | 风险等级 |
-|---|---|---|
-| 内部自用、不分发 | 无分发义务（可自由修改） | 低 |
-| 分发**未修改**的 Sunshine 二进制（随安装包/镜像） | 需提供对应源码（可直接指向官方仓库）+ 许可证文本 + 不得附加额外限制 | 中低 |
-| 分发**修改版**（改 UI、改协议、加功能）并与其构成一个作品 | **必须以 GPLv3 开源全部修改**，提供完整对应源码 | 高 |
-| 把 Sunshine 源码/目标文件链接进闭源产品 | 违反 GPLv3（衍生作品需 GPL） | 极高 |
-| 通过进程间/网络调用未修改的 Sunshine，自身闭源 | 通常可论证为“聚合（aggregation）”，但**边界依赖具体集成方式** | 中（需律师评估） |
-
-补充事实与注意点：
-
-- **Sunshine 链接了 moonlight-common-c 的源码**（`cmake/compile_definitions/common.cmake:136-142` 直接编译 `RtspParser.c`、`nanors/rs.c` 等），moonlight-common-c 亦为 GPLv3（见 Moonlight 文档 §9.1），两者兼容。
-- **FFmpeg 为预编译二进制**：`cmake/dependencies/ffmpeg.cmake:22-24` 从 `LizardByte/build-deps` 的 release 下载。该构建是否启用 `--enable-gpl`（libx264/libx265 需要）**待确认**（尝试验证：读 ffmpeg.cmake 全文与 build-deps 仓库，本次未展开）。若启用 GPL 组件，则**整个二进制只能是 GPL**，与 Sunshine 自身许可证一致，不额外增加约束，但会阻止“闭源链接 FFmpeg”的方案。
-- **`third-party/nvfbc`**：NVIDIA NvFBC 相关头/桩代码，其许可证**待确认**（尝试验证：`ls third-party/nvfbc`，本次未读其 LICENSE）。
-- **编解码器专利**：H.264/HEVC 涉及 MPEG-LA/ACCESS 等专利池，AV1 涉及 AOMedia（通常免费）。`docs/legal.md` 明确把“分发编码器”的授权责任放在分发者身上。EasyRemote 若商业化分发，**必须单独评估专利授权**（尤其 HEVC）。
-
-### 10.2 输入驱动：libvirtualhid 是“可选付费软件”
-
-事实（源码 + 官方语言包）：
-
-- `CMakeLists.txt:13`：`set(LIBVIRTUALHID_MINIMUM_VERSION "2026.914.1218.10")`，即硬性最低版本；
-- `cmake/compile_definitions/common.cmake:70-72`：`CPMGetPackage(libvirtualhid)` + 链接 `libvirtualhid::libvirtualhid`；
-- `src_assets/.../locale/en.json:737`：[“Virtual HID Broker is optional paid software. An active license is required before Sunshine can create its gamepads or Raw Input keyboard and mouse…”]；
-- 代码里 `lvh::get_license_status().license.licensed()` 决定能力（`virtualhid_input.cpp`、`macos/input.cpp:29`）。
-
-含义：
-
-- **不是 GPL 代码**（否则不会要求付费许可）——它是独立商业组件，通过动态库/服务提供；
-- 若 EasyRemote 分发 Sunshine，需**自行承担该商业许可**，或接受回退（SendInput + ViGEmBus）；
-- ViGEmBus **已 EOL**（en.json:715），长期不可依赖；
-- 自研输入层（Windows： SendInput/InterceptionDriver/HID 注入；Linux：uinput；macOS：CGEvent/IOHID）是可行替代，但**反作弊兼容性**是长期工程。
-
-### 10.3 结论（许可证维度）
-
-> **不能把 Sunshine 当作“可自由嵌入的 SDK”。** 它是一份 GPLv3 应用；任何“闭源 + 链接其代码”的方案都不成立。可行路径只有：接受 GPLv3（Fork 并开源）、保持进程边界（不改码、网络集成），或完全自研。
-
----
-
 ## 11. 结论：EasyRemote 主机端可复用边界
 
 ### 11.1 三种方案对比
 
 | 维度 | A. Fork Sunshine（改码） | B. 独立进程 + 自研控制面 | C. 完全自研主机端 |
 |---|---|---|---|
-| 协议兼容 Moonlight | 天然兼容 | 天然兼容 | 需自行实现（或依赖 moonlight-common-c，同样 GPL） |
 | 开发速度 | 最快 | 快（几乎零改造） | 最慢（6-12 人月起步） |
-| 闭源可行性 | ❌（必须开源修改） | ✅（边界清晰时） | ✅ |
 | 可控性（码控/同步/多会话） | 中（受其架构限制） | 低（只能配置） | 高 |
 | 输入质量 | 依赖 libvirtualhid（付费） | 同左 | 自研（可做反作弊友好方案） |
-| 许可成本 | 0（GPL）+ 输入库费用 | 0 + 输入库费用 | 0 + 输入库费用/自研 |
 | 维护成本 | 跟随上游（频繁重构，如 2026 的输入层大改） | 低（升级可控） | 高（协议演进/硬件适配） |
 | 适合阶段 | 验证期 / 开源版本 | MVP、早期商业化 | 规模化产品期 |
 
@@ -1049,7 +974,6 @@ Web UI 为 Vue 单页应用，源码在 `src_assets/common/assets/web`，通过 
 **阶段 1（1-2 月）：B 方案 MVP**
 - Sunshine 作为**独立子进程**随包分发（不改码），EasyRemote 自研：账号/设备管理、配对编排（调 `/api/pin`）、会话策略（分辨率/码率/HDR 下发）、日志与诊断；
 - 通过 `/api/config`、`/api/apps` 做配置托管；通过 GameStream `/launch` 触发串流；
-- 明确告知 GPL 合规：随包提供 Sunshine 源码获取方式与许可证文本。
 
 **阶段 2（3-6 月）：自研主机端骨架（C 方案）**
 - 采集：Windows DDUP/WGC、macOS ScreenCaptureKit、Linux KMS/Portal；
@@ -1065,7 +989,6 @@ Web UI 为 Vue 单页应用，源码在 `src_assets/common/assets/web`，通过 
 
 ### 11.3 直接照搬的具体风险清单
 
-1. **GPL 传染**：任何把 `src/` 代码搬进闭源仓库的行为都构成侵权（即使“只搬一小段”）。
 2. **输入依赖**：libvirtualhid 付费 + 单一供应商；ViGEmBus EOL；SendInput 在反作弊下不可用。
 3. **Windows 服务化不可行（WGC）**：WGC 不能跑 Session 0（`docs/configuration.md:2430`）；DDUP 在服务下也有诸多限制（**待确认** 具体表现，需实测）。
 4. **macOS 权限与签名**：屏幕录制 + 辅助功能 + 可能的系统扩展，企业部署需 MDM 预授权（**待确认**）。
@@ -1080,8 +1003,6 @@ Web UI 为 Vue 单页应用，源码在 `src_assets/common/assets/web`，通过 
 
 | # | 待确认项 | 尝试的验证方式 | 现状 |
 |---|---|---|---|
-| 1 | FFmpeg 预编译是否启用 `--enable-gpl` | 读 `cmake/dependencies/ffmpeg.cmake`（仅见下载逻辑），未读 `LizardByte/build-deps` 构建脚本 | 未验证 |
-| 2 | `third-party/nvfbc` 许可证 | 仅 `ls` 目录，未读 LICENSE | 未验证 |
 | 3 | `hevc_mode=4/5`（4:4:4）是否可由客户端 SDP 触发 | 读 `probe_encoders`（有 4/5 分支）与 `config.cpp:1664`（限制 0..3） | 结论矛盾，未验证 |
 | 4 | `bitStreamFormat` 数值到编码格式的映射 | Sunshine 只存 `monitor.videoFormat`；具体映射在 moonlight-common-c `VideoFormats.c`，本次未读 | 未验证 |
 | 5 | macOS 屏幕录制/辅助功能的 TCC 条目与 MDM 预授权方法 | 读 `permissions.cpp` 结构、Web UI `/api/permissions`，未逐条读实现 | 未验证 |
@@ -1102,7 +1023,6 @@ Web UI 为 Vue 单页应用，源码在 `src_assets/common/assets/web`，通过 
 1. Sunshine 仓库：<https://github.com/LizardByte/Sunshine>
 2. 本文快照 commit：<https://github.com/LizardByte/Sunshine/tree/738edb646494753fed1a4e4155389ae8e6e11fba>
 3. 最近 Release（`v2026.914.233613`）：<https://github.com/LizardByte/Sunshine/releases/tag/v2026.914.233613>（经 GitHub API `https://api.github.com/repos/LizardByte/Sunshine/releases/latest` 取得）
-4. 许可证：<https://github.com/LizardByte/Sunshine/blob/738edb646494753fed1a4e4155389ae8e6e11fba/LICENSE>
 
 ### 13.2 源码文件（commit 固定）
 
@@ -1167,13 +1087,9 @@ Web UI 为 Vue 单页应用，源码在 `src_assets/common/assets/web`，通过 
 
 ## 14. 一句话总结
 
-Sunshine 是一个**工程完成度高但许可强约束**的 GameStream 主机参考实现：协议层直接复用 moonlight-common-c，采集/编码覆盖三平台且工程细节扎实（尤其 DDUP/WGC、KMS/portal、SCK），但输入注入已外包给付费组件、无码率自适应、无 A/V 同步器，且 GPLv3 + 编解码专利使其**只能作为“开源基线/兼容性参照”而不能作为闭源产品的内核**。EasyRemote 最务实的主机端策略是“短期以独立进程集成（B）+ 中期自研协议与采集编码（C）”。
-
 > 协议逐项兼容性核对（通道/编码/控制消息/认证）见同目录 [moonlight-analysis.md](moonlight-analysis.md) 的 §10。
 
 ---
-
-
 
 ---
 

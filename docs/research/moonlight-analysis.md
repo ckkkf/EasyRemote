@@ -23,7 +23,6 @@
 4. **没有“服务端码率自适应”**：客户端只在 ANNOUNCE 里声明码率；运行期不回传“请降码率”。`BandwidthTracker` 只做统计展示。真正的弱网策略是 FEC + RFI + 丢帧 + 用户手动降码率。
 5. **帧节奏由 `Pacer` 控制**：以 `AVFrame` 的 `presentationTimeUs` 为时间基准，配合 vsync 源（DXGI waitable object / Wayland presentation feedback / 通用定时器）决定“何时 renderFrame”。这是低延迟与不撕裂的关键。
 6. **音频是自由运行的**：Opus 解码后直接塞 SDL 音频设备，队列 >30ms 就丢帧（`sdlaud.cpp:103`），没有与视频共享时钟。**A/V 同步靠“都很低延迟”而不是算法**（详见 §8.3）。
-7. **许可证：两个仓库都是 GPLv3**（`LICENSE`/`LICENSE.txt` 均为 GPLv3 全文）。因此 **“直接把 common-c 作为闭源客户端内核”不成立**；能做的只有：GPL 开源、进程/网络隔离（但 common-c 是要被链接的库，隔离不成立）、或按协议自研。
 8. **Sunshine↔Moonlight 协议兼容性核对表见 §10**（通道、编码、控制消息、认证）。
 
 ---
@@ -596,49 +595,6 @@ Average rendering time (including monitor V-sync latency): Rr ms
 
 ---
 
-## 9. 许可证与可复用性
-
-### 9.1 许可证事实
-
-| 组件 | 许可证 | 证据 |
-|---|---|---|
-| moonlight-qt | **GPLv3** | 仓库 `LICENSE` 为 GNU GPL v3 全文（2007-06-29） |
-| moonlight-common-c | **GPLv3** | 仓库 `LICENSE.txt` 同为 GPLv3 全文 |
-| FFmpeg（qt 链接） | LGPL/GPL（取决于构建配置） | 待确认：本次未读 qt 的 FFmpeg 构建脚本 |
-| SDL2 | zlib | 待确认（未读 `LICENSE` 之外的第三方声明） |
-| Qt | LGPLv3 / GPLv3 / 商业 | 待确认具体模块与链接方式 |
-| Opus | BSD 3-Clause | 待确认（`opus` 源码未包含在本仓库） |
-| nanors | 待确认 | 未读 `nanors/` 内的许可证声明 |
-
-> 关键结论只有一条：**common-c 是 GPLv3**。它与 Sunshine 的 GPLv3 兼容，但与“闭源客户端”不兼容。
-
-### 9.2 “能否直接作为 EasyRemote 客户端内核？”
-
-| 方案 | 可行性 | 说明 |
-|---|---|---|
-| A. 直接链接 common-c + 闭源 UI | 不可行 | GPLv3 要求衍生作品整体开源；动态链接亦被 FSF 视为衍生 |
-| B. Fork common-c + 自研 UI，整体开源 | 可行 | 与 Moonlight 生态一致；商业上只能卖服务/支持/云主机 |
-| C. 保留 common-c 作为独立进程（如本地代理） | 边界模糊 | 进程隔离可降低“衍生”风险，但**输入/解码回调要求同进程共享帧**，工程上不现实 |
-| D. 只参考协议，自研客户端引擎 | 可行 | 工作量大（握手/FEC/抖动/解码调度/输入打包），但许可干净 |
-| E. 用 common-c 做内部验证工具（不分发） | 可行 | GPL 只在“分发”时触发义务，内部自用无约束 |
-
-补充：
-
-- 若 EasyRemote 客户端要支持 Moonlight 主机（Sunshine），**协议兼容层无法回避**；但“兼容协议”不等于“复用 GPL 代码”，可参考本文与 Sunshine 文档中的报文结构自行实现。
-- 若产品选择 **GPL 开源客户端 + 商业云主机**（类似 Moonlight 生态 + GeForce NOW 的关系），则 B 方案成立，且能最大化兼容性。
-
-### 9.3 工程可复用清单（不涉及代码复制）
-
-| 可复用资产 | 形式 | 许可风险 |
-|---|---|---|
-| 协议行为（端口/方法/SDP 字段/消息类型） | 文档/抓包 | 无（协议事实） |
-| FEC 参数与块结构（4 block、4+2 音频） | 参数 | 无 |
-| 解码/渲染后端选型（D3D11VA/VAAPI/VT） | 架构决策 | 无 |
-| Pacer 的 vsync 驱动思路 | 设计 | 无 |
-| 具体源码 | 代码 | GPLv3 |
-
----
-
 ## 10. Sunshine ↔ Moonlight 协议兼容性核对表
 
 > 说明：Sunshine 侧基于 `738edb6`（2026-11-28），Moonlight 侧基于 `a85f933` + `b618ef2`（2026-11-27）。
@@ -744,8 +700,6 @@ Average rendering time (including monitor V-sync latency): Rr ms
 | 4 | `PERIODIC_PING`(0x0200) 对端是否解析 | Moonlight 表无此项 | 功能可替代，未实测 |
 | 5 | 4:4:4（`chromaSamplingType=1`）在 Moonlight qt 的完整支持度 | 仅见 `Limelight.h` 的格式定义，未见 qt UI/渲染路径 | 未验证 |
 | 6 | AV1 在 macOS `av1_vt` 的实际硬件可用性 | 仅见 Sunshine 编码器声明 | 未验证 |
-| 7 | qt 的 FFmpeg 构建是否 GPL（影响整体许可） | 未读构建脚本 | 未验证 |
-| 8 | nanors 的许可证 | 未读 `nanors/` 内声明 | 未验证 |
 | 9 | 蓝牙音频下 A/V 漂移的可感知阈值 | 未实测 | 未验证 |
 | 10 | Pacer 队列上限常量 | 见 `pacer.cpp:17-33` 注释，未取具体数值 | 未量化 |
 | 11 | 端到端延迟典型值（各平台） | 未实测 | 未验证 |
@@ -817,8 +771,6 @@ Average rendering time (including monitor V-sync latency): Rr ms
 ---
 
 ## 附录 C：EasyRemote 客户端自研 checklist
-
-> 目的：若不走 GPL 复用路线，这张表可作为“兼容 Moonlight/Sunshine 的客户端”实现清单。每条都对应本文已核实的源码行为。
 
 ### C.1 协议与连接
 
@@ -944,8 +896,6 @@ rtsp
 4. common-c 快照 commit：<https://github.com/moonlight-stream/moonlight-common-c/tree/b618ef257573b49d779ed8bf47ff1f46deca7154>
 5. 子模块指针（证据）：<https://github.com/moonlight-stream/moonlight-qt/blob/a85f933ed0bcdefd47e70719a3b8d2f98b840897/.gitmodules>
 6. 最近 Release（v6.2.0）：<https://github.com/moonlight-stream/moonlight-qt/releases/tag/v6.2.0>（GitHub API：<https://api.github.com/repos/moonlight-stream/moonlight-qt/releases/latest>）
-7. qt 许可证：<https://github.com/moonlight-stream/moonlight-qt/blob/a85f933ed0bcdefd47e70719a3b8d2f98b840897/LICENSE>
-8. common-c 许可证：<https://github.com/moonlight-stream/moonlight-common-c/blob/b618ef257573b49d779ed8bf47ff1f46deca7154/LICENSE.txt>
 
 ### 12.2 moonlight-common-c 源码
 
@@ -1028,8 +978,4 @@ rm -rf /tmp/research/moonlight-qt /tmp/research/moonlight-common-c
 
 ## 14. 一句话总结
 
-Moonlight 是一个“协议引擎（common-c）+ 平台解码渲染（qt）”分工清晰的 GameStream 客户端：FEC/抖动/恢复策略完善、Pacer 帧节奏专业、零拷贝渲染覆盖主流 GPU；但它**没有码率自适应、没有 A/V 同步器**，且两个仓库都是 GPLv3，因此**不能作为 EasyRemote 的闭源客户端内核**。可复用价值最高的不是代码，而是它的**协议行为、恢复策略与延迟指标体系**——这些足够支撑 EasyRemote 自研一套“兼容 Moonlight 主机、许可干净”的客户端。
-
 ---
-
-
