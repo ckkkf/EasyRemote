@@ -40,6 +40,37 @@ const USAGE: &str = "EasyRemote 主机守护进程
 配置字段见 docs/product/requirements.md 与 README 的“主机”一节。
 ";
 
+/// What the command line asked for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Action {
+    /// Print the JSON configuration template and exit.
+    PrintConfig,
+    /// Print the usage block and exit.
+    Help,
+    /// Run the daemon with this configuration file.
+    Run(std::path::PathBuf),
+}
+
+/// Parse arguments exactly the way the usage block documents them. Returning a
+/// value instead of exiting keeps the dispatch testable.
+fn parse_args(args: &[String]) -> std::result::Result<Action, String> {
+    if args.iter().any(|arg| arg == "--print-config") {
+        return Ok(Action::PrintConfig);
+    }
+    if let Some(index) = args.iter().position(|arg| arg == "--config") {
+        return match args.get(index + 1) {
+            Some(path) if !path.starts_with("--") => {
+                Ok(Action::Run(std::path::PathBuf::from(path)))
+            }
+            _ => Err("--config needs a path".to_string()),
+        };
+    }
+    if args.iter().any(|arg| arg == "--help" || arg == "-h") {
+        return Ok(Action::Help);
+    }
+    Err("missing --config <path>".to_string())
+}
+
 fn main() {
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -48,25 +79,20 @@ fn main() {
         )
         .init();
     let args: Vec<String> = std::env::args().skip(1).collect();
-    if args.iter().any(|arg| arg == "--print-config") {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&NodeConfig::default()).expect("config template")
-        );
-        return;
-    }
-    let config_path = match args.iter().position(|arg| arg == "--config") {
-        Some(index) => match args.get(index + 1) {
-            Some(path) => path.clone(),
-            None => fail("--config needs a path"),
-        },
-        None => {
-            if args.iter().any(|arg| arg == "--help" || arg == "-h") {
-                println!("{USAGE}");
-                return;
-            }
-            fail("missing --config <path>")
+    let config_path = match parse_args(&args) {
+        Ok(Action::PrintConfig) => {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&NodeConfig::default()).expect("config template")
+            );
+            return;
         }
+        Ok(Action::Help) => {
+            println!("{USAGE}");
+            return;
+        }
+        Ok(Action::Run(path)) => path.to_string_lossy().to_string(),
+        Err(message) => fail(&message),
     };
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -327,3 +353,148 @@ async fn run_session(
     );
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use er_daemon::node::StoredDevice;
+
+    fn temp_dir(tag: &str) -> std::path::PathBuf {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|delta| delta.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "er-hostd-test-{tag}-{}-{unique}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        dir
+    }
+
+    #[test]
+    fn parse_args_dispatches_every_documented_form() {
+        assert_eq!(
+            parse_args(&["--print-config".to_string()]),
+            Ok(Action::PrintConfig)
+        );
+        assert_eq!(
+            parse_args(&["--config".to_string(), "/tmp/hostd.json".to_string()]),
+            Ok(Action::Run(std::path::PathBuf::from("/tmp/hostd.json")))
+        );
+        assert_eq!(parse_args(&["--help".to_string()]), Ok(Action::Help));
+        assert_eq!(parse_args(&["-h".to_string()]), Ok(Action::Help));
+        assert!(parse_args(&[]).is_err(), "no arguments must be an error");
+        assert!(parse_args(&["--config".to_string()]).is_err());
+        assert!(
+            parse_args(&["--config".to_string(), "--verbose".to_string()]).is_err(),
+            "a flag is not a path"
+        );
+        assert_eq!(
+            parse_args(&["--print-config".to_string(), "--config".to_string()]),
+            Ok(Action::PrintConfig),
+            "--print-config wins over an incomplete --config"
+        );
+    }
+
+    #[test]
+    fn config_file_is_loaded_and_validated() {
+        let dir = temp_dir("config");
+        let good = dir.join("host.json");
+        std::fs::write(
+            &good,
+            r#"{
+                "server_url": "http://127.0.0.1:8080",
+                "email": "owner@example.com",
+                "password": "secret",
+                "device_name": "host-1",
+                "data_dir": "/tmp/er-data",
+                "receive_dir": "/tmp/er-recv",
+                "capture_width": 640,
+                "capture_height": 360,
+                "capture_fps": 20
+            }"#,
+        )
+        .expect("write config");
+        let config = NodeConfig::load(&good).expect("valid config");
+        assert_eq!(config.device_name, "host-1");
+        assert_eq!((config.capture_width, config.capture_height), (640, 360));
+        assert_eq!(config.capture_fps, 20);
+        assert!(config.auto_approve, "auto_approve defaults to true");
+        assert!(!config.clipboard_allow_remote_write, "clipboard writes stay off by default");
+        assert_eq!(config.ws_url(), "ws://127.0.0.1:8080/api/v1/ws");
+
+        let malformed = dir.join("malformed.json");
+        std::fs::write(&malformed, "{ not json").expect("write malformed");
+        assert_eq!(
+            NodeConfig::load(&malformed).expect_err("malformed").code,
+            ErrorCode::ConfigInvalid
+        );
+
+        let odd = dir.join("odd.json");
+        std::fs::write(
+            &odd,
+            r#"{"email":"a@b.c","password":"p","capture_width":641,"capture_height":360}"#,
+        )
+        .expect("write odd");
+        assert_eq!(
+            NodeConfig::load(&odd).expect_err("odd width").code,
+            ErrorCode::ConfigInvalid
+        );
+
+        let missing = dir.join("absent.json");
+        assert_eq!(
+            NodeConfig::load(&missing).expect_err("absent").code,
+            ErrorCode::ConfigInvalid
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn device_token_round_trips_through_a_0600_file() {
+        let dir = temp_dir("device");
+        assert!(
+            StoredDevice::load(&dir).expect("absent token").is_none(),
+            "a fresh data dir has no device token"
+        );
+        let stored = StoredDevice {
+            device_id: "dev_placeholder".to_string(),
+            device_name: "host-1".to_string(),
+            device_token: "tok_placeholder".to_string(),
+        };
+        stored.save(&dir).expect("save");
+        let loaded = StoredDevice::load(&dir).expect("load").expect("stored");
+        assert_eq!(loaded.device_id, "dev_placeholder");
+        assert_eq!(loaded.device_token, "tok_placeholder");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(StoredDevice::path(&dir))
+                .expect("metadata")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600, "the device token file must not be group/world readable");
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn device_identity_is_created_once_and_reused() {
+        let dir = temp_dir("identity");
+        let path = dir.join("identity.json");
+        let first = er_crypto::identity::DeviceIdentity::load_or_create(&path).expect("create");
+        let second = er_crypto::identity::DeviceIdentity::load_or_create(&path).expect("reload");
+        assert_eq!(
+            first.fingerprint(),
+            second.fingerprint(),
+            "an existing identity must be reused, never regenerated"
+        );
+        assert_ne!(
+            er_crypto::identity::DeviceIdentity::generate().fingerprint(),
+            first.fingerprint()
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+}
+
