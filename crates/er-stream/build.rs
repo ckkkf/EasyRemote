@@ -49,6 +49,11 @@ fn main() {
     }
     build.compile("moonlight_common");
 
+    // Small C shim so the library's variadic log callback can be formatted.
+    let mut shim = cc::Build::new();
+    shim.file(manifest.join("csrc/log_shim.c")).warnings(false);
+    shim.compile("er_stream_shim");
+
     // Bindings: generated from the real header so struct layouts always match
     // the compiled library instead of being hand-transcribed.
     let bindings = bindgen::Builder::default()
@@ -72,6 +77,13 @@ fn main() {
         println!("cargo:rustc-link-search=native=/opt/homebrew/lib");
     }
     println!("cargo:rustc-link-lib=dylib=crypto");
+    // Vendored sources are compiled here, so a change to any of them must
+    // rebuild this crate; without these lines a patched upstream is silently
+    // ignored.
+    println!("cargo:rerun-if-changed={}", root.join("src").display());
+    println!("cargo:rerun-if-changed={}", root.join("enet").display());
+    println!("cargo:rerun-if-changed={}", root.join("nanors").display());
+    println!("cargo:rerun-if-changed=csrc");
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:warning=compiled {count} C files and generated bindings");
 }

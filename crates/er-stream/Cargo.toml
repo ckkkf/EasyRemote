@@ -9,6 +9,7 @@ er-core = { workspace = true }
 tracing = { workspace = true }
 er-pairing = { workspace = true }
 reqwest = { workspace = true }
+hex = { workspace = true }
 
 [build-dependencies]
 cc = "1"

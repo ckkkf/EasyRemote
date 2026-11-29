@@ -49,6 +49,9 @@ pub fn normalize_version(raw: &str) -> String {
     if parts.len() >= 3 && parts.iter().take(3).all(|p| p.parse::<u32>().is_ok()) {
         return raw.to_string();
     }
+    // 7.1.431 is the version from which the client encrypts control packets with
+    // the legacy IV scheme, which is what the host uses when no encryption
+    // negotiation header is present.
     "7.1.431.-1".to_string()
 }
 
@@ -149,6 +152,8 @@ pub async fn launch(
     https_port: u16,
     unique_id: &str,
     app_id: i32,
+    rikey: &[u8; 16],
+    rikey_id: u32,
     identity: &PairingIdentity,
 ) -> Result<String, String> {
     let client = http_client(identity)?;

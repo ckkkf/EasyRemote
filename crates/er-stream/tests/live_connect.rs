@@ -30,7 +30,15 @@ async fn launches_and_streams_from_a_local_sunshine() {
     println!("apps: {:?}", apps);
     let app_id = apps.first().map(|a| a.id).unwrap_or(1);
 
-    let session_url = match launch(host, https, &unique_id, app_id, &identity).await {
+    // One key for both sides: the host gets it in the launch request and the
+    // library encrypts control packets with it.
+    let mut rikey = [0u8; 16];
+    for (i, byte) in rikey.iter_mut().enumerate() {
+        *byte = (i as u8).wrapping_mul(37).wrapping_add(11);
+    }
+    let rikey_id: u32 = 7;
+
+    let session_url = match launch(host, https, &unique_id, app_id, &rikey, rikey_id, &identity).await {
         Ok(url) => {
             println!("launch ok: {url}");
             url
@@ -52,7 +60,7 @@ async fn launches_and_streams_from_a_local_sunshine() {
     target.gfe_version = info.gfe_version.clone();
     target.codec_mode_support = info.codec_mode_support.max(1);
 
-    let mut config = StreamConfig::new(1280, 720, 30, 3000);
+    let mut config = StreamConfig::new(1280, 720, 30, 3000).with_input_key(rikey, rikey_id);
     match connect(&target, &mut config) {
         Ok(()) => println!("LiStartConnection accepted"),
         Err(err) => {

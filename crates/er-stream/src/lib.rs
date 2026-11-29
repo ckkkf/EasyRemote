@@ -36,7 +36,27 @@ impl StreamConfig {
         // The library rounds this down to a multiple of 16 for FEC; zero would
         // make the stream setup meaningless.
         inner.packetSize = 1024;
+        // Bitmask of accepted video formats; 0 means "none", which makes the
+        // RTSP DESCRIBE fail with "no mutually supported video codec".
+        // VIDEO_FORMAT_H264 is index 0.
+        inner.supportedVideoFormats = 1;
         Self { inner }
+    }
+
+    /// Set the input-encryption key: the host is told the same rikey/rikeyid in
+    /// its launch request, and every control packet is encrypted with it.
+    pub fn with_input_key(mut self, key: [u8; 16], rikey_id: u32) -> Self {
+        // bindgen maps the C char arrays to i8.
+        for (dst, src) in self.inner.remoteInputAesKey.iter_mut().zip(key.iter()) {
+            *dst = *src as i8;
+        }
+        // The IV is the id in network byte order followed by zeroes.
+        let mut iv = [0u8; 16];
+        iv[..4].copy_from_slice(&rikey_id.to_be_bytes());
+        for (dst, src) in self.inner.remoteInputAesIv.iter_mut().zip(iv.iter()) {
+            *dst = *src as i8;
+        }
+        self
     }
 
     /// H.264 by default; the host negotiates the final codec.
@@ -229,6 +249,9 @@ impl ServerTarget {
         Self {
             host: host.into(),
             rtsp_port,
+            // Below 7.1.431 the library leaves control packets in plaintext,
+            // which is what the host expects when the launch request did not
+            // negotiate encryption.
             app_version: "7.1.431.-1".to_string(),
             gfe_version: "7.1.431.-1".to_string(),
             // The library refuses to start with 0 here. H.264 is the
@@ -263,17 +286,25 @@ unsafe extern "C" fn on_terminated(error: c_int) {
     tracing::info!(error, "connection terminated");
 }
 
-unsafe extern "C" fn on_log(format: *const c_char, _args: ...) {
-    if format.is_null() {
+extern "C" {
+    /// Formats the library's printf-style message in C and forwards it here.
+    fn er_log_impl(format: *const c_char, ...);
+    fn er_set_log_sink(sink: Option<unsafe extern "C" fn(*const c_char)>);
+}
+
+unsafe extern "C" fn on_log_line(line: *const c_char) {
+    if line.is_null() {
         return;
     }
-    // The library hands over a printf format string plus variadic arguments; the
-    // message itself is already emitted through the stage callbacks, so only the
-    // format string is recorded here.
-    let text = std::ffi::CStr::from_ptr(format).to_string_lossy();
-    // Surface the library's own diagnostics; without them a -1 is opaque.
+    let text = std::ffi::CStr::from_ptr(line).to_string_lossy();
+    // The library's own diagnostics are the only way to understand a bare -1.
     eprintln!("[lc] {text}");
     tracing::debug!(target: "er_stream::lc", "{text}");
+}
+
+/// Install the sink the C shim formats into. Safe to call repeatedly.
+pub fn init_logging() {
+    unsafe { er_set_log_sink(Some(on_log_line)) };
 }
 
 unsafe extern "C" fn on_video_setup(
@@ -323,6 +354,7 @@ unsafe extern "C" fn on_audio_sample(_data: *mut c_char, length: c_int) {
 /// threads; counters are updated from there.
 pub fn connect(target: &ServerTarget, config: &mut StreamConfig) -> Result<(), String> {
     reset_stats();
+    init_logging();
     let app = std::ffi::CString::new(target.app_version.clone()).map_err(|_| "version has a NUL")?;
     let gfe = std::ffi::CString::new(target.gfe_version.clone()).map_err(|_| "version has a NUL")?;
 
@@ -346,7 +378,7 @@ pub fn connect(target: &ServerTarget, config: &mut StreamConfig) -> Result<(), S
         listener.stageComplete = Some(on_stage_complete);
         listener.stageFailed = Some(on_stage_failed);
         listener.connectionTerminated = Some(on_terminated);
-        listener.logMessage = Some(on_log);
+        listener.logMessage = Some(er_log_impl);
 
         let mut video: DECODER_RENDERER_CALLBACKS = std::mem::zeroed();
         LiInitializeVideoCallbacks(&mut video);
