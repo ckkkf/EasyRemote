@@ -162,8 +162,10 @@ pub async fn launch(
     // switches RTSP to encrypted GCM when the client reports corever >= 1, and
     // moonlight-common-c speaks plaintext RTSP.
     let url = format!(
-        "https://{host}:{https_port}/launch?uniqueid={unique_id}&appid={app_id}&rikey=&rikeyid=0&localAudioPlayMode=0&mode=1280x720x30&hdr=0&fps=30&surroundAudioInfo=196610"
+        "https://{host}:{https_port}/launch?uniqueid={unique_id}&appid={app_id}&rikey={rikey_hex}&rikeyid={rikey_id}&localAudioPlayMode=0&mode=1280x720x30&hdr=0&fps=30&surroundAudioInfo=196610",
+        rikey_hex = hex::encode(rikey)
     );
+    eprintln!("[launch] {url}");
     let body = get(&client, &url).await?;
     field(&body, "sessionUrl0")
         .or_else(|| field(&body, "SessionUrl0"))
