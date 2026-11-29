@@ -60,6 +60,22 @@ async fn launches_and_streams_from_a_local_sunshine() {
     target.gfe_version = info.gfe_version.clone();
     target.codec_mode_support = info.codec_mode_support.max(1);
 
+    // Dump the access units so the stream can be verified with ffprobe.
+    let dump_path = std::path::PathBuf::from("/tmp/er-stream-dump.h264");
+    let file = std::fs::File::create(&dump_path).expect("dump file");
+    let mut writer = std::io::BufWriter::new(file);
+    let units = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let keyframes = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (units_c, keyframes_c) = (units.clone(), keyframes.clone());
+    er_stream::set_video_sink(Box::new(move |unit| {
+        use std::io::Write;
+        units_c.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if unit.keyframe {
+            keyframes_c.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        let _ = writer.write_all(&unit.data);
+    }));
+
     let mut config = StreamConfig::new(1280, 720, 30, 3000).with_input_key(rikey, rikey_id);
     match connect(&target, &mut config) {
         Ok(()) => println!("LiStartConnection accepted"),
@@ -79,5 +95,12 @@ async fn launches_and_streams_from_a_local_sunshine() {
             break;
         }
     }
+    std::thread::sleep(std::time::Duration::from_secs(3));
     stop();
+    er_stream::clear_video_sink();
+    let total = units.load(std::sync::atomic::Ordering::Relaxed);
+    let keys = keyframes.load(std::sync::atomic::Ordering::Relaxed);
+    println!("dumped {} units ({} keyframes) to {}", total, keys, dump_path.display());
+    assert!(total > 0, "no access units arrived");
+    assert!(keys > 0, "no keyframe arrived, the stream would never start");
 }

@@ -321,6 +321,49 @@ unsafe extern "C" fn on_video_start() {}
 unsafe extern "C" fn on_video_stop() {}
 unsafe extern "C" fn on_video_cleanup() {}
 
+/// Optional sink that receives every access unit as it arrives.
+static UNIT_SINK: std::sync::Mutex<Option<Box<dyn FnMut(VideoUnit) + Send>>> =
+    std::sync::Mutex::new(None);
+
+/// One access unit handed over by the protocol library.
+#[derive(Debug, Clone)]
+pub struct VideoUnit {
+    /// True for an IDR frame.
+    pub keyframe: bool,
+    /// Presentation timestamp in microseconds.
+    pub pts_us: u64,
+    /// Annex B byte stream, ready for a decoder.
+    pub data: Vec<u8>,
+}
+
+/// Install a callback for incoming access units. Replaces any previous sink.
+pub fn set_video_sink(sink: Box<dyn FnMut(VideoUnit) + Send>) {
+    if let Ok(mut slot) = UNIT_SINK.lock() {
+        *slot = Some(sink);
+    }
+}
+
+pub fn clear_video_sink() {
+    if let Ok(mut slot) = UNIT_SINK.lock() {
+        *slot = None;
+    }
+}
+
+/// Copy the buffer list of a decode unit into a contiguous Annex B stream.
+unsafe fn unit_bytes(unit: &_DECODE_UNIT) -> Vec<u8> {
+    let mut out = Vec::with_capacity(unit.fullLength.max(0) as usize);
+    let mut entry = unit.bufferList;
+    while !entry.is_null() {
+        let node = &*entry;
+        if !node.data.is_null() && node.length > 0 {
+            let slice = std::slice::from_raw_parts(node.data as *const u8, node.length as usize);
+            out.extend_from_slice(slice);
+        }
+        entry = node.next;
+    }
+    out
+}
+
 unsafe extern "C" fn on_submit_decode_unit(unit: PDECODE_UNIT) -> c_int {
     if unit.is_null() {
         return -1;
@@ -329,8 +372,15 @@ unsafe extern "C" fn on_submit_decode_unit(unit: PDECODE_UNIT) -> c_int {
     COUNTERS.video_units.fetch_add(1, Ordering::Relaxed);
     COUNTERS.video_bytes.fetch_add(unit.fullLength.max(0) as u64, Ordering::Relaxed);
     // frameType 1 is an IDR in the GameStream protocol.
-    if unit.frameType == 1 {
+    let keyframe = unit.frameType == 1;
+    if keyframe {
         COUNTERS.keyframes.fetch_add(1, Ordering::Relaxed);
+    }
+    if let Ok(mut slot) = UNIT_SINK.lock() {
+        if let Some(sink) = slot.as_mut() {
+            let data = unit_bytes(unit);
+            sink(VideoUnit { keyframe, pts_us: unit.presentationTimeUs, data });
+        }
     }
     0
 }
