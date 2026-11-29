@@ -95,7 +95,15 @@ async fn launches_and_streams_from_a_local_sunshine() {
             break;
         }
     }
-    std::thread::sleep(std::time::Duration::from_secs(3));
+    std::thread::sleep(std::time::Duration::from_secs(2));
+    // Prove the input path too: these go over the control stream to the host.
+    let moved = er_stream::mouse_move(120, 80);
+    let pressed = er_stream::mouse_button(0, true);
+    let released = er_stream::mouse_button(0, false);
+    let keyed = er_stream::key(0x04, true, 0);
+    let unkeyed = er_stream::key(0x04, false, 0);
+    println!("input: move={moved} press={pressed} release={released} key={keyed} unkey={unkeyed}");
+    std::thread::sleep(std::time::Duration::from_secs(2));
     stop();
     er_stream::clear_video_sink();
     let total = units.load(std::sync::atomic::Ordering::Relaxed);

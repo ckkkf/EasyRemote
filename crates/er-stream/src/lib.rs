@@ -101,9 +101,12 @@ pub fn mouse_move(dx: i16, dy: i16) -> i32 {
 }
 
 /// Press or release a mouse button (0 = left, 1 = middle, 2 = right).
+///
+/// The protocol numbers buttons from 1, so the caller's 0-based index is shifted
+/// here; sending 0 makes the host log "Unknown mouse button".
 pub fn mouse_button(button: i32, pressed: bool) -> i32 {
     let action: i8 = if pressed { 0x07 } else { 0x08 };
-    unsafe { LiSendMouseButtonEvent(action, button) }
+    unsafe { LiSendMouseButtonEvent(action, button + 1) }
 }
 
 /// Press or release a key, addressed by HID usage.
