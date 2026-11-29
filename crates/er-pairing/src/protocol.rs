@@ -67,6 +67,11 @@ pub async fn pair(
 ) -> Result<PairingOutcome, PairingError> {
     let client = reqwest::Client::builder()
         .danger_accept_invalid_certs(true)
+        // Each pairing step is a separate short connection: the host closes the
+        // socket after answering (the first one is a long poll held until the PIN
+        // is approved), so a pooled idle connection would be dead by the time the
+        // next step reuses it.
+        .pool_max_idle_per_host(0)
         // The host holds the pairing request open until its PIN is approved, so this
         // is a long poll rather than a slow request.
         .timeout(std::time::Duration::from_secs(90))
@@ -97,8 +102,10 @@ pub async fn pair(
     if !paired(&body) {
         return Err(PairingError::Protocol(format!("getservercert refused: {body}")));
     }
-    let server_cert_der = hex_field(&body, "plaincert")?;
-    let server_cert_pem = der_to_pem(&server_cert_der);
+    // The host sends its certificate as hex-encoded PEM text, not DER.
+    let server_cert_raw = hex_field(&body, "plaincert")?;
+    let server_cert_pem = String::from_utf8_lossy(&server_cert_raw).into_owned();
+    let server_cert_der = pem_body_to_der(&server_cert_pem)?;
 
     // 3. clientchallenge
     let challenge = random_bytes(16);
@@ -177,12 +184,27 @@ pub async fn pair(
         return Err(PairingError::Protocol(format!("clientpairingsecret refused: {body}")));
     }
 
-    // 6. finalise on the HTTPS port
+    // 6. finalise on the HTTPS port, which requires our client certificate in
+    // the TLS handshake now that the host has accepted it.
+    let identity_pem = format!(
+        "{}\n{}",
+        identity.cert_pem(),
+        crate::key_to_pem(identity.key())?
+    );
+    let tls_identity = reqwest::Identity::from_pem(identity_pem.as_bytes())
+        .map_err(|e| PairingError::Crypto(format!("cannot build client identity: {e}")))?;
+    let secure_client = reqwest::Client::builder()
+        .danger_accept_invalid_certs(true)
+        .pool_max_idle_per_host(0)
+        .identity(tls_identity)
+        .timeout(std::time::Duration::from_secs(30))
+        .build()
+        .map_err(|e| PairingError::Protocol(format!("http client: {e}")))?;
     let url = format!(
         "https://{host}:{https_port}/pair?uniqueid={unique_id}&devicename=EasyRemote&updateState=1&phrase=pairchallenge&clientpairingsecret={}",
         hex::encode(&secret_payload)
     );
-    let body = http_get(&client, &url).await?;
+    let body = http_get(&secure_client, &url).await?;
     if !paired(&body) {
         return Err(PairingError::Protocol(format!("pairchallenge refused: {body}")));
     }

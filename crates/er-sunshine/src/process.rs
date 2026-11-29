@@ -75,8 +75,14 @@ impl SunshineHost {
         );
 
         let mut command = Command::new(&binary);
-        // No --creds here: Sunshine exits after setting credentials when that
-        // flag is used. The credentials live in the config file instead.
+        // Sunshine keeps its web credentials in the state file, not in the
+        // config. When that file has none, the first launch has to be the
+        // one-shot "--creds" invocation, which writes them and exits; only then
+        // does a normal launch serve the web API with authentication.
+        if !self.credentials_present() {
+            self.write_credentials(&binary, &config_path).await?;
+        }
+
         command
             .arg(&config_path)
             .stdin(std::process::Stdio::null())
@@ -123,6 +129,41 @@ impl SunshineHost {
             }
             tokio::time::sleep(Duration::from_millis(200)).await;
         }
+    }
+
+    /// Whether the state file already carries credentials.
+    fn credentials_present(&self) -> bool {
+        match std::fs::read_to_string(self.config.state_path()) {
+            Ok(text) => text.contains("\"password\""),
+            Err(_) => false,
+        }
+    }
+
+    /// Run the one-shot credential writer. Sunshine exits right after writing
+    /// them, which is why this cannot be part of the long-running launch.
+    async fn write_credentials(
+        &self,
+        binary: &std::path::Path,
+        config_path: &std::path::Path,
+    ) -> Result<(), SunshineError> {
+        tracing::info!("writing Sunshine web credentials");
+        let status = Command::new(binary)
+            .arg(config_path)
+            .arg("--creds")
+            .arg(&self.config.username)
+            .arg(&self.config.password)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .await
+            .map_err(|e| SunshineError::SpawnFailed(format!("{}: {e}", binary.display())))?;
+        if !status.success() {
+            return Err(SunshineError::SpawnFailed(format!(
+                "credential setup exited with {status}"
+            )));
+        }
+        Ok(())
     }
 
     /// True when the web UI answers (any status counts: Sunshine redirects to the

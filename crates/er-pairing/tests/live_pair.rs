@@ -43,10 +43,10 @@ async fn pairs_with_a_local_sunshine() {
             println!("pending pairings: {body}");
             let parsed: serde_json::Value = serde_json::from_str(&body).unwrap_or_default();
             let id = parsed
-                .get("requests")
+                .get("pairings")
                 .and_then(|v| v.as_array())
                 .and_then(|a| a.first())
-                .and_then(|v| v.get("pairing_id"))
+                .and_then(|v| v.get("id"))
                 .and_then(|v| v.as_str())
                 .unwrap_or_default()
                 .to_string();
