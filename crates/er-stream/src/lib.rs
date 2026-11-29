@@ -27,6 +27,12 @@ impl StreamConfig {
         inner.fps = fps;
         inner.bitrate = bitrate_kbps;
         inner.streamingRemotely = 1;
+        // MAKE_AUDIO_CONFIGURATION(stereo, mask 0x3): the library rejects the
+        // stream before touching the network if the 0xCA magic byte is missing.
+        inner.audioConfiguration = (0x3 << 16) | (2 << 8) | 0xCA;
+        // The library rounds this down to a multiple of 16 for FEC; zero would
+        // make the stream setup meaningless.
+        inner.packetSize = 1024;
         Self { inner }
     }
 
@@ -222,7 +228,9 @@ impl ServerTarget {
             rtsp_port,
             app_version: "7.1.431.-1".to_string(),
             gfe_version: "7.1.431.-1".to_string(),
-            codec_mode_support: 0,
+            // The library refuses to start with 0 here. H.264 is the
+            // baseline every GameStream host speaks.
+            codec_mode_support: 1,
         }
     }
 
@@ -260,6 +268,8 @@ unsafe extern "C" fn on_log(format: *const c_char, _args: ...) {
     // message itself is already emitted through the stage callbacks, so only the
     // format string is recorded here.
     let text = std::ffi::CStr::from_ptr(format).to_string_lossy();
+    // Surface the library's own diagnostics; without them a -1 is opaque.
+    eprintln!("[lc] {text}");
     tracing::debug!(target: "er_stream::lc", "{text}");
 }
 
@@ -310,14 +320,19 @@ unsafe extern "C" fn on_audio_sample(_data: *mut c_char, length: c_int) {
 /// threads; counters are updated from there.
 pub fn connect(target: &ServerTarget, config: &mut StreamConfig) -> Result<(), String> {
     reset_stats();
-    let url = std::ffi::CString::new(target.rtsp_url()).map_err(|_| "rtsp url has a NUL")?;
     let app = std::ffi::CString::new(target.app_version.clone()).map_err(|_| "version has a NUL")?;
     let gfe = std::ffi::CString::new(target.gfe_version.clone()).map_err(|_| "version has a NUL")?;
 
     unsafe {
         let mut server: SERVER_INFORMATION = std::mem::zeroed();
         LiInitializeServerInformation(&mut server);
-        server.address = url.as_ptr();
+        // address is the host alone; the RTSP port comes from rtspSessionUrl,
+        // which is where the library parses it from.
+        let host_only = std::ffi::CString::new(target.host.clone()).map_err(|_| "host has a NUL")?;
+        let session_url = std::ffi::CString::new(target.rtsp_url()).map_err(|_| "url has a NUL")?;
+        server.address = host_only.as_ptr();
+        server.rtspSessionUrl = session_url.as_ptr();
+        server.serverCodecModeSupport = target.codec_mode_support;
         server.serverInfoAppVersion = app.as_ptr();
         server.serverInfoGfeVersion = gfe.as_ptr();
         server.serverCodecModeSupport = target.codec_mode_support;
@@ -357,6 +372,8 @@ pub fn connect(target: &ServerTarget, config: &mut StreamConfig) -> Result<(), S
             std::ptr::null_mut(),
             0,
         );
+        // host_only / session_url must outlive the call above.
+        std::hint::black_box((&host_only, &session_url));
         if rc == 0 { Ok(()) } else { Err(format!("LiStartConnection failed with {rc}")) }
     }
 }
