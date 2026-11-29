@@ -21,6 +21,8 @@ pub struct StreamOptions {
     pub seconds: u64,
     /// Write the received Annex B stream here for inspection.
     pub dump: Option<PathBuf>,
+    /// Publish decoded frames as MJPEG on this local port.
+    pub serve: Option<u16>,
     pub width: i32,
     pub height: i32,
     pub fps: i32,
@@ -99,20 +101,47 @@ pub async fn run(data_dir: PathBuf, options: StreamOptions) -> Result<u64> {
     tracing::info!(%session_url, "launch session created");
 
     let received = Arc::new(AtomicU64::new(0));
-    if let Some(path) = options.dump.clone() {
+
+    // One sink feeds everything: the optional Annex B dump and the optional
+    // decoder behind the local MJPEG view.
+    let decoder_stdin = if let Some(port) = options.serve {
+        let (stdin, frames) = crate::viewer::spawn_decoder()?;
+        tokio::spawn(async move {
+            if let Err(err) = crate::viewer::serve(port, frames).await {
+                tracing::error!(error = %err.message, "MJPEG view stopped");
+            }
+        });
+        Some(Arc::new(tokio::sync::Mutex::new(stdin)))
+    } else {
+        None
+    };
+
+    {
         let counter = received.clone();
-        let file = std::fs::File::create(&path)
-            .map_err(|e| fail(format!("cannot create {}: {e}", path.display())))?;
-        let mut writer = std::io::BufWriter::new(file);
+        let dump_writer = match options.dump.clone() {
+            Some(path) => {
+                let file = std::fs::File::create(&path)
+                    .map_err(|e| fail(format!("cannot create {}: {e}", path.display())))?;
+                Some(std::io::BufWriter::new(file))
+            }
+            None => None,
+        };
+        let feed = decoder_stdin.clone();
+        let mut dump_writer = dump_writer;
         set_video_sink(Box::new(move |unit| {
             use std::io::Write;
             counter.fetch_add(1, Ordering::Relaxed);
-            let _ = writer.write_all(&unit.data);
-        }));
-    } else {
-        let counter = received.clone();
-        set_video_sink(Box::new(move |_unit| {
-            counter.fetch_add(1, Ordering::Relaxed);
+            if let Some(writer) = dump_writer.as_mut() {
+                let _ = writer.write_all(&unit.data);
+            }
+            if let Some(stdin) = feed.clone() {
+                let data = unit.data;
+                tokio::spawn(async move {
+                    use tokio::io::AsyncWriteExt;
+                    let mut guard = stdin.lock().await;
+                    let _ = guard.write_all(&data).await;
+                });
+            }
         }));
     }
 

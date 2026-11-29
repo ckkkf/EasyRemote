@@ -10,6 +10,7 @@
 //! \`er-control --config <path> devices\` prints the device list.
 
 mod stream;
+mod viewer;
 
 use er_agent::control::ControlClient;
 use er_agent::session::{establish_controller, Role, SessionConfig};
@@ -121,6 +122,7 @@ const VALUE_FLAGS: &[&str] = &[
     "--height",
     "--fps",
     "--bitrate",
+    "--serve",
 ];
 
 /// The sub-command this invocation runs.
@@ -753,6 +755,7 @@ async fn run_stream(args: &[String], data_dir: std::path::PathBuf) -> Result<()>
             "--height" => { options.height = value.parse().unwrap_or(720); index += 2 }
             "--fps" => { options.fps = value.parse().unwrap_or(30); index += 2 }
             "--bitrate" => { options.bitrate_kbps = value.parse().unwrap_or(8000); index += 2 }
+            "--serve" => { options.serve = value.parse().ok(); index += 2 }
             _ => index += 1,
         }
     }
