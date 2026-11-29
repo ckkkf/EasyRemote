@@ -9,6 +9,8 @@
 //!
 //! \`er-control --config <path> devices\` prints the device list.
 
+mod stream;
+
 use er_agent::control::ControlClient;
 use er_agent::session::{establish_controller, Role, SessionConfig};
 use er_clipboard::{ClipboardSync, PlatformBackend, SyncConfig};
@@ -72,6 +74,7 @@ fn main() {
     let outcome = runtime.block_on(async {
         let config = NodeConfig::load(&config_path)?;
         match command {
+            Command::Stream => run_stream(&args, config.data_dir.clone()).await,
             Command::Devices => list_devices(&config).await,
             Command::Connect => connect(&config, &args).await,
         }
@@ -108,6 +111,16 @@ const VALUE_FLAGS: &[&str] = &[
     "--pointer",
     "--send-file",
     "--expect-frames",
+    // stream
+    "--host",
+    "--base-port",
+    "--pin",
+    "--seconds",
+    "--dump",
+    "--width",
+    "--height",
+    "--fps",
+    "--bitrate",
 ];
 
 /// The sub-command this invocation runs.
@@ -117,6 +130,8 @@ enum Command {
     Devices,
     /// `connect`: create a session and drive it.
     Connect,
+    /// `stream`: talk GameStream to a host directly.
+    Stream,
 }
 
 /// Walk the command line and return the sub-command. The first bare word that is
@@ -137,6 +152,7 @@ fn parse_command(args: &[String], config_path: &str) -> Result<Command> {
         return match arg.as_str() {
             "connect" => Ok(Command::Connect),
             "devices" => Ok(Command::Devices),
+            "stream" => Ok(Command::Stream),
             other => Err(EasyRemoteError::new(
                 ErrorCode::ConfigInvalid,
                 format!("unknown command {other}"),
@@ -711,3 +727,42 @@ mod tests {
     }
 }
 
+/// Parse the flags that only `stream` uses and run it.
+async fn run_stream(args: &[String], data_dir: std::path::PathBuf) -> Result<()> {
+    let mut options = stream::StreamOptions {
+        host: String::new(),
+        base_port: 0,
+        seconds: 10,
+        width: 1280,
+        height: 720,
+        fps: 30,
+        bitrate_kbps: 8000,
+        ..Default::default()
+    };
+    let mut index = 0;
+    while index < args.len() {
+        let flag = args[index].as_str();
+        let value = args.get(index + 1).cloned().unwrap_or_default();
+        match flag {
+            "--host" => { options.host = value; index += 2 }
+            "--base-port" => { options.base_port = value.parse().unwrap_or(0); index += 2 }
+            "--pin" => { options.pin = value; index += 2 }
+            "--seconds" => { options.seconds = value.parse().unwrap_or(10); index += 2 }
+            "--dump" => { options.dump = Some(PathBuf::from(value)); index += 2 }
+            "--width" => { options.width = value.parse().unwrap_or(1280); index += 2 }
+            "--height" => { options.height = value.parse().unwrap_or(720); index += 2 }
+            "--fps" => { options.fps = value.parse().unwrap_or(30); index += 2 }
+            "--bitrate" => { options.bitrate_kbps = value.parse().unwrap_or(8000); index += 2 }
+            _ => index += 1,
+        }
+    }
+    if options.host.is_empty() || options.base_port == 0 {
+        return Err(EasyRemoteError::new(
+            ErrorCode::ConfigInvalid,
+            "stream needs --host and --base-port",
+        ));
+    }
+    let received = stream::run(data_dir, options).await?;
+    println!("received {received} access units");
+    Ok(())
+}

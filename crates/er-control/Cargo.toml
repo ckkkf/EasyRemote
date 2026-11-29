@@ -18,6 +18,8 @@ er-daemon = { workspace = true }
 er-media = { workspace = true }
 er-files = { workspace = true }
 er-clipboard = { workspace = true }
+er-stream = { workspace = true }
+er-pairing = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 tokio = { workspace = true }
