@@ -11,6 +11,9 @@
 
 include!(concat!(env!("OUT_DIR"), "/bindings.rs"));
 
+pub mod nvhttp;
+pub use nvhttp::{app_list, launch, server_info, AppEntry, HostInfo};
+
 /// A stream configuration filled in by the library, then adjusted by us.
 pub struct StreamConfig {
     inner: STREAM_CONFIGURATION,

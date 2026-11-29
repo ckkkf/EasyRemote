@@ -7,7 +7,12 @@ license.workspace = true
 [dependencies]
 er-core = { workspace = true }
 tracing = { workspace = true }
+er-pairing = { workspace = true }
+reqwest = { workspace = true }
 
 [build-dependencies]
 cc = "1"
 bindgen = "0.69"
+
+[dev-dependencies]
+tokio = { workspace = true }

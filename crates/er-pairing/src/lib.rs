@@ -89,6 +89,14 @@ pub fn aes_decrypt(key: &[u8; 16], data: &[u8]) -> Vec<u8> {
     out
 }
 
+/// The uniqueid a host keys our pairing and sessions by: a stable hash of our
+/// certificate, so it survives restarts without extra state.
+pub fn unique_id(identity: &PairingIdentity) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(identity.cert_pem().as_bytes());
+    hex::encode(&hasher.finalize()[..16])
+}
+
 pub fn random_bytes(len: usize) -> Vec<u8> {
     let mut out = vec![0u8; len];
     rand::rngs::OsRng.fill_bytes(&mut out);

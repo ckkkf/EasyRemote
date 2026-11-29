@@ -48,6 +48,8 @@ er-daemon = { path = "crates/er-daemon" }
 er-sidecar = { path = "crates/er-sidecar" }
 er-sunshine = { path = "crates/er-sunshine" }
 er-mesh = { path = "crates/er-mesh" }
+er-stream = { path = "crates/er-stream" }
+er-pairing = { path = "crates/er-pairing" }
 er-cli = { path = "crates/er-cli" }
 
 anyhow = "1"

@@ -141,6 +141,9 @@ impl SunshineConfig {
             format!("pkey = {}", self.key_path().display()),
             format!("cert = {}", self.cert_path().display()),
             format!("file_state = {}", self.state_path().display()),
+            // Without this Sunshine looks for apps.json in its own appdata dir
+            // and every launch fails with "Couldn't find app with ID [1]".
+            format!("file_apps = {}", self.apps_path().display()),
             // Credentials belong in the file, not on the command line: Sunshine
             // treats "--creds" as a one-shot "set the password and exit".
             format!("username = {}", self.username),
@@ -156,11 +159,42 @@ impl SunshineConfig {
         lines.join("\n") + "\n"
     }
 
+    /// Path of the app list Sunshine reads next to its config.
+    pub fn apps_path(&self) -> PathBuf {
+        self.work_dir.join("apps.json")
+    }
+
+    /// Write the app list. Without it Sunshine has no launchable app and every
+    /// /launch answers "Couldn't find app with ID [1]".
+    pub fn write_apps(&self) -> Result<PathBuf, SunshineError> {
+        let path = self.apps_path();
+        if path.exists() {
+            return Ok(path);
+        }
+        let apps = serde_json::json!({
+            "env": {},
+            "apps": [{
+                "name": "Desktop",
+                "image-path": "desktop.png",
+                "auto-detach": "true",
+                "wait-all": "true",
+                "cmd": "",
+                "exclude-global-prep-cmd": "false",
+                "elevated": "false",
+                "exit-timeout": "0"
+            }]
+        });
+        std::fs::write(&path, serde_json::to_string_pretty(&apps).unwrap())
+            .map_err(|e| SunshineError::InvalidConfig(format!("cannot write apps.json: {e}")))?;
+        Ok(path)
+    }
+
     /// Write the config file, creating the work directory.
     pub fn write(&self) -> Result<PathBuf, SunshineError> {
         self.validate()?;
         std::fs::create_dir_all(&self.work_dir)
             .map_err(|e| SunshineError::InvalidConfig(format!("cannot create work dir: {e}")))?;
+        self.write_apps()?;
         let path = self.config_path();
         std::fs::write(&path, self.render())
             .map_err(|e| SunshineError::InvalidConfig(format!("cannot write config: {e}")))?;

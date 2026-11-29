@@ -2257,6 +2257,9 @@ dependencies = [
  "bindgen 0.69.5",
  "cc",
  "er-core",
+ "er-pairing",
+ "reqwest 0.12.28",
+ "tokio",
  "tracing",
 ]
 
