@@ -203,3 +203,32 @@
   新增 4 项真实二进制测试（版本、发现、argv 被官方二进制接受、缺失时类型化错误）+ 4 项 network 单测。
   全仓 603 passed / 0 failed。
   未完成：把 core 打进 .app/安装器；托盘常驻与开机自启；Windows/Linux 外壳；签名公证。
+
+## 目标（当前阶段）
+
+**用户可用**：装一个 EasyRemote，登录，设备列表点一下就连上自己的机器，看到画面并能操作。
+判断标准：不装 EasyTier、不配端口、不懂 NAT 的用户也能完成。
+
+## 进度（按此目标）
+
+| 环节 | 状态 | 证据 |
+|---|---|---|
+| 账号 / 设备 / 会话编排 | ✅ | er-server + SQLite，Argon2id，令牌哈希 |
+| 组网 | ✅ | EasyTier 源码编进构建，账号派生网络名/密钥 |
+| 主机采集编码 | ✅ | Sunshine 从源码编译，er-hostd 拉起，端口块正常 |
+| 配对 | ✅ | GameStream 五步交换，主机写入我们的证书 |
+| 会话建立 | ✅ | serverinfo → applist → launch → RTSP 握手 |
+| 视频接收 | ✅ | 114 个访问单元，ffprobe 识别为 h264 1280x720 |
+| 视频解码 | ✅ | ffmpeg 解出 1280x720 rgb24 帧 |
+| 渲染 / 输入回传 | ⬜ | 下一步 |
+| 客户端接入产品界面 | ⬜ | 下一步 |
+| 管理端 | 由另一会话负责 | — |
+
+### 关键坑（已记录，供后续复用）
+
+- `--creds` 是「设置密码后退出」，不是启动参数；凭据在状态文件里
+- 应用 ID 是 CRC32，必须先 `/applist`
+- `file_apps` 必须显式指定，否则主机找不到应用
+- 加密标志从 **ANNOUNCE 的 SDP** 读，不是 SETUP 头
+- launch 必须带真实的 `rikey`/`rikeyid`，否则控制包 tag 校验必失败
+- `build.rs` 必须声明 `rerun-if-changed`，否则改了 vendored 源码不重编
