@@ -1,0 +1,59 @@
+# 构建 Windows 版 Rust 二进制（er-control 主控端 / er-hostd 被控端）。
+#
+# 为什么需要：`er-control` 是唯一能**看到画面**的主控端——Flutter 客户端的远控页
+# 要原生纹理插件（P8-T2，未做），所以它目前只能管理不能看。`er-control` 的
+# MJPEG 预览是现成的，能在任何有 Rust 的机器上跑。
+#
+# 为什么不提交 third_party：见 .gitignore（335 MB 上游源码），这里按
+# `scripts/vendor_upstreams.sh` 的同一组 commit 现场拉。Sunshine 不拉——
+# `er-sunshine` 只 spawn 它的 exe 和调 HTTP API，没有 build.rs。
+name: build rust windows
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - "crates/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - ".github/workflows/build-rust-windows.yml"
+
+jobs:
+  windows:
+    name: Windows Rust 二进制
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ". -> target"
+
+      - name: vendor 上游（EasyTier + moonlight-common-c）
+        shell: bash
+        run: |
+          mkdir -p third_party
+          cd third_party
+          git clone --quiet https://github.com/EasyTier/EasyTier.git EasyTier
+          git -C EasyTier checkout --quiet 6ddcb67
+          git clone --quiet https://github.com/moonlight-stream/moonlight-common-c.git moonlight-common-c
+          git -C moonlight-common-c checkout --quiet b618ef2
+          git -C moonlight-common-c submodule update --init --recursive --depth 1 --quiet
+          du -sh EasyTier moonlight-common-c
+
+      - name: 构建
+        run: cargo build --release -p er-control -p er-hostd
+
+      - name: 产物
+        run: Get-ChildItem target/release/*.exe | Select-Object Name,Length
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: easyremote-windows-cli
+          path: |
+            target/release/er-control.exe
+            target/release/er-hostd.exe
+          if-no-files-found: error
