@@ -32,6 +32,10 @@ jobs:
         with:
           workspaces: ". -> target"
 
+      # easytier 依赖 prost-wkt-types，它的 build.rs 要 protoc。runner 上没装。
+      - name: 装 protoc
+        run: choco install protoc -y --no-progress
+
       - name: vendor 上游（EasyTier + moonlight-common-c）
         shell: bash
         run: |
