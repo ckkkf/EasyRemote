@@ -4,5 +4,9 @@
 <dict>
 	<key>com.apple.security.app-sandbox</key>
 	<true/>
+	<!-- 客户端要连控制面：沙箱默认禁止出站网络，漏了这条就是「连不上服务器」。
+	     Flutter 的默认模板不带它（默认模板的 app 不联网）。 -->
+	<key>com.apple.security.network.client</key>
+	<true/>
 </dict>
 </plist>

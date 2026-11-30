@@ -8,5 +8,8 @@
 	<true/>
 	<key>com.apple.security.network.server</key>
 	<true/>
+	<!-- 出站网络：连控制面（Release 里也必须有，否则装上就连不上）。 -->
+	<key>com.apple.security.network.client</key>
+	<true/>
 </dict>
 </plist>
