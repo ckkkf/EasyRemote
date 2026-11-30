@@ -3,6 +3,8 @@
 // 只做三件事：拼请求、解错误、给出强类型结果。不缓存、不重试（重试由上层状态机决定）。
 
 import 'dart:convert';
+import 'dart:io';
+import 'dart:math';
 
 import 'package:http/http.dart' as http;
 
@@ -19,6 +21,13 @@ class ErApi {
 
   String? _accessToken;
   String? _refreshToken;
+
+  /// 本机作为「主控端设备」的设备令牌。
+  ///
+  /// 为什么需要：`POST /sessions` 要求**设备作用域**的令牌（R4.3：会话发起方
+  /// 必须是一台设备）。只拿用户令牌去建会话，服务端一律 403 —— 界面上就是
+  /// 「账号不可用（已封禁或无权访问）」，连申请都发不出去。
+  String? _deviceToken;
 
   /// 正在刷新时别的请求不要重复刷（否则会打一串 refresh）。
   bool _refreshing = false;
@@ -52,6 +61,9 @@ class ErApi {
     final pair = TokenPair.fromJson(body as Map<String, dynamic>);
     _accessToken = pair.accessToken;
     _refreshToken = pair.refreshToken;
+    // 登录后立刻把自己注册成设备：不这么做的话，点「连接」会 403
+    // （「账号不可用（已封禁或无权访问）」）。
+    await _ensureControllerDevice();
     return pair;
   }
 
@@ -73,6 +85,92 @@ class ErApi {
     _accessToken = pair.accessToken;
     _refreshToken = pair.refreshToken;
     return pair;
+  }
+
+  /// 把自己注册成一台「主控端设备」，之后所有请求都用设备令牌。
+  ///
+  /// 幂等：令牌落在 `~/.easyremote/client-device.json`，重启复用；
+  /// 令牌失效（设备被撤销/账号换库）时才重新注册。
+  Future<void> _ensureControllerDevice() async {
+    final stored = await _readStoredDevice();
+    if (stored != null) {
+      _deviceToken = stored;
+      // 探一下这个令牌还认不认：`/devices` 用设备令牌也能读（服务端解析出账号）。
+      try {
+        await _send('GET', '/api/v1/devices?limit=1');
+        return;
+      } on UserFacingError {
+        // 令牌废了，走下面的重新注册。
+        _deviceToken = null;
+      }
+    }
+
+    // 公钥：32 字节随机数，base64url 无填充（服务端按 base64url 解析）。
+    final random = Random.secure();
+    final seed = List<int>.generate(32, (_) => random.nextInt(256));
+    final publicKey = base64Url.encode(seed).replaceAll('=', '');
+    final platform = Platform.isWindows
+        ? 'windows'
+        : Platform.isMacOS
+            ? 'macos'
+            : 'linux';
+    final body = await _send('POST', '/api/v1/devices', body: {
+      'name': '本机客户端',
+      'public_key': publicKey,
+      'os_version': Platform.operatingSystemVersion,
+      'capabilities': {
+        'platform': platform,
+        'os_version': Platform.operatingSystemVersion,
+        'arch': 'unknown',
+        'app_version': '0.1.0',
+        // 主控端：只拉流不采集。
+        'can_host': false,
+        'can_control': true,
+        'capture_backends': <String>[],
+        'encoders': <Object>[],
+        'decoders': <String>[],
+        'audio_capture': false,
+        'audio_playback': true,
+        'clipboard_text': true,
+        'clipboard_image': false,
+        'file_transfer': true,
+        'gamepad': false,
+        'multiple_displays': false,
+        'hardware_cursor': false,
+      },
+    });
+    final map = body as Map<String, dynamic>;
+    _deviceToken = map['device_token'] as String?;
+    if (_deviceToken != null) await _storeDevice(_deviceToken!);
+  }
+
+  /// 设备令牌的落盘位置（桌面端；web 目标用不了 dart:io，本客户端只构建桌面）。
+  File get _deviceFile {
+    final home = Platform.environment['HOME'] ??
+        Platform.environment['USERPROFILE'] ??
+        '.';
+    return File('$home/.easyremote/client-device.json');
+  }
+
+  Future<String?> _readStoredDevice() async {
+    try {
+      final file = _deviceFile;
+      if (!await file.exists()) return null;
+      final map = jsonDecode(await file.readAsString()) as Map<String, dynamic>;
+      return map['device_token'] as String?;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  Future<void> _storeDevice(String token) async {
+    try {
+      final file = _deviceFile;
+      await file.parent.create(recursive: true);
+      await file.writeAsString(jsonEncode({'device_token': token}));
+    } catch (_) {
+      // 存不下不影响这次运行：本次会话里 _deviceToken 已经在内存里了。
+    }
   }
 
   /// 设备列表（游标分页）。
@@ -223,7 +321,11 @@ class ErApi {
     final uri = Uri.parse('$baseUrl$path');
     final headers = <String, String>{
       'content-type': 'application/json',
-      if (_accessToken != null) 'authorization': 'Bearer $_accessToken',
+      // 有设备令牌就用它：设备作用域的接口（建会话等）只认这个。
+      if (_deviceToken != null)
+        'authorization': 'Bearer $_deviceToken'
+      else if (_accessToken != null)
+        'authorization': 'Bearer $_accessToken',
     };
     http.Response response;
     try {

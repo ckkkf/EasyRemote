@@ -46,6 +46,8 @@ pub async fn create(
     body: Bytes,
 ) -> ApiResult<(StatusCode, Json<SessionDto>)> {
     let auth_ctx = auth::authenticate(&state, &headers).await?;
+    // 会话发起方必须是设备身份（R4.3）：客户端要先把自己注册成设备、拿设备令牌，
+    // 才能发起会话。只有用户令牌时这里会 403 —— 那是设计，不是 bug。
     let controller = auth_ctx.require_device()?.clone();
     let request: SessionCreateRequest = parse_body(&body)?;
     if let Some(reason) = request.reason.as_deref() {
