@@ -34,7 +34,12 @@ fn main() {
         .include(root.join("nanors/deps/obl"))
         .define("USE_OPENSSL", None)
         .warnings(false)
-        .flag_if_supported("-Wno-everything");
+        .flag_if_supported("-Wno-everything")
+        // MSVC 默认按 C89 编 C 文件，moonlight-common-c 用了 C11 的 atomics
+        // （stdatomic.h），不加这个就是
+        // "#error: C atomics require C11 or later"。
+        // flag_if_supported 在非 MSVC 平台上会被自动跳过。
+        .flag_if_supported("/std:c11");
 
     if std::path::Path::new("/opt/homebrew/include/openssl/evp.h").exists() {
         build.include("/opt/homebrew/include");
