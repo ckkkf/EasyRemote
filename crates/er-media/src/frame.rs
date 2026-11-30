@@ -61,7 +61,8 @@ impl PixelFormat {
             }
             PixelFormat::Nv12 => {
                 if stride < width
-                    || self.requires_even_dimensions() && (width % 2 != 0 || height % 2 != 0)
+                    || self.requires_even_dimensions()
+                        && (!width.is_multiple_of(2) || !height.is_multiple_of(2))
                 {
                     return None;
                 }
@@ -242,7 +243,7 @@ impl AudioFrame {
             ));
         }
         let frame_bytes = channels as usize * 2;
-        if data.len() % frame_bytes != 0 {
+        if !data.len().is_multiple_of(frame_bytes) {
             return Err(EasyRemoteError::new(
                 ErrorCode::MediaUnsupportedFormat,
                 "pcm buffer is not a whole number of sample frames",

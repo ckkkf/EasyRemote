@@ -1,12 +1,13 @@
 // Typed endpoint bindings. Every function maps 1:1 to a route of the
 // control-plane contract in crates/er-proto/src/api.rs.
 //
-// Routes the Rust contract does not pin down yet are marked TODO(api): the UI
+// Routes the Rust contract does not pin down yet are marked TODO(G34): the UI
 // treats their failures as "未接入/不可用" instead of pretending success.
 
 import { http } from "./http";
 import type {
   CandidateListDto,
+  CaptchaDto,
   CandidateSubmitRequest,
   ChangePasswordRequest,
   DeviceDto,
@@ -16,6 +17,8 @@ import type {
   HealthDto,
   Id,
   LoginRequest,
+  NetworkRotateDto,
+  Page,
   PairingConfirmRequest,
   PairingDto,
   PairingStartRequest,
@@ -35,6 +38,8 @@ import type {
 const enc = encodeURIComponent;
 
 export const authApi = {
+  /** 图形验证码：一次请求拿到 id 与 PNG。 */
+  captcha: () => http.post<CaptchaDto>("/auth/captcha", undefined, { auth: false }),
   register: (body: RegisterRequest) => http.post<TokenPair>("/auth/register", body, { auth: false }),
   login: (body: LoginRequest) => http.post<TokenPair>("/auth/login", body, { auth: false }),
   refresh: (refreshToken: string) =>
@@ -43,14 +48,21 @@ export const authApi = {
     http.post<void>("/auth/logout", { refresh_token: refreshToken }),
   me: () => http.get<UserDto>("/me"),
   /**
-   * TODO(api): no password-change DTO in er-proto yet. The console sends the
-   * proposed shape and reports ER-9006 / 404 verbatim when the route is absent.
+   * 改密：服务端会验旧口令，成功后**撤销该账号全部 refresh token**，
+   * 所以调用方拿到 204 后应让用户重新登录。
    */
-  changePassword: (body: ChangePasswordRequest) => http.post<void>("/auth/password", body),
+  changePassword: (body: ChangePasswordRequest) =>
+    http.put<void>("/me/password", body),
 };
 
 export const devicesApi = {
-  list: () => http.get<DeviceDto[]>("/devices"),
+  list: (query: { limit?: number; cursor?: string | null } = {}) => {
+    const params = new URLSearchParams();
+    if (query.limit !== undefined) params.set("limit", String(query.limit));
+    if (query.cursor) params.set("cursor", query.cursor);
+    const suffix = params.toString();
+    return http.get<Page<DeviceDto>>(`/devices${suffix ? `?${suffix}` : ""}`);
+  },
   register: (body: DeviceRegisterRequest) => http.post<DeviceRegisterResponse>("/devices", body),
   update: (id: Id, body: DeviceUpdateRequest) =>
     http.patch<DeviceDto>(`/devices/${enc(id)}`, body),
@@ -60,13 +72,19 @@ export const devicesApi = {
 export const pairingsApi = {
   start: (body: PairingStartRequest) => http.post<PairingDto>("/pairings", body),
   confirm: (body: PairingConfirmRequest) => http.post<PairingDto>("/pairings/confirm", body),
-  /** TODO(api): listing existing pairings is not described in api.rs. */
+  /**
+   * 列出配对记录。
+   *
+   * 服务端 2026-11-30 已上线 `GET /api/v1/pairings`（游标倒序分页，**不含配对码**），
+   * 所以这里不再是「猜的路由」。但控制台**还没有展示配对列表的界面**，
+   * 因此这个方法目前没有调用方——有界面时接上即可。
+   */
   list: () => http.get<PairingDto[]>("/pairings"),
 };
 
 export const sessionsApi = {
   create: (body: SessionCreateRequest) => http.post<SessionDto>("/sessions", body),
-  /** TODO(api): contract implies a read route but does not name it. */
+  /** TODO(G34): contract implies a read route but does not name it. */
   get: (id: Id) => http.get<SessionDto>(`/sessions/${enc(id)}`),
   approve: (id: Id, body: SessionApproveRequest) =>
     http.post<SessionDto>(`/sessions/${enc(id)}/approve`, body),
@@ -76,6 +94,13 @@ export const sessionsApi = {
     http.post<SessionDto>(`/sessions/${enc(id)}/end`, { reason }),
   candidates: (id: Id) =>
     http.get<CandidateListDto>(`/sessions/${enc(id)}/candidates`),
+  /**
+   * 提交本端候选。
+   *
+   * **没有调用方**：浏览器主控端走的是媒体桥（WebSocket 拉流），
+   * 不做 ICE 候选交换——那是原生客户端的 P2P 路径。
+   * 留着是因为服务端接口在，将来浏览器若支持 WebRTC 会用到。
+   */
   submitCandidates: (id: Id, body: CandidateSubmitRequest) =>
     http.post<CandidateListDto>(`/sessions/${enc(id)}/candidates`, body),
   /**
@@ -110,4 +135,14 @@ export const systemApi = {
   /** Short timeout: the shell probes this on every route. */
   health: (signal?: AbortSignal) =>
     http.get<HealthDto>("/healthz", { auth: false, timeoutMs: 4000, signal }),
+};
+
+/**
+ * 网络密钥轮换（POST /api/v1/networks/rotate）。
+ *
+ * **这是有破坏性的操作**：轮换后旧密钥立刻失效，**该账号下所有设备都要重新
+ * bootstrap 入网**——正在跑的会话会断。所以界面必须先讲清后果再让人点。
+ */
+export const networksApi = {
+  rotate: () => http.post<NetworkRotateDto>("/api/v1/networks/rotate", {}),
 };

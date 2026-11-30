@@ -38,9 +38,25 @@ pub fn keycode(hid: u8) -> Option<u16> {
 }
 
 /// macOS virtual key code (kVK_*) for an HID usage.
+///
+/// 按 HID usage 的区段分派到各自的表：这张表有一百多项，混在一个 match 里
+/// 既超长、又看不出「我们到底覆盖了哪些区段」。分派区间本身就是文档。
 pub fn macos_keycode(hid: u8) -> Option<u16> {
+    match hid {
+        0x04..=0x27 => macos_alnum(hid),
+        0x28..=0x39 => macos_editing_and_punctuation(hid),
+        0x3a..=0x45 => macos_function_keys(hid),
+        0x49..=0x52 => macos_navigation(hid),
+        0x54..=0x67 => macos_keypad(hid),
+        0x68..=0x6f => macos_f13_to_f20(hid),
+        0xe0..=0xe7 => macos_modifiers(hid),
+        _ => None,
+    }
+}
+
+/// 字母 A..Z（0x04..=0x1d）与数字 1..0（0x1e..=0x27）。
+fn macos_alnum(hid: u8) -> Option<u16> {
     let code = match hid {
-        // Letters (HID 0x04..=0x1d).
         0x04 => 0x00, // A
         0x05 => 0x0b, // B
         0x06 => 0x08, // C
@@ -67,7 +83,6 @@ pub fn macos_keycode(hid: u8) -> Option<u16> {
         0x1b => 0x07, // X
         0x1c => 0x10, // Y
         0x1d => 0x06, // Z
-        // Digits 1..0 (HID 0x1e..=0x27).
         0x1e => 0x12,
         0x1f => 0x13,
         0x20 => 0x14,
@@ -78,26 +93,40 @@ pub fn macos_keycode(hid: u8) -> Option<u16> {
         0x25 => 0x1c,
         0x26 => 0x19,
         0x27 => 0x1d,
-        // Editing / whitespace.
+        _ => return None,
+    };
+    Some(code)
+}
+
+/// 编辑键（Return/Escape/Backspace/Tab/Space）与符号键。
+fn macos_editing_and_punctuation(hid: u8) -> Option<u16> {
+    let code = match hid {
         0x28 => 0x24, // Return
         0x29 => 0x35, // Escape
         0x2a => 0x33, // Backspace
         0x2b => 0x30, // Tab
         0x2c => 0x31, // Space
-        // Punctuation.
         0x2d => 0x1b, // -
         0x2e => 0x18, // =
         0x2f => 0x21, // [
         0x30 => 0x1e, // ]
-        0x31 => 0x2a, // \
+        0x31 => 0x2a, // backslash
         0x33 => 0x29, // ;
         0x34 => 0x27, // '
-        0x35 => 0x32, // `
+        0x35 => 0x32, // backtick
         0x36 => 0x2b, // ,
         0x37 => 0x2f, // .
         0x38 => 0x2c, // /
         0x39 => 0x39, // Caps Lock
-        // Function keys F1..F12.
+        // 0x32（ISO 反斜杠）在 ANSI 键盘上没有对应键。
+        _ => return None,
+    };
+    Some(code)
+}
+
+/// F1..F12（0x3a..=0x45）。
+fn macos_function_keys(hid: u8) -> Option<u16> {
+    let code = match hid {
         0x3a => 0x7a,
         0x3b => 0x78,
         0x3c => 0x63,
@@ -110,7 +139,14 @@ pub fn macos_keycode(hid: u8) -> Option<u16> {
         0x43 => 0x6d,
         0x44 => 0x67,
         0x45 => 0x6f,
-        // Navigation.
+        _ => return None,
+    };
+    Some(code)
+}
+
+/// 方向与翻页键（0x49..=0x52）。
+fn macos_navigation(hid: u8) -> Option<u16> {
+    let code = match hid {
         0x49 => 0x72, // Insert -> Help
         0x4a => 0x73, // Home
         0x4b => 0x74, // Page Up
@@ -121,7 +157,14 @@ pub fn macos_keycode(hid: u8) -> Option<u16> {
         0x50 => 0x7b, // Left
         0x51 => 0x7d, // Down
         0x52 => 0x7e, // Up
-        // Keypad.
+        _ => return None,
+    };
+    Some(code)
+}
+
+/// 小键盘（0x54..=0x63）与应用键/电源/KP =（0x65..=0x67）。
+fn macos_keypad(hid: u8) -> Option<u16> {
+    let code = match hid {
         0x54 => 0x4b, // KP /
         0x55 => 0x43, // KP *
         0x56 => 0x4e, // KP -
@@ -138,11 +181,17 @@ pub fn macos_keycode(hid: u8) -> Option<u16> {
         0x61 => 0x5c,
         0x62 => 0x52,
         0x63 => 0x41, // KP .
-        // Application / power.
         0x65 => 0x6e, // Application -> contextual menu
         0x66 => 0x7f, // Power
         0x67 => 0x51, // KP =
-        // F13..F20.
+        _ => return None,
+    };
+    Some(code)
+}
+
+/// F13..F20（0x68..=0x6f）。
+fn macos_f13_to_f20(hid: u8) -> Option<u16> {
+    let code = match hid {
         0x68 => 0x69,
         0x69 => 0x6b,
         0x6a => 0x71,
@@ -151,7 +200,14 @@ pub fn macos_keycode(hid: u8) -> Option<u16> {
         0x6d => 0x4f,
         0x6e => 0x50,
         0x6f => 0x5a,
-        // Modifiers.
+        _ => return None,
+    };
+    Some(code)
+}
+
+/// 修饰键（0xe0..=0xe7）：左右各一份 Control/Shift/Option/Command。
+fn macos_modifiers(hid: u8) -> Option<u16> {
+    let code = match hid {
         0xe0 => 0x3b, // Left Control
         0xe1 => 0x38, // Left Shift
         0xe2 => 0x3a, // Left Option
@@ -229,7 +285,21 @@ pub fn windows_vk(hid: u8) -> Option<u16> {
 }
 
 /// Linux evdev key code for an HID usage.
+///
+/// 与 macOS 那张表同构：按区段分派，区段本身说明覆盖范围。
 pub fn linux_keycode(hid: u8) -> Option<u16> {
+    match hid {
+        0x04..=0x27 => linux_alnum(hid),
+        0x28..=0x39 => linux_editing_and_punctuation(hid),
+        0x3a..=0x53 => linux_function_and_navigation(hid),
+        0x54..=0x67 => linux_keypad(hid),
+        0x68..=0x6f => linux_f13_to_f20(hid),
+        0xe0..=0xe7 => linux_modifiers(hid),
+        _ => None,
+    }
+}
+
+fn linux_alnum(hid: u8) -> Option<u16> {
     let code = match hid {
         0x04 => 30, // A
         0x05 => 48, // B
@@ -267,23 +337,39 @@ pub fn linux_keycode(hid: u8) -> Option<u16> {
         0x25 => 9,
         0x26 => 10,
         0x27 => 11,
-        0x28 => 28,                              // Enter
-        0x29 => 1,                               // Escape
-        0x2a => 14,                              // Backspace
-        0x2b => 15,                              // Tab
-        0x2c => 57,                              // Space
-        0x2d => 12,                              // -
-        0x2e => 13,                              // =
-        0x2f => 26,                              // [
-        0x30 => 27,                              // ]
-        0x31 => 43,                              // \
-        0x33 => 39,                              // ;
-        0x34 => 40,                              // '
-        0x35 => 41,                              // `
-        0x36 => 51,                              // ,
-        0x37 => 52,                              // .
-        0x38 => 53,                              // /
-        0x39 => 58,                              // Caps Lock
+        _ => return None,
+    };
+    Some(code)
+}
+
+fn linux_editing_and_punctuation(hid: u8) -> Option<u16> {
+    let code = match hid {
+        0x28 => 28, // Enter
+        0x29 => 1,  // Escape
+        0x2a => 14, // Backspace
+        0x2b => 15, // Tab
+        0x2c => 57, // Space
+        0x2d => 12, // -
+        0x2e => 13, // =
+        0x2f => 26, // [
+        0x30 => 27, // ]
+        0x31 => 43, // backslash
+        0x33 => 39, // ;
+        0x34 => 40, // '
+        0x35 => 41, // backtick
+        0x36 => 51, // ,
+        0x37 => 52, // .
+        0x38 => 53, // /
+        0x39 => 58, // Caps Lock
+        // 0x32（ISO 反斜杠）在 ANSI 键盘上没有对应键。
+        _ => return None,
+    };
+    Some(code)
+}
+
+/// F1..F12 与方向/翻页/编辑键（0x3a..=0x53）。
+fn linux_function_and_navigation(hid: u8) -> Option<u16> {
+    let code = match hid {
         0x3a..=0x44 => 59 + (hid - 0x3a) as u16, // F1..F11
         0x45 => 88,                              // F12
         0x46 => 99,                              // Print Screen (SysRq)
@@ -300,11 +386,19 @@ pub fn linux_keycode(hid: u8) -> Option<u16> {
         0x51 => 108,                             // Down
         0x52 => 103,                             // Up
         0x53 => 69,                              // Num Lock
-        0x54 => 98,                              // KP /
-        0x55 => 55,                              // KP *
-        0x56 => 74,                              // KP -
-        0x57 => 78,                              // KP +
-        0x58 => 96,                              // KP Enter
+        _ => return None,
+    };
+    Some(code)
+}
+
+/// 小键盘与应用键/电源/KP =（0x54..=0x67）。
+fn linux_keypad(hid: u8) -> Option<u16> {
+    let code = match hid {
+        0x54 => 98, // KP /
+        0x55 => 55, // KP *
+        0x56 => 74, // KP -
+        0x57 => 78, // KP +
+        0x58 => 96, // KP Enter
         0x59 => 79,
         0x5a => 80,
         0x5b => 81,
@@ -319,6 +413,13 @@ pub fn linux_keycode(hid: u8) -> Option<u16> {
         0x65 => 127, // Application (Compose)
         0x66 => 116, // Power
         0x67 => 117, // KP =
+        _ => return None,
+    };
+    Some(code)
+}
+
+fn linux_f13_to_f20(hid: u8) -> Option<u16> {
+    let code = match hid {
         0x68 => 183, // F13
         0x69 => 184,
         0x6a => 185,
@@ -327,6 +428,13 @@ pub fn linux_keycode(hid: u8) -> Option<u16> {
         0x6d => 188,
         0x6e => 189,
         0x6f => 190,
+        _ => return None,
+    };
+    Some(code)
+}
+
+fn linux_modifiers(hid: u8) -> Option<u16> {
+    let code = match hid {
         0xe0 => 29,  // Left Control
         0xe1 => 42,  // Left Shift
         0xe2 => 56,  // Left Alt
@@ -502,5 +610,44 @@ mod tests {
             MACOS_FLAG_CONTROL | MACOS_FLAG_COMMAND
         );
         assert_eq!(macos_flags(modifiers::RIGHT_ALT), MACOS_FLAG_OPTION);
+    }
+}
+
+#[cfg(test)]
+mod keycode_tests {
+    use super::*;
+
+    /// 这三张表是「HID usage → 平台键码」的硬编码映射，
+    /// 改表最容易手滑（一个数字错了就是某个键按不出来）。
+    /// 这里钉住几个有代表性的点：字母、数字、回车、功能键、修饰键、以及未知 usage。
+    #[test]
+    fn macos_letters_and_modifiers_are_pinned() {
+        assert_eq!(macos_keycode(0x04), Some(0x00), "A");
+        assert_eq!(macos_keycode(0x1d), Some(0x06), "Z");
+        assert_eq!(macos_keycode(0x28), Some(0x24), "Return");
+        assert_eq!(macos_keycode(0x3a), Some(0x7a), "F1");
+        assert_eq!(macos_keycode(0xe0), Some(0x3b), "Left Control");
+        assert_eq!(macos_keycode(0xe7), Some(0x36), "Right Command");
+        assert_eq!(macos_keycode(0xff), None, "unknown usage");
+    }
+
+    #[test]
+    fn windows_codes_are_pinned() {
+        assert_eq!(windows_vk(0x04), Some(0x41), "A");
+        assert_eq!(windows_vk(0x1d), Some(0x5a), "Z");
+        assert_eq!(windows_vk(0x27), Some(0x30), "0");
+        assert_eq!(windows_vk(0x28), Some(0x0d), "Return");
+        assert_eq!(windows_vk(0x3a), Some(0x70), "F1");
+        assert_eq!(windows_vk(0xe0), Some(0xa2), "Left Control");
+        assert_eq!(windows_vk(0xff), None, "unknown usage");
+    }
+
+    #[test]
+    fn linux_codes_are_pinned() {
+        assert_eq!(linux_keycode(0x04), Some(30), "A");
+        assert_eq!(linux_keycode(0x1d), Some(44), "Z");
+        assert_eq!(linux_keycode(0x28), Some(28), "Return");
+        assert_eq!(linux_keycode(0xe0), Some(29), "Left Control");
+        assert_eq!(linux_keycode(0xff), None, "unknown usage");
     }
 }

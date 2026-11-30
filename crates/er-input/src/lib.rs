@@ -26,12 +26,17 @@
 //! ER-8002.
 
 pub mod backend;
+pub mod capture;
 pub mod geometry;
+pub mod gesture;
+pub mod ime;
 pub mod injector;
 pub mod mapping;
 pub mod rate;
 
 pub use backend::PlatformPoster;
 pub use geometry::{DisplayGeometry, DisplayLayout, Rect};
+pub use gesture::{GestureConfig, TouchGestureMapper};
+pub use ime::{ImeAction, ImeComposer, ImeState};
 pub use injector::{EventPoster, InputSession, InputStats, PlatformEvent, PlatformInputSession};
 pub use rate::{RateLimitPolicy, RateLimiter};

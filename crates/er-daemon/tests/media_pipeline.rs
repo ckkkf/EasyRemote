@@ -46,8 +46,17 @@ async fn encoded_screen_frames_reach_the_decoder() {
         let peer = controller_identity.noise_static_public();
         let ticket = ticket.clone();
         async move {
-            establish_host(socket, host_addr, &identity, Some(peer), &ticket, host_config, None, 0)
-                .await
+            establish_host(
+                socket,
+                host_addr,
+                &identity,
+                Some(peer),
+                &ticket,
+                host_config,
+                None,
+                0,
+            )
+            .await
         }
     });
     let (controller, path) = establish_controller(
@@ -66,7 +75,12 @@ async fn encoded_screen_frames_reach_the_decoder() {
     let host = host_task.await.expect("host task").expect("host session");
 
     // Host: synthetic 640x360@30 source, encoded in a dedicated thread.
-    let capture = CaptureConfig { width: 640, height: 360, fps: 30, ..Default::default() };
+    let capture = CaptureConfig {
+        width: 640,
+        height: 360,
+        fps: 30,
+        ..Default::default()
+    };
     let mut encoder = FfmpegEncoder::new(EncoderConfig::new(640, 360, 30, 1_500)).unwrap();
     let mut source = SyntheticSource::new(capture).unwrap();
     let host_media = tokio::task::spawn_blocking(move || {
@@ -77,10 +91,18 @@ async fn encoded_screen_frames_reach_the_decoder() {
     let mut decoder = FfmpegDecoder::new(Default::default()).unwrap();
     let mut controller_session = controller;
     let controller_media = tokio::task::spawn_blocking(move || {
-        run_controller_media(&mut controller_session, &mut decoder, 10, Duration::from_secs(8))
+        run_controller_media(
+            &mut controller_session,
+            &mut decoder,
+            10,
+            Duration::from_secs(8),
+        )
     });
 
-    let host_stats = host_media.await.expect("host task joins").expect("host media");
+    let host_stats = host_media
+        .await
+        .expect("host task joins")
+        .expect("host media");
     let stats = controller_media
         .await
         .expect("controller task joins")
@@ -88,7 +110,10 @@ async fn encoded_screen_frames_reach_the_decoder() {
 
     assert!(host_stats.frames_sent > 0, "host produced no access units");
     assert!(host_stats.keyframes > 0, "host produced no keyframe");
-    assert!(stats.frames_received > 0, "no video frame reached the controller");
+    assert!(
+        stats.frames_received > 0,
+        "no video frame reached the controller"
+    );
     assert!(
         stats.frames_decoded >= 3,
         "decoder produced only {} frames from {} received",

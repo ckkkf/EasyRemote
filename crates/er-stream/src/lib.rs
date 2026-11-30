@@ -11,7 +11,15 @@
 
 include!(concat!(env!("OUT_DIR"), "/bindings.rs"));
 
+pub mod decoder;
+pub mod first_frame;
+pub mod frame;
+pub mod gamepad;
+pub mod h264;
 pub mod nvhttp;
+pub mod quality;
+#[cfg(target_os = "macos")]
+pub mod videotoolbox;
 pub use nvhttp::{app_list, launch, server_info, AppEntry, HostInfo};
 
 /// A stream configuration filled in by the library, then adjusted by us.
@@ -127,8 +135,251 @@ pub fn estimated_rtt_ms() -> Option<u32> {
     }
 }
 
+// ---------------------------------------------------------------------------
+// P7：IDR 请求 / 音频回调 / 输入兜底 / 帧统计
+// ---------------------------------------------------------------------------
+
+/// 请求一个 IDR 帧（P7-T1）。
+///
+/// 解码器刚起来、丢包、或从后台切回前台时都要立刻要关键帧，否则会花屏几秒。
+pub fn request_idr() {
+    unsafe { LiRequestIdrFrame() }
+}
+
+/// 一段解码前的音频（Opus 包，原样交给解码器）。
+#[derive(Debug, Clone)]
+pub struct AudioPacket {
+    pub data: Vec<u8>,
+}
+
+type AudioSink = Box<dyn FnMut(AudioPacket) + Send>;
+static AUDIO_SINK: std::sync::Mutex<Option<AudioSink>> = std::sync::Mutex::new(None);
+
+/// 安装音频回调（P7-T1）；重复安装会替换旧回调。
+pub fn set_audio_sink(sink: AudioSink) {
+    if let Ok(mut slot) = AUDIO_SINK.lock() {
+        *slot = Some(sink);
+    }
+}
+
+pub fn clear_audio_sink() {
+    if let Ok(mut slot) = AUDIO_SINK.lock() {
+        *slot = None;
+    }
+}
+
+/// 按住的键/按钮：断开或失焦时用来兜底释放，避免「按键卡住」。
+#[derive(Debug, Default)]
+struct HeldInputs {
+    keys: std::collections::HashSet<i16>,
+    buttons: std::collections::HashSet<i32>,
+}
+
+static HELD: std::sync::OnceLock<std::sync::Mutex<HeldInputs>> = std::sync::OnceLock::new();
+
+fn held() -> &'static std::sync::Mutex<HeldInputs> {
+    HELD.get_or_init(|| std::sync::Mutex::new(HeldInputs::default()))
+}
+
+/// 按下/抬起一个 HID 键（P7-T4）：自动维护「按住集合」。
+pub fn key_press(hid_usage: i16, modifiers: u8) -> i32 {
+    if let Ok(mut held) = held().lock() {
+        held.keys.insert(hid_usage);
+    }
+    key(hid_usage, true, modifiers)
+}
+
+pub fn key_release(hid_usage: i16, modifiers: u8) -> i32 {
+    if let Ok(mut held) = held().lock() {
+        held.keys.remove(&hid_usage);
+    }
+    key(hid_usage, false, modifiers)
+}
+
+pub fn mouse_press(button: i32) -> i32 {
+    if let Ok(mut held) = held().lock() {
+        held.buttons.insert(button);
+    }
+    mouse_button(button, true)
+}
+
+pub fn mouse_release(button: i32) -> i32 {
+    if let Ok(mut held) = held().lock() {
+        held.buttons.remove(&button);
+    }
+    mouse_button(button, false)
+}
+
+/// 释放所有按住的键与按钮（P7-T4 的兜底）。
+///
+/// 会话结束、窗口失焦、断线重连前都要调：否则远端的键会一直「按着」。
+/// 返回释放的数量，0 表示本来就没有按住的东西。
+pub fn release_all() -> usize {
+    let (keys, buttons) = match held().lock() {
+        Ok(mut held) => {
+            let keys: Vec<i16> = held.keys.drain().collect();
+            let buttons: Vec<i32> = held.buttons.drain().collect();
+            (keys, buttons)
+        }
+        Err(_) => return 0,
+    };
+    let mut released = 0;
+    for hid_usage in keys {
+        key(hid_usage, false, 0);
+        released += 1;
+    }
+    for button in buttons {
+        mouse_button(button, false);
+        released += 1;
+    }
+    released
+}
+
+/// 当前按住的键/按钮数量（诊断用）。
+pub fn held_count() -> usize {
+    held()
+        .lock()
+        .map(|held| held.keys.len() + held.buttons.len())
+        .unwrap_or(0)
+}
+
+/// 帧级统计（P7-T8）：解码/渲染耗时、抖动、丢帧。
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct FrameStats {
+    pub decoded: u64,
+    pub dropped: u64,
+    pub decode_ms_avg: f32,
+    pub render_ms_avg: f32,
+    pub jitter_ms: f32,
+}
+
+#[derive(Debug, Default)]
+struct FrameCounters {
+    decoded: u64,
+    dropped: u64,
+    decode_ms_total: f64,
+    render_ms_total: f64,
+    last_pts_us: Option<u64>,
+    jitter_ms: f64,
+}
+
+static FRAMES: std::sync::OnceLock<std::sync::Mutex<FrameCounters>> = std::sync::OnceLock::new();
+
+fn frames() -> &'static std::sync::Mutex<FrameCounters> {
+    FRAMES.get_or_init(|| std::sync::Mutex::new(FrameCounters::default()))
+}
+
+/// 记一帧解码耗时；`pts_us` 用于估算帧间抖动（P7-T8）。
+pub fn record_decode(ms: f32, pts_us: u64) {
+    if let Ok(mut frames) = frames().lock() {
+        frames.decoded += 1;
+        frames.decode_ms_total += f64::from(ms);
+        if let Some(previous) = frames.last_pts_us {
+            let delta_ms = (pts_us.saturating_sub(previous) as f64) / 1000.0;
+            // 抖动用「与上一帧间隔的偏差」近似，够诊断用。
+            frames.jitter_ms = (frames.jitter_ms * 0.9) + (delta_ms.abs() * 0.1);
+        }
+        frames.last_pts_us = Some(pts_us);
+    }
+}
+
+/// 记一帧渲染耗时。
+pub fn record_render(ms: f32) {
+    if let Ok(mut frames) = frames().lock() {
+        frames.render_ms_total += f64::from(ms);
+    }
+}
+
+/// 记一次丢帧。
+pub fn record_dropped() {
+    if let Ok(mut frames) = frames().lock() {
+        frames.dropped += 1;
+    }
+}
+
+/// 读当前帧统计。
+pub fn frame_stats() -> FrameStats {
+    let Ok(frames) = frames().lock() else {
+        return FrameStats::default();
+    };
+    let decoded = frames.decoded.max(1) as f64;
+    FrameStats {
+        decoded: frames.decoded,
+        dropped: frames.dropped,
+        decode_ms_avg: (frames.decode_ms_total / decoded) as f32,
+        render_ms_avg: (frames.render_ms_total / decoded) as f32,
+        jitter_ms: frames.jitter_ms as f32,
+    }
+}
+
+/// 清空帧统计（新会话开始时调用）。
+pub fn reset_frame_stats() {
+    if let Ok(mut frames) = frames().lock() {
+        *frames = FrameCounters::default();
+    }
+}
+
+/// 连接阶段 → 业务错误码（P7-T1）。
+///
+/// 用户看到的必须是「握手失败/流没起来」这类可行动的话，而不是 moonlight 的阶段号。
+/// 阶段常量来自 Limelight.h 的 `STAGE_*`（0..12），这里按数值映射，不依赖 C 字符串。
+pub fn connect_error_code(stage: i32) -> er_core::error::ErrorCode {
+    use er_core::error::ErrorCode;
+    match stage {
+        // 域名解析失败：网络本身不通。
+        2 => ErrorCode::NetNoCandidatePair,
+        // RTSP 握手失败：对端不接受/证书/端口不对。
+        4 => ErrorCode::SessionHandshakeFailed,
+        // 控制/视频/音频/输入流初始化失败：服务端起了但流没建起来。
+        3 | 5..=7 => ErrorCode::SessionHandshakeFailed,
+        // 流启动阶段失败：多数是编码器/网络路径问题。
+        8..=11 => ErrorCode::NetPathDegraded,
+        _ => ErrorCode::InternalError,
+    }
+}
+
 #[cfg(test)]
 mod tests {
+
+    static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn release_all_clears_held_state() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = release_all();
+        key_press(0x04, 0);
+        mouse_press(1);
+        assert_eq!(held_count(), 2);
+        assert_eq!(release_all(), 2);
+        assert_eq!(held_count(), 0);
+        assert_eq!(release_all(), 0, "second release is a no-op");
+    }
+
+    #[test]
+    fn frame_stats_track_decode_render_and_jitter() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        reset_frame_stats();
+        record_decode(4.0, 0);
+        record_decode(6.0, 16_667);
+        record_render(2.0);
+        record_dropped();
+        let stats = frame_stats();
+        assert_eq!(stats.decoded, 2);
+        assert_eq!(stats.dropped, 1);
+        assert!((stats.decode_ms_avg - 5.0).abs() < 0.01, "{stats:?}");
+        assert!((stats.render_ms_avg - 1.0).abs() < 0.01, "{stats:?}");
+        assert!(stats.jitter_ms > 0.0, "jitter must be estimated");
+    }
+
+    #[test]
+    fn connect_stage_maps_to_actionable_error_codes() {
+        use er_core::error::ErrorCode;
+        assert_eq!(connect_error_code(2), ErrorCode::NetNoCandidatePair);
+        assert_eq!(connect_error_code(4), ErrorCode::SessionHandshakeFailed);
+        assert_eq!(connect_error_code(9), ErrorCode::NetPathDegraded);
+        assert_eq!(connect_error_code(99), ErrorCode::InternalError);
+    }
+
     use super::*;
 
     #[test]
@@ -324,9 +575,11 @@ unsafe extern "C" fn on_video_start() {}
 unsafe extern "C" fn on_video_stop() {}
 unsafe extern "C" fn on_video_cleanup() {}
 
+/// 视频单元回调：库的线程把每个 access unit 交给它。
+type VideoSink = Box<dyn FnMut(VideoUnit) + Send>;
+
 /// Optional sink that receives every access unit as it arrives.
-static UNIT_SINK: std::sync::Mutex<Option<Box<dyn FnMut(VideoUnit) + Send>>> =
-    std::sync::Mutex::new(None);
+static UNIT_SINK: std::sync::Mutex<Option<VideoSink>> = std::sync::Mutex::new(None);
 
 /// One access unit handed over by the protocol library.
 #[derive(Debug, Clone)]
@@ -373,7 +626,9 @@ unsafe extern "C" fn on_submit_decode_unit(unit: PDECODE_UNIT) -> c_int {
     }
     let unit = &*unit;
     COUNTERS.video_units.fetch_add(1, Ordering::Relaxed);
-    COUNTERS.video_bytes.fetch_add(unit.fullLength.max(0) as u64, Ordering::Relaxed);
+    COUNTERS
+        .video_bytes
+        .fetch_add(unit.fullLength.max(0) as u64, Ordering::Relaxed);
     // frameType 1 is an IDR in the GameStream protocol.
     let keyframe = unit.frameType == 1;
     if keyframe {
@@ -382,7 +637,11 @@ unsafe extern "C" fn on_submit_decode_unit(unit: PDECODE_UNIT) -> c_int {
     if let Ok(mut slot) = UNIT_SINK.lock() {
         if let Some(sink) = slot.as_mut() {
             let data = unit_bytes(unit);
-            sink(VideoUnit { keyframe, pts_us: unit.presentationTimeUs, data });
+            sink(VideoUnit {
+                keyframe,
+                pts_us: unit.presentationTimeUs,
+                data,
+            });
         }
     }
     0
@@ -399,8 +658,21 @@ unsafe extern "C" fn on_audio_init(
 unsafe extern "C" fn on_audio_start() {}
 unsafe extern "C" fn on_audio_stop() {}
 unsafe extern "C" fn on_audio_cleanup() {}
-unsafe extern "C" fn on_audio_sample(_data: *mut c_char, length: c_int) {
-    COUNTERS.audio_samples.fetch_add(length.max(0) as u64, Ordering::Relaxed);
+unsafe extern "C" fn on_audio_sample(data: *mut c_char, length: c_int) {
+    COUNTERS
+        .audio_samples
+        .fetch_add(length.max(0) as u64, Ordering::Relaxed);
+    if data.is_null() || length <= 0 {
+        return;
+    }
+    if let Ok(mut slot) = AUDIO_SINK.lock() {
+        if let Some(sink) = slot.as_mut() {
+            let slice = std::slice::from_raw_parts(data as *const u8, length as usize);
+            sink(AudioPacket {
+                data: slice.to_vec(),
+            });
+        }
+    }
 }
 
 /// Start a connection to the host. The library runs the protocol on its own
@@ -408,15 +680,18 @@ unsafe extern "C" fn on_audio_sample(_data: *mut c_char, length: c_int) {
 pub fn connect(target: &ServerTarget, config: &mut StreamConfig) -> Result<(), String> {
     reset_stats();
     init_logging();
-    let app = std::ffi::CString::new(target.app_version.clone()).map_err(|_| "version has a NUL")?;
-    let gfe = std::ffi::CString::new(target.gfe_version.clone()).map_err(|_| "version has a NUL")?;
+    let app =
+        std::ffi::CString::new(target.app_version.clone()).map_err(|_| "version has a NUL")?;
+    let gfe =
+        std::ffi::CString::new(target.gfe_version.clone()).map_err(|_| "version has a NUL")?;
 
     unsafe {
         let mut server: SERVER_INFORMATION = std::mem::zeroed();
         LiInitializeServerInformation(&mut server);
         // address is the host alone; the RTSP port comes from rtspSessionUrl,
         // which is where the library parses it from.
-        let host_only = std::ffi::CString::new(target.host.clone()).map_err(|_| "host has a NUL")?;
+        let host_only =
+            std::ffi::CString::new(target.host.clone()).map_err(|_| "host has a NUL")?;
         let session_url = std::ffi::CString::new(target.rtsp_url()).map_err(|_| "url has a NUL")?;
         server.address = host_only.as_ptr();
         server.rtspSessionUrl = session_url.as_ptr();
@@ -462,6 +737,10 @@ pub fn connect(target: &ServerTarget, config: &mut StreamConfig) -> Result<(), S
         );
         // host_only / session_url must outlive the call above.
         std::hint::black_box((&host_only, &session_url));
-        if rc == 0 { Ok(()) } else { Err(format!("LiStartConnection failed with {rc}")) }
+        if rc == 0 {
+            Ok(())
+        } else {
+            Err(format!("LiStartConnection failed with {rc}"))
+        }
     }
 }

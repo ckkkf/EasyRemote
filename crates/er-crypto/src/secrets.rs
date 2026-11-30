@@ -48,7 +48,13 @@ impl SecretStore {
                 .map_err(|e| CryptoError::Storage(format!("parse secrets: {e}")))?;
             Ok(Self { path, doc })
         } else {
-            Ok(Self { path, doc: SecretFile { version: 1, entries: BTreeMap::new() } })
+            Ok(Self {
+                path,
+                doc: SecretFile {
+                    version: 1,
+                    entries: BTreeMap::new(),
+                },
+            })
         }
     }
 
@@ -61,7 +67,8 @@ impl SecretStore {
     }
 
     pub fn require(&self, key: &str) -> Result<&str, CryptoError> {
-        self.get(key).ok_or_else(|| CryptoError::SecretNotFound(key.to_string()))
+        self.get(key)
+            .ok_or_else(|| CryptoError::SecretNotFound(key.to_string()))
     }
 
     /// Set and persist a secret.
@@ -160,7 +167,10 @@ mod tests {
     #[test]
     fn missing_key_reports_error() {
         let store = SecretStore::open(temp_path("missing-key")).unwrap();
-        assert!(matches!(store.require("nope"), Err(CryptoError::SecretNotFound(_))));
+        assert!(matches!(
+            store.require("nope"),
+            Err(CryptoError::SecretNotFound(_))
+        ));
     }
 
     #[test]

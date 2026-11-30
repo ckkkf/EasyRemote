@@ -1,0 +1,8 @@
+-- 回滚 0001：按外键依赖逆序删除。
+DROP TABLE IF EXISTS audit_log;
+DROP TABLE IF EXISTS refresh_tokens;
+DROP TABLE IF EXISTS candidates;
+DROP TABLE IF EXISTS sessions;
+DROP TABLE IF EXISTS pairings;
+DROP TABLE IF EXISTS devices;
+DROP TABLE IF EXISTS users;

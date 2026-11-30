@@ -3,6 +3,7 @@ import { Link, useNavigate } from "react-router-dom";
 import { sessionsApi } from "../api/client";
 import { ApiError, toApiError } from "../api/errors";
 import { PLATFORM_LABEL, SESSION_MODE_LABEL, type DeviceDto, type SessionMode, type SessionPermissions } from "../api/types";
+import { devicePolicyLabel, devicePolicyTone, unattendedPendingLabel } from "../lib/device";
 import { defaultPermissions } from "../lib/permissions";
 import { useDevicesStore } from "../store/devices";
 import { usePrefsStore } from "../store/prefs";
@@ -42,9 +43,17 @@ function DeviceCard({ device }: { device: DeviceDto }): JSX.Element {
         <p className="device-card__meta">
           最近在线 {formatRelative(device.last_seen)}
         </p>
+        <p className="device-card__meta mono">
+          设备码 {device.device_code}
+        </p>
       </div>
       <div className="device-card__footer">
         <span className="mono">指纹 {shortFingerprint(device.fingerprint)}…</span>
+        {unattendedPendingLabel(device) ? (
+          <Badge tone="warning">{unattendedPendingLabel(device)!}</Badge>
+        ) : (
+          <Badge tone={devicePolicyTone(device.policy)}>{devicePolicyLabel(device.policy)}</Badge>
+        )}
         {device.trusted ? <Badge tone="success">已信任</Badge> : <Badge tone="warning">未信任</Badge>}
       </div>
     </Link>

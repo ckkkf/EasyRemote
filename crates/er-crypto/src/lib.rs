@@ -75,8 +75,12 @@ impl From<CryptoError> for er_core::error::EasyRemoteError {
         use er_core::error::{EasyRemoteError, ErrorCode};
         let code = match value {
             CryptoError::PeerKeyMismatch => ErrorCode::DeviceKeyMismatch,
-            CryptoError::TicketInvalid | CryptoError::TicketExpired => ErrorCode::SessionTicketInvalid,
-            CryptoError::ReplayDetected | CryptoError::RecordOutOfOrder => ErrorCode::NetPacketAuthFailed,
+            CryptoError::TicketInvalid | CryptoError::TicketExpired => {
+                ErrorCode::SessionTicketInvalid
+            }
+            CryptoError::ReplayDetected | CryptoError::RecordOutOfOrder => {
+                ErrorCode::NetPacketAuthFailed
+            }
             CryptoError::Handshake(_) => ErrorCode::SessionHandshakeFailed,
             CryptoError::Storage(_) => ErrorCode::InternalStorage,
             CryptoError::SecretNotFound(_) => ErrorCode::ConfigMissing,

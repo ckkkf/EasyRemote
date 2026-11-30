@@ -116,7 +116,10 @@ impl MediaSender {
         if data.len() > self.max_payload.saturating_mul(max_fragments) {
             return Err(EasyRemoteError::new(
                 ErrorCode::NetMtuExceeded,
-                format!("access unit of {} bytes exceeds the fragment budget", data.len()),
+                format!(
+                    "access unit of {} bytes exceeds the fragment budget",
+                    data.len()
+                ),
             ));
         }
         let frame_id = self.next_frame_id;
@@ -125,9 +128,20 @@ impl MediaSender {
             MediaKind::Audio => self.next_audio_seq,
             _ => self.next_video_seq,
         };
-        let fragments = fragment_frame(frame_id, data, self.max_payload, start_seq, self.session_tag, kind);
+        let fragments = fragment_frame(
+            frame_id,
+            data,
+            self.max_payload,
+            start_seq,
+            self.session_tag,
+            kind,
+        );
         let mut bytes = 0u64;
-        let cipher = if kind == MediaKind::Audio { &self.audio_cipher } else { &self.video_cipher };
+        let cipher = if kind == MediaKind::Audio {
+            &self.audio_cipher
+        } else {
+            &self.video_cipher
+        };
         for (header, payload) in &fragments {
             let ad = header.encode_vec();
             let ciphertext = cipher
@@ -145,7 +159,11 @@ impl MediaSender {
             _ => self.next_video_seq += count,
         }
         let _ = keyframe; // keyframe flags travel in the codec bitstream
-        Ok(SendReport { frame_id, packets: count, bytes })
+        Ok(SendReport {
+            frame_id,
+            packets: count,
+            bytes,
+        })
     }
 
     /// Send an encrypted feedback report.
@@ -188,7 +206,10 @@ pub enum MediaEvent {
     Frame(ReceivedFrame),
     Feedback(Feedback),
     /// Connectivity probe; the receiver must echo it back through the same path.
-    Probe { nonce: u32, rtt_echo: bool },
+    Probe {
+        nonce: u32,
+        rtt_echo: bool,
+    },
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -222,7 +243,11 @@ pub struct MediaReceiver {
 }
 
 impl MediaReceiver {
-    pub fn new(session_tag: u32, video_cipher: PacketReceiver, audio_cipher: PacketReceiver) -> Self {
+    pub fn new(
+        session_tag: u32,
+        video_cipher: PacketReceiver,
+        audio_cipher: PacketReceiver,
+    ) -> Self {
         Self {
             session_tag,
             video_cipher,
@@ -267,12 +292,15 @@ impl MediaReceiver {
         };
         let plaintext = match plaintext {
             Ok(value) => value,
-            Err(e) if e == er_crypto::CryptoError::ReplayDetected => {
+            Err(er_crypto::CryptoError::ReplayDetected) => {
                 self.stats.replay_rejected += 1;
                 return Ok(None);
             }
             Err(e) => {
-                return Err(EasyRemoteError::new(ErrorCode::NetPacketAuthFailed, e.to_string()))
+                return Err(EasyRemoteError::new(
+                    ErrorCode::NetPacketAuthFailed,
+                    e.to_string(),
+                ))
             }
         };
         self.stats.packets += 1;
@@ -296,9 +324,15 @@ impl MediaReceiver {
             }
             MediaKind::Probe => {
                 let nonce = u32::from_be_bytes(
-                    plaintext.get(..4).and_then(|b| b.try_into().ok()).unwrap_or([0; 4]),
+                    plaintext
+                        .get(..4)
+                        .and_then(|b| b.try_into().ok())
+                        .unwrap_or([0; 4]),
                 );
-                Ok(Some(MediaEvent::Probe { nonce, rtt_echo: true }))
+                Ok(Some(MediaEvent::Probe {
+                    nonce,
+                    rtt_echo: true,
+                }))
             }
             MediaKind::Handshake | MediaKind::Control => Ok(None),
             MediaKind::Video | MediaKind::Audio => {
@@ -357,11 +391,11 @@ impl MediaReceiver {
 
     /// Build a receiver report. The caller sends it through MediaSender.
     pub fn feedback(&mut self, now_ms: u64) -> Feedback {
-        let loss = if self.stats.frames + self.stats.frames_lost == 0 {
-            0
-        } else {
-            ((self.stats.frames_lost * 1000) / (self.stats.frames + self.stats.frames_lost)) as u16
-        };
+        let total_frames = self.stats.frames + self.stats.frames_lost;
+        // 总帧数为 0 时没有丢包可言；checked_div 同时覆盖了除零。
+        let loss = (self.stats.frames_lost * 1000)
+            .checked_div(total_frames)
+            .unwrap_or(0) as u16;
         let nack: Vec<u32> = self.nack.drain(..).collect();
         let fb = Feedback {
             highest_seq: self.expected_frame,
@@ -392,7 +426,10 @@ impl MediaReceiver {
 pub fn contains_keyframe(data: &[u8]) -> bool {
     let mut i = 0;
     while i + 3 < data.len() {
-        if data[i] == 0 && data[i + 1] == 0 && (data[i + 2] == 1 || (data[i + 2] == 0 && data[i + 3] == 1)) {
+        if data[i] == 0
+            && data[i + 1] == 0
+            && (data[i + 2] == 1 || (data[i + 2] == 0 && data[i + 3] == 1))
+        {
             let nal_index = if data[i + 2] == 1 { i + 3 } else { i + 4 };
             if let Some(byte) = data.get(nal_index) {
                 let nal_type = byte & 0x1f;
@@ -419,7 +456,12 @@ impl BitrateController {
     pub fn new(min_kbps: u32, max_kbps: u32) -> Self {
         let min = min_kbps.max(100);
         let max = max_kbps.max(min);
-        Self { min_kbps: min, max_kbps: max, current_kbps: (min + max) / 2, last_change: Instant::now() }
+        Self {
+            min_kbps: min,
+            max_kbps: max,
+            current_kbps: (min + max) / 2,
+            last_change: Instant::now(),
+        }
     }
 
     pub fn current_kbps(&self) -> u32 {
@@ -442,7 +484,10 @@ impl BitrateController {
         // A receiver-side ceiling always wins, so a slow decoder does not get
         // flooded just because the network is clean.
         if feedback.target_bitrate_kbps > 0 {
-            self.current_kbps = self.current_kbps.min(feedback.target_bitrate_kbps).max(self.min_kbps);
+            self.current_kbps = self
+                .current_kbps
+                .min(feedback.target_bitrate_kbps)
+                .max(self.min_kbps);
         }
         self.current_kbps
     }
@@ -477,7 +522,10 @@ mod tests {
         let b = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
         a.set_nonblocking(true).unwrap();
         b.set_nonblocking(true).unwrap();
-        (Arc::new(UdpSocket::from_std(a).unwrap()), Arc::new(UdpSocket::from_std(b).unwrap()))
+        (
+            Arc::new(UdpSocket::from_std(a).unwrap()),
+            Arc::new(UdpSocket::from_std(b).unwrap()),
+        )
     }
 
     #[tokio::test]
@@ -490,8 +538,11 @@ mod tests {
 
         // Build a fake IDR access unit: start code + NAL type 5.
         let mut frame = vec![0, 0, 0, 1, 0x65];
-        frame.extend(std::iter::repeat(7u8).take(5000));
-        let report = sender.send_frame(MediaKind::Video, &frame, true).await.unwrap();
+        frame.extend(std::iter::repeat_n(7u8, 5000));
+        let report = sender
+            .send_frame(MediaKind::Video, &frame, true)
+            .await
+            .unwrap();
         assert!(report.packets >= 4);
 
         let mut buf = vec![0u8; 2048];
@@ -516,7 +567,10 @@ mod tests {
         let mut sender = MediaSender::new(socket_a, dest, video_tx, audio_tx, 7);
         let mut receiver = MediaReceiver::new(7, video_rx, audio_rx);
         let frame = vec![1u8; 100];
-        sender.send_frame(MediaKind::Video, &frame, false).await.unwrap();
+        sender
+            .send_frame(MediaKind::Video, &frame, false)
+            .await
+            .unwrap();
         let mut buf = vec![0u8; 2048];
         let (n, _) = socket_b.recv_from(&mut buf).await.unwrap();
         receiver.push(&buf[..n], 0).unwrap();
@@ -534,7 +588,10 @@ mod tests {
 
         let mut buf = vec![0u8; 2048];
         let frame1 = vec![2u8; 3000];
-        let report1 = sender.send_frame(MediaKind::Video, &frame1, false).await.unwrap();
+        let report1 = sender
+            .send_frame(MediaKind::Video, &frame1, false)
+            .await
+            .unwrap();
         let mut assembled = 0;
         for _ in 0..report1.packets {
             let (n, _) = tokio::time::timeout(
@@ -552,7 +609,10 @@ mod tests {
 
         // Frame 2 loses every fragment except the first one.
         let frame2 = vec![3u8; 3000];
-        let report2 = sender.send_frame(MediaKind::Video, &frame2, false).await.unwrap();
+        let report2 = sender
+            .send_frame(MediaKind::Video, &frame2, false)
+            .await
+            .unwrap();
         assert!(report2.packets >= 2);
         for i in 0..report2.packets {
             let (n, _) = tokio::time::timeout(
@@ -569,7 +629,10 @@ mod tests {
 
         // Frame 3 completes, which is when the gap is noticed.
         let frame3 = vec![4u8; 10];
-        let report3 = sender.send_frame(MediaKind::Video, &frame3, false).await.unwrap();
+        let report3 = sender
+            .send_frame(MediaKind::Video, &frame3, false)
+            .await
+            .unwrap();
         for _ in 0..report3.packets {
             let (n, _) = tokio::time::timeout(
                 std::time::Duration::from_secs(2),
@@ -591,15 +654,25 @@ mod tests {
     fn bitrate_controller_reduces_on_loss_and_recovers() {
         let mut controller = BitrateController::new(2000, 20_000);
         let start = controller.current_kbps();
-        let fb = Feedback { loss_permille: 120, ..Default::default() };
+        let fb = Feedback {
+            loss_permille: 120,
+            ..Default::default()
+        };
         let after_loss = controller.on_feedback(&fb);
         assert!(after_loss < start);
         // Clean feedback cannot raise it immediately (cooldown).
-        let clean = Feedback { loss_permille: 0, ..Default::default() };
+        let clean = Feedback {
+            loss_permille: 0,
+            ..Default::default()
+        };
         let after_clean = controller.on_feedback(&clean);
         assert_eq!(after_clean, after_loss);
         // Receiver ceiling wins.
-        let limited = Feedback { loss_permille: 0, target_bitrate_kbps: 2500, ..Default::default() };
+        let limited = Feedback {
+            loss_permille: 0,
+            target_bitrate_kbps: 2500,
+            ..Default::default()
+        };
         assert_eq!(controller.on_feedback(&limited), 2500);
     }
 
@@ -607,7 +680,10 @@ mod tests {
     fn bitrate_controller_respects_bounds() {
         let mut controller = BitrateController::new(1000, 4000);
         for _ in 0..100 {
-            controller.on_feedback(&Feedback { loss_permille: 500, ..Default::default() });
+            controller.on_feedback(&Feedback {
+                loss_permille: 500,
+                ..Default::default()
+            });
         }
         assert_eq!(controller.current_kbps(), 1000);
     }
@@ -618,6 +694,8 @@ mod tests {
         assert!(contains_keyframe(&[0, 0, 1, 0x67, 0x42]));
         assert!(!contains_keyframe(&[0, 0, 0, 1, 0x41, 0x9a]));
         assert!(!contains_keyframe(&[1, 2, 3, 4, 5]));
-        assert!(contains_keyframe(&[0x00, 0x00, 0x00, 0x01, 0x41, 0x00, 0x00, 0x00, 0x01, 0x65]));
+        assert!(contains_keyframe(&[
+            0x00, 0x00, 0x00, 0x01, 0x41, 0x00, 0x00, 0x00, 0x01, 0x65
+        ]));
     }
 }

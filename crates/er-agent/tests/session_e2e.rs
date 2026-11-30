@@ -35,7 +35,9 @@ fn deterministic_bytes(len: usize, seed: u64) -> Vec<u8> {
     let mut out = Vec::with_capacity(len);
     let mut state = seed;
     for _ in 0..len {
-        state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
         out.push((state >> 33) as u8);
     }
     out
@@ -179,7 +181,11 @@ async fn input_clipboard_and_video_travel_both_ways() {
     let mut pair = connect_pair(&ticket).await;
 
     let key = PeerMessage::Input {
-        event: InputEvent::Key { code: KeyCode::new(0x04), pressed: true, modifiers: 0 },
+        event: InputEvent::Key {
+            code: KeyCode::new(0x04),
+            pressed: true,
+            modifiers: 0,
+        },
     };
     pair.controller.send_json(&key).await.unwrap();
     let frame = next_control(&mut pair.host).await;
@@ -188,11 +194,15 @@ async fn input_clipboard_and_video_travel_both_ways() {
     let update = ClipboardUpdate::new(
         1,
         controller_id,
-        ClipboardContent::Text { text: "hello 剪贴板".into() },
+        ClipboardContent::Text {
+            text: "hello 剪贴板".into(),
+        },
     )
     .unwrap();
     pair.controller
-        .send_json(&PeerMessage::Clipboard { update: update.clone() })
+        .send_json(&PeerMessage::Clipboard {
+            update: update.clone(),
+        })
         .await
         .unwrap();
     let frame = next_control(&mut pair.host).await;
@@ -245,8 +255,13 @@ async fn file_transfer_completes_over_the_encrypted_session() {
         loop {
             tokio::select! {
                 event = host_events.recv() => match event {
-                    Some(SessionEvent::ControlFrame(frame)) if frame.kind == FrameKind::File => {
-                        if to_receiver_tx.send(frame).await.is_err() { break; }
+                    Some(SessionEvent::ControlFrame(frame)) => {
+                        if frame.kind != FrameKind::File {
+                            continue;
+                        }
+                        if to_receiver_tx.send(frame).await.is_err() {
+                            break;
+                        }
                     }
                     Some(SessionEvent::Closed(_)) | None => break,
                     _ => {}
@@ -264,8 +279,13 @@ async fn file_transfer_completes_over_the_encrypted_session() {
         loop {
             tokio::select! {
                 event = controller_events.recv() => match event {
-                    Some(SessionEvent::ControlFrame(frame)) if frame.kind == FrameKind::File => {
-                        if to_sender_tx.send(frame).await.is_err() { break; }
+                    Some(SessionEvent::ControlFrame(frame)) => {
+                        if frame.kind != FrameKind::File {
+                            continue;
+                        }
+                        if to_sender_tx.send(frame).await.is_err() {
+                            break;
+                        }
                     }
                     Some(SessionEvent::Closed(_)) | None => break,
                     _ => {}
@@ -278,29 +298,37 @@ async fn file_transfer_completes_over_the_encrypted_session() {
         }
     });
 
-    let receiver = FileReceiver::new(ReceiverConfig::new(&receive_root)).await.unwrap();
+    let receiver = FileReceiver::new(ReceiverConfig::new(&receive_root))
+        .await
+        .unwrap();
     let (receiver_events_tx, mut receiver_events_rx) = mpsc::channel::<TransferEvent>(64);
     let receiver_task = tokio::spawn(async move {
-        run_receiver(receiver, to_receiver_rx, from_receiver_tx, receiver_events_tx).await
+        run_receiver(
+            receiver,
+            to_receiver_rx,
+            from_receiver_tx,
+            receiver_events_tx,
+        )
+        .await
     });
 
-    let sender = FileSender::open(&source, SenderConfig::default()).await.unwrap();
+    let sender = FileSender::open(&source, SenderConfig::default())
+        .await
+        .unwrap();
     let (sender_events_tx, mut sender_events_rx) = mpsc::channel::<TransferEvent>(64);
     let sender_task = tokio::spawn(async move {
         run_sender(sender, to_sender_rx, from_sender_tx, sender_events_tx).await
     });
 
-    let mut received_path = None;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
-    loop {
+    let received_path = loop {
         let event = tokio::time::timeout_at(deadline, receiver_events_rx.recv())
             .await
             .expect("receiver event before timeout");
         match event {
             Some(TransferEvent::Completed { path, bytes, .. }) => {
                 assert_eq!(bytes, payload.len() as u64);
-                received_path = path;
-                break;
+                break path;
             }
             Some(TransferEvent::Failed { code, message, .. }) => {
                 panic!("receiver failed: {code} {message}")
@@ -308,7 +336,7 @@ async fn file_transfer_completes_over_the_encrypted_session() {
             Some(_) => {}
             None => panic!("receiver channel closed"),
         }
-    }
+    };
 
     let received = received_path.expect("path present");
     let written = std::fs::read(&received).unwrap();

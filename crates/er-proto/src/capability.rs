@@ -72,6 +72,13 @@ pub struct EncoderCapability {
 
 /// What a device can do, advertised on registration and session setup.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// 设备能力描述。
+///
+/// **这个结构是「透传」的**：服务端只读 `platform` / `os_version` / `app_version` / `can_host`，
+/// 其余 13 个字段（编码器、解码器、剪贴板、手柄、多显示器…）**原样存库再原样返回**，
+/// 由客户端拿去做决策（比如主控端问「这台被控端支不支持 HEVC」）。
+///
+/// 所以「服务端没读某个字段」**不是死代码**，别顺手删——删了客户端就少一条判断依据。
 pub struct Capabilities {
     pub platform: Platform,
     pub os_version: String,
@@ -148,7 +155,14 @@ impl Default for SessionPermissions {
 impl SessionPermissions {
     /// View-only preset.
     pub fn view_only() -> Self {
-        Self { video: true, audio: true, input: false, clipboard: false, files: false, files_write: false }
+        Self {
+            video: true,
+            audio: true,
+            input: false,
+            clipboard: false,
+            files: false,
+            files_write: false,
+        }
     }
 
     /// Full control preset (still not clipboard or host-write by default).
@@ -193,7 +207,11 @@ impl SessionPermissions {
             parts.push("clipboard");
         }
         if self.files {
-            parts.push(if self.files_write { "files (read/write)" } else { "files (read)" });
+            parts.push(if self.files_write {
+                "files (read/write)"
+            } else {
+                "files (read)"
+            });
         }
         if parts.is_empty() {
             "no permissions".to_string()
@@ -239,7 +257,11 @@ mod tests {
 
     #[test]
     fn summary_mentions_file_mode() {
-        let p = SessionPermissions { files: true, files_write: true, ..Default::default() };
+        let p = SessionPermissions {
+            files: true,
+            files_write: true,
+            ..Default::default()
+        };
         assert!(p.summary().contains("read/write"));
     }
 

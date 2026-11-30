@@ -81,7 +81,11 @@ impl Ack {
         let ack_offset = u64::from_be_bytes(body[1..9].try_into().ok()?);
         let bitmap = u64::from_be_bytes(body[9..17].try_into().ok()?);
         let max_payload = u16::from_be_bytes(body[17..19].try_into().ok()?);
-        Some(Self { ack_offset, bitmap, max_payload })
+        Some(Self {
+            ack_offset,
+            bitmap,
+            max_payload,
+        })
     }
 }
 
@@ -171,7 +175,12 @@ impl ReliableSender {
             self.next_offset = self.pending_base;
             out.push(encode_data(offset, &chunk));
             self.sent_packets += 1;
-            self.inflight.push_back(Inflight { offset, data: chunk, sent_at: now, retries: 0 });
+            self.inflight.push_back(Inflight {
+                offset,
+                data: chunk,
+                sent_at: now,
+                retries: 0,
+            });
         }
         out
     }
@@ -185,7 +194,7 @@ impl ReliableSender {
                 return false;
             }
             let delta = item.offset - ack.ack_offset;
-            if delta % max_payload == 0 {
+            if delta.is_multiple_of(max_payload) {
                 let index = delta / max_payload;
                 if (1..64).contains(&index) {
                     let seen = ack.bitmap & (1 << (index - 1)) != 0;
@@ -270,7 +279,9 @@ impl ReliableReceiver {
             // Drain any contiguous segments that were waiting.
             loop {
                 let next = self.expected;
-                let Some(entry) = self.out_of_order.remove(&next) else { break };
+                let Some(entry) = self.out_of_order.remove(&next) else {
+                    break;
+                };
                 self.stream.extend(entry.iter().copied());
                 self.expected += entry.len() as u64;
                 self.received_max = self.received_max.max(self.expected);
@@ -302,7 +313,11 @@ impl ReliableReceiver {
                 bitmap |= 1 << (i - 1);
             }
         }
-        Ack { ack_offset: self.expected, bitmap, max_payload: max_payload as u16 }
+        Ack {
+            ack_offset: self.expected,
+            bitmap,
+            max_payload: max_payload as u16,
+        }
     }
 
     /// Take all currently contiguous bytes.
@@ -407,7 +422,7 @@ mod tests {
         let cfg = config();
         let mut sender = ReliableSender::new(cfg.clone());
         let mut receiver = ReliableReceiver::new(cfg.clone());
-        sender.enqueue(&vec![9u8; 200]);
+        sender.enqueue(&[9u8; 200]);
         let mut packets = sender.poll(Instant::now());
         packets.reverse();
         let mut out = Vec::new();
@@ -474,7 +489,8 @@ mod tests {
     #[test]
     fn frame_reader_recovers_frames_from_split_stream() {
         use bytes::Bytes;
-        let frame = er_proto::framing::Frame::new(er_proto::framing::FrameKind::Control, b"abc".to_vec());
+        let frame =
+            er_proto::framing::Frame::new(er_proto::framing::FrameKind::Control, b"abc".to_vec());
         let encoded = frame.encode().unwrap();
         let mut reader = FrameReader::default();
         reader.push(&encoded[..5]);

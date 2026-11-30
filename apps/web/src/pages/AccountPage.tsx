@@ -181,7 +181,7 @@ export function AccountPage(): JSX.Element {
               <InlineNote tone="danger">
                 改密失败：{passwordError.userMessage}（{passwordError.displayCode}）。
                 {passwordError.status === 404 || passwordError.erCode === "ER-9006"
-                  ? " 服务端尚未提供改密接口（TODO(api)）。"
+                  ? " 服务端尚未提供改密接口（TODO(G30)）。"
                   : null}
               </InlineNote>
             ) : null}

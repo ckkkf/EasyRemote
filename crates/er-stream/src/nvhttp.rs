@@ -61,8 +61,8 @@ fn http_client(identity: &PairingIdentity) -> Result<reqwest::Client, String> {
         identity.cert_pem(),
         er_pairing::key_to_pem(identity.key()).map_err(|e| e.to_string())?
     );
-    let tls = reqwest::Identity::from_pem(pem.as_bytes())
-        .map_err(|e| format!("client identity: {e}"))?;
+    let tls =
+        reqwest::Identity::from_pem(pem.as_bytes()).map_err(|e| format!("client identity: {e}"))?;
     reqwest::Client::builder()
         .danger_accept_invalid_certs(true)
         // The host closes the connection after each request, so do not reuse.
@@ -95,9 +95,8 @@ pub async fn server_info(
     identity: &PairingIdentity,
 ) -> Result<HostInfo, String> {
     let client = http_client(identity)?;
-    let url = format!(
-        "https://{host}:{https_port}/serverinfo?uniqueid={unique_id}&uuid={unique_id}"
-    );
+    let url =
+        format!("https://{host}:{https_port}/serverinfo?uniqueid={unique_id}&uuid={unique_id}");
     let body = get(&client, &url).await?;
     Ok(HostInfo {
         app_version: normalize_version(&field(&body, "appversion").unwrap_or_default()),
@@ -107,7 +106,9 @@ pub async fn server_info(
             .or_else(|| field(&body, "sessionUrl0"))
             .unwrap_or_default(),
         state: field(&body, "state").unwrap_or_default(),
-        paired: int_field(&body, "PairStatus").map(|v| v == 1).unwrap_or(false),
+        paired: int_field(&body, "PairStatus")
+            .map(|v| v == 1)
+            .unwrap_or(false),
         host_name: field(&body, "hostname").unwrap_or_default(),
     })
 }
@@ -134,7 +135,9 @@ pub async fn app_list(
     let mut rest = body.as_str();
     while let Some(start) = rest.find("<App>") {
         let after = &rest[start + 5..];
-        let Some(end) = after.find("</App>") else { break };
+        let Some(end) = after.find("</App>") else {
+            break;
+        };
         let chunk = &after[..end];
         let title = field(chunk, "AppTitle").unwrap_or_default();
         let id = field(chunk, "ID").and_then(|v| v.parse::<i32>().ok());
@@ -185,7 +188,10 @@ mod tests {
 <SessionUrl0>rtsp://10.0.0.2:59010</SessionUrl0></root>";
         assert_eq!(field(xml, "appversion").as_deref(), Some("7.1.431.-1"));
         assert_eq!(int_field(xml, "ServerCodecModeSupport"), Some(1));
-        assert_eq!(field(xml, "SessionUrl0").as_deref(), Some("rtsp://10.0.0.2:59010"));
+        assert_eq!(
+            field(xml, "SessionUrl0").as_deref(),
+            Some("rtsp://10.0.0.2:59010")
+        );
         assert_eq!(field(xml, "state").as_deref(), Some("SUNSHINE_SERVER_FREE"));
     }
 

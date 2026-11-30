@@ -83,17 +83,42 @@ pub struct FileAccept {
 pub enum FileMessage {
     Offer(FileOffer),
     Accept(FileAccept),
-    Reject { transfer_id: TransferId, code: u16, message: String },
+    Reject {
+        transfer_id: TransferId,
+        code: u16,
+        message: String,
+    },
     /// Receiver reports durable progress (survives restart).
-    Progress { transfer_id: TransferId, received: u64 },
+    Progress {
+        transfer_id: TransferId,
+        received: u64,
+    },
     /// Sender finished writing all bytes.
-    Complete { transfer_id: TransferId, sha256: String },
+    Complete {
+        transfer_id: TransferId,
+        sha256: String,
+    },
     /// Receiver verified the hash.
-    Verified { transfer_id: TransferId, path: String, bytes: u64 },
-    Cancel { transfer_id: TransferId, reason: String },
+    Verified {
+        transfer_id: TransferId,
+        path: String,
+        bytes: u64,
+    },
+    Cancel {
+        transfer_id: TransferId,
+        reason: String,
+    },
     /// Either side asks for a missing range (retransmit).
-    Retransmit { transfer_id: TransferId, offset: u64, len: u32 },
-    Error { transfer_id: TransferId, code: u16, message: String },
+    Retransmit {
+        transfer_id: TransferId,
+        offset: u64,
+        len: u32,
+    },
+    Error {
+        transfer_id: TransferId,
+        code: u16,
+        message: String,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -107,7 +132,10 @@ pub struct ChunkHeader {
 impl ChunkHeader {
     pub fn encode(&self, payload: &[u8]) -> Result<Bytes> {
         if payload.len() > MAX_CHUNK_LEN {
-            return Err(EasyRemoteError::new(ErrorCode::FileTooLarge, "chunk exceeds limit"));
+            return Err(EasyRemoteError::new(
+                ErrorCode::FileTooLarge,
+                "chunk exceeds limit",
+            ));
         }
         let mut buf = BytesMut::with_capacity(CHUNK_HEADER_LEN + payload.len());
         buf.put_slice(self.transfer_id.as_bytes());
@@ -203,7 +231,7 @@ mod tests {
             len: 0,
             last: false,
         };
-        let mut bytes = header.encode(&vec![1u8; 100]).unwrap().to_vec();
+        let mut bytes = header.encode(&[1u8; 100]).unwrap().to_vec();
         bytes.truncate(50);
         assert!(ChunkHeader::decode(Bytes::from(bytes)).is_err());
     }
@@ -216,7 +244,7 @@ mod tests {
             len: 0,
             last: false,
         };
-        let mut bytes = header.encode(&vec![1u8; 10]).unwrap().to_vec();
+        let mut bytes = header.encode(&[1u8; 10]).unwrap().to_vec();
         // Claim 5000 bytes but only send 10.
         bytes[24..28].copy_from_slice(&5000u32.to_be_bytes());
         assert!(ChunkHeader::decode(Bytes::from(bytes)).is_err());

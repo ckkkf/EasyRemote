@@ -119,6 +119,10 @@ impl RateLimiter {
         Duration::from_secs_f64(seconds.max(0.0))
     }
 
+    /// 当前可用令牌数（诊断用）。
+    ///
+    /// **没有调用方**：限流本身走 [Self::try_acquire]，这里只是给「为什么被限」
+    /// 提供读数。留着是因为排查输入卡顿时，光看 `rejected` 计数说不出「还剩几个」。
     pub fn available_tokens(&self) -> f64 {
         self.tokens
     }

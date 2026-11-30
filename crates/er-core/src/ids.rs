@@ -251,7 +251,10 @@ mod tests {
 
     #[test]
     fn rejects_bad_input() {
-        assert!(matches!(Id128::decode("abc"), Err(IdParseError::BadLength(3))));
+        assert!(matches!(
+            Id128::decode("abc"),
+            Err(IdParseError::BadLength(3))
+        ));
         assert!(matches!(
             Id128::decode("!!!!!!!!!!!!!!!!!!!!!!!!!!"),
             Err(IdParseError::BadCharacter('!'))
@@ -277,4 +280,54 @@ mod tests {
             assert!(seen.insert(Id128::generate()));
         }
     }
+}
+
+/// ID 与 Postgres TEXT 列之间的编解码（P1 起控制面用 sqlx）。
+///
+/// 约定：ID 在库里就是它的文本形式（26 字符 Crockford，或带 `usr_` 这类前缀），
+/// 不引入二进制列，便于 psql 直接排查。
+#[cfg(feature = "sqlx")]
+mod sqlx_codec {
+    use super::{DeviceId, Id128, PairingId, SessionId, TransferId, UserId};
+    use sqlx::encode::IsNull;
+    use sqlx::error::BoxDynError;
+    use sqlx::postgres::{PgArgumentBuffer, PgTypeInfo, PgValueRef};
+    use sqlx::{Decode, Encode, Postgres, Type};
+
+    macro_rules! impl_text_codec {
+        ($ty:ty) => {
+            impl Type<Postgres> for $ty {
+                fn type_info() -> PgTypeInfo {
+                    <&str as Type<Postgres>>::type_info()
+                }
+
+                fn compatible(ty: &PgTypeInfo) -> bool {
+                    <&str as Type<Postgres>>::compatible(ty)
+                }
+            }
+
+            impl<'q> Encode<'q, Postgres> for $ty {
+                fn encode_by_ref(&self, buf: &mut PgArgumentBuffer) -> Result<IsNull, BoxDynError> {
+                    let text = self.to_string();
+                    let borrowed: &str = &text;
+                    borrowed.encode_by_ref(buf)
+                }
+            }
+
+            impl<'r> Decode<'r, Postgres> for $ty {
+                fn decode(value: PgValueRef<'r>) -> Result<Self, BoxDynError> {
+                    let raw = <&str as Decode<Postgres>>::decode(value)?;
+                    raw.parse::<$ty>()
+                        .map_err(|err| Box::new(err) as BoxDynError)
+                }
+            }
+        };
+    }
+
+    impl_text_codec!(Id128);
+    impl_text_codec!(UserId);
+    impl_text_codec!(DeviceId);
+    impl_text_codec!(SessionId);
+    impl_text_codec!(PairingId);
+    impl_text_codec!(TransferId);
 }

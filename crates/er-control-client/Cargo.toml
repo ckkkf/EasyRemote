@@ -1,0 +1,17 @@
+[package]
+name = "er-control-client"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+er-core = { workspace = true }
+er-proto = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+bytes = { workspace = true }
+reqwest = { workspace = true }
+futures-util = { workspace = true }
+tokio-tungstenite = "0.24"

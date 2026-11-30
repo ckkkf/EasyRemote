@@ -188,7 +188,9 @@ fn decoder_joins_mid_gop_and_recovers_on_the_next_idr() {
     // ffmpeg again. flush() is the deterministic drain point - ffmpeg holds the
     // tail of a pipe-fed stream until EOF, so counting pictures before it would
     // measure the demuxer, not this decoder.
-    let mut frames = decoder.push_data(&encoded[second_key].data).expect("push idr");
+    let mut frames = decoder
+        .push_data(&encoded[second_key].data)
+        .expect("push idr");
     assert!(!decoder.awaiting_keyframe());
     for chunk in &encoded[second_key + 1..] {
         frames.extend(decoder.push_data(&chunk.data).expect("push after idr"));

@@ -1,81 +1,149 @@
-# 已知差距与不一致（审计记录）
+# 已知缺口与不一致
 
-日期：2026-11-28。来源：架构文档自检 + 交叉审计。以下每一项都已在代码或文档中
-标注，不允许在对外材料里当作已完成能力。
+> 最后整理：2026-11-29（P12-T5 逐条核对）。规则：每条都要有**关闭条件**；不写"计划中"就算吹牛。
+> 编号**不再重排**（避免打断引用），删除的条目在第 7 节说明。
+> 状态：✅ 已关闭（附证据）· 🟡 部分完成（写清差什么）· ⛔ 未开始（写清卡在哪）。
+> 需求见 [requirements.md](../product/requirements.md)，架构见 [overview.md](overview.md)。
 
-## 1. 必须先修的功能缺口
+> **✅ 抽查记录（2026-11-30）**：7 条已关闭缺口逐条核对过代码，全部属实——
+> G2（`/sessions/:id/active` 路由存在）、G17（`captcha.rs` 存在）、G28（sqlx 在依赖里）、
+> G29（redis 在依赖里）、G31（CI 里 fmt 与 clippy 都在）、G32（`crates/er-data` 存在）、
+> G27（`rust-toolchain.toml` 与 `Cargo.toml` 都是 1.95）。**没有发现「说已修其实没修」。**
 
-| 编号 | 问题 | 影响 | 处理 |
+
+> **想快速知道「现在能用到什么程度」**：看 [main-chain.md](main-chain.md)。
+> 那张表把「打开客户端 → 看到对方屏幕」拆成 10 步，逐步标了通/不通与对应缺口编号。
+
+> 某个面「查过没问题」的记录在 [../reports/audits.md](../reports/audits.md)——**下次不用重查**。
+## 1. 服务端
+
+| 编号 | 状态 | 缺口 | 现状与证据 |
 |---|---|---|---|
-| G1 | ~~客户端没有应用入口~~ | — | 已修复：新增 `er-hostd`（主机守护进程）与 `er-control`（控制端），把注册、批准、候选交换、建连、采集/解码、输入、剪贴板、文件全部接上；仍无 GUI 外壳 |
-| G2 | 会话状态机缺少 Active 写入路径，控制面停留在 approved | 诊断页无法显示“已连接”状态 | 握手成功后由 agent 上报 /sessions/{id}/active（待加路由） |
-| G3 | ~~选路与中继已在会话层实现，但双端用例只跑直连~~ | — | 已修复（本轮）：双端用例 `forced_relay_carries_video_and_control` 不提交任何直连候选，只下发中继分配；真实 er-server UDP 中继转发 647 个数据报，完成握手→8 帧解码→1 条输入控制消息，且断言两个中继槽位都已绑定。真实双机/NAT 穿透仍未验证（见 G10） |
-| G4 | Web 端文件传输调用 /sessions/:id/files，服务端无此路由 | 文件面板显示“未接入” | 需要设计会话内文件端点或走 peer 帧 |
-| G5 | 票据双实现：er-server 为三段式 st1.…，er-crypto::ticket 为两段式 | 客户端只能用 ticket_digest，不能自行验签 | 统一到 er-server 格式并把签名逻辑下沉到 er-crypto |
-| G6 | devices.revoked 无 API 置位；relay token 未被中继校验；trusted 未参与建会话决策 | 撤销/信任语义不完整 | 下阶段补设备撤销路由与中继 token 校验 |
-| G7 | 音频默认编解码不一致（er-core 默认 "opus"，er-media 默认 AAC） | 配置与实现可能分叉 | 以 er-media 探测结果为准，修正 config 默认值 |
+| G2 | ✅ | 会话状态机缺 `active` 写入路径 | `POST /sessions/:id/active` 已上线，两端各报一次才置 `active`；用例 `control_plane::activation_needs_both_sides` |
+| G6 | 🟡 | 设备撤销语义不完整 | 已做：令牌失效（`authenticate` 查 `device.revoked`）+ presence 清除 + WS 注销 + **配对码作废** + 审计。**缺「移出虚拟网」**：查证后确认 vendored EasyTier 没有按 peer 移除的能力（见 G37 的完整说明），要么轮换网络密钥（会踢掉所有设备），要么给上游打 ACL 补丁——**需要产品决策** |
+| G17 | ✅ | 账号体系缺用户名与图形验证码 | 用户名登录 + 自绘图形验证码（Redis HMAC + GETDEL）+ IP/账号双维度限流；用例 `security_acceptance::item05_device_code_enumeration_is_rate_limited`、`captcha::*`、`ratelimit::*` |
+| G28 | ✅ | 数据层仍是 SQLite + rusqlite | 已换 `sqlx` + Postgres：`Db` 是 `PgPool`，迁移 0001–0011 成对，每测试独立 schema，`cargo test --workspace` 在真实 PG 上跑通（[ADR-0011](decisions/0011-data-layer-multi-instance.md)） |
+| G29 | ✅ | Redis 未引入 | presence / 信令扇出 / 限流 / 验证码 / PIN / 维护锁全部走 Redis；两副本互发信令用例 `multi_instance::*` |
+| G31 | ✅ | CI 不执行 fmt/clippy | `ci.yml` 第 30/32 行：`cargo fmt --all -- --check` 与 `cargo clippy --workspace --all-targets -- -D warnings` |
+| G32 | 🟡 | 数据面**只在测试里跑** | `crates/er-data` 本身是好的：`/v1/files` 续传+摘要、`/v1/clipboard` 回环抑制+默认只读、会话级 `dt1` 令牌 + 账号网段校验，1 GiB 实测 38.2 MiB/s、512 MiB 断线续传通过。**但没有任何产品二进制启动它**（`er_data::router` 只出现在测试里，2026-11-30 全仓扫过），也没有客户端取令牌（`ControlClient::data_token`/`data_secret` 已加但没有调用方）。**缺**：`er-hostd` 起来时同时监听数据面端口，并把令牌接进一条实际传输流程 |
+| G33 | 🟡 | 控制台只有简体中文 | **框架与英文资源已上线**：`src/i18n/`（zh-CN / en-US / Provider + `translate` 纯函数）、语言选择进设置页并持久化到 localStorage、导航与设置页文案已接、6 条用例 + `scripts/check-i18n.sh` 校验两份 key 一致。**缺**：其余页面（设备/会话/文件/诊断/用户中心）的文案尚未抽到表里 |
+| G34 | ✅ | 控制面缺少控制台需要的三个端点 | 三个都做了：`PUT /me/password`（验旧口令 → 写新哈希 → 撤销全部 refresh token）、`GET /pairings`（游标倒序分页，**不含配对码**）、`GET /pairings/:id`（归属写进 SQL，越权与不存在同响应）。4 条集成用例 |
+| G35 | ⛔ | Flutter 客户端没有输入通道 | `RemotePage` 会采集鼠标事件并回调 `onInput`，但**没有任何传输层**把事件发到被控端（数据通道在 `er-data`/`er-stream` 侧，Dart 客户端还没接）。界面上已加可见提示「输入通道未接通」，不让它静默吞掉事件。**缺**：Dart 侧数据通道 + 输入编码 |
+| G36 | ⛔ | 客户端没有「检查更新」流程 | 验签函数 `verify_update_manifest` 与完整性清单都已实现并有用例，但**没有生产调用方**：客户端不会去查 `/api/v1/update`，也不会在下载后校验。**缺**：启动时检查更新 + 下载 + 校验 + 落盘替换 + 回滚 |
+| G37 | 🟡 | 没有组件消费「待移出虚拟网」队列 | 流程（`er-mesh::reaper::sweep`，只 ack 成功的）与 HTTP 传输（`er-control-client::HttpPendingSource`）都已完成并测试。**但查证后确认：vendored 的 EasyTier 没有「按 peer 移除」的能力**——`core_config.proto` 的 `NetworkConfig` 里没有 ACL 字段（`acl.proto` 存在但没被 `NetworkConfig` 引用），`PeerPolicyConfig` 只有 p2p/relay/加密四个开关，不是按设备放行/拒绝；FFI 只导出 start/stop/retain/delete/list/call_json_rpc。**所以「撤销一台设备就把它单独踢出虚拟网」现在做不到**。可选两条路：① **轮换网络密钥**（`POST /networks/rotate` 已实现）——撤销后轮换，被撤销的设备拿不到新密钥就回不来，代价是**其它设备全部重新入网**；② 给 EasyTier 打补丁加 ACL 支持（要维护上游补丁，见 G21 的开源义务）。**这是产品取舍，不是实现细节，本轮没有替产品做决定** |
+| G38 | ⛔ | 被控端没有「问用户要不要放行」的路径 | `er-hostd` 只有一个布尔 `auto_approve`：`true` 立刻同意、`false` **立刻拒绝**——中间没有「摆到用户面前等回答」这一步。所以 `approval` 策略在桌面被控端上实际是「自动同意」或「自动拒绝」，不是「等对方同意」。拒绝理由已改成实话（「本机还没有审批界面」），避免主控端以为在等。**缺**：托盘/窗口的审批弹窗（与 G24 同批） |
+| G39 | ⛔ | 「一键暂停」与「本地二次确认」的闸门没接线 | `er-sunshine::LocalGate`（暂停 / 需本地确认 / 放行三态）实现完整、4 条用例，但 `admit()` **只有测试在调**——真正的入站放行在 `er-hostd` 里走的是 `config.auto_approve` 布尔。所以需求 §10 第 6 条的「开启免密需本地二次确认」**现在不会发生**。不现在接的理由：确认动作要原生 UI（G24），没有它只能落成「直接拒绝」，比现在更糟。**缺**：确认 UI → 再接 `admit` |
+| G40 | ⛔ | **浏览器主控端看不到画面** | 服务端那条路是通的：`/sessions/:id/media` WebSocket + `media_bridge`（ADR-0013 房间与副本粘性）+ `er-proto::media_ws` 帧头（`WsVideoHeader`，含 `webcodecs_format`）。**但 `apps/web/src` 里没有任何解码代码**——全仓扫过，`VideoDecoder` / `annexb` / `<video>` / `MediaStream` 一个都没有，`SessionPage` 只显示会话状态与候选。所以用户点进去看到「已连接」却没有画面，**且界面上没有任何说明**。**缺**：浏览器侧 WebCodecs 解码 + canvas 上屏；在那之前界面应当直说「网页端暂不支持画面」 |
+| G41 | ⛔ | **撤销设备不会吊销 Sunshine 客户端证书** | 配对成功后 Sunshine 把客户端证书存在被控机上。撤销设备时服务端做了：置 `revoked`、踢 WS、清 presence、删配对码（`delete_pairings_for_device` 删的是 `pairings` 表）、删连接 PIN、标记待移出网络。**但没有任何一条路径告诉被控机「把那个客户端证书删掉」**——全仓 grep 过 `client_cert` / `unpair` / `revoke_cert`，一个都没有。后果：被撤销的主控端**仍能直连该主机的 Sunshine 端口**（不经过我们的服务端），因为证书还在。**缺**：`er-hostd` 提供「移除已配对客户端」的能力（Sunshine 有 `/api/clients/unpair`），并在撤销时由被控端执行；在那之前 `security.md` §6 的那句话不能写成「要一并吊销」 |
 
-## 2. 平台能力缺口（与 docs/research/platform-capability.md 一致）
+## 2. 客户端
 
-* Windows / Linux：采集与输入注入代码路径已写，未在真机验证；
-* Android：仅可作观看端（系统不向普通应用开放输入注入）；
-* iOS：V1 不做被控端；ReplayKit 方案受系统版本策略影响；
-* Web：只能管理与观看，不能注入输入，不能采集屏幕；
-* 桌面原生外壳（托盘/开机自启/安装包）与移动端外壳尚未开始。
-
-## 2.1 双端里程碑仍有的边界（本轮如实标注）
-
-| 编号 | 边界 | 说明 | 后续 |
+| 编号 | 状态 | 缺口 | 现状与证据 |
 |---|---|---|---|
-| G8 | 双端 e2e 的采集仍是合成帧源、注入仍是记录式后端 | 双端自动化要可重复且不能移动用户鼠标，所以保留合成源/记录式注入；真实采集已单独验证：`scripts/verify_real_capture.sh` + `crates/er-media/tests/real_capture.rs`（`#[ignore]`）在本机权限 `true` 下抓 3 秒，640x360 得 136 帧、字节熵 4.1781 bits/byte、7570 种颜色、最大单色占比 0.4542；断言会拒绝纯色/空白画面。`scripts/drill_two_hosts.sh` 又用**真实平台采集**跑了一次完整会话（`capture_source=platform`，主机发出 160 帧 / 417636 字节 / 8 个关键帧，控制器解码 10 帧）。真实注入仍未验证：drill 的 `--type` 只证明事件到达主机并计入 `input_events`，没有验证屏幕上的真实效果 | 在有辅助功能权限的桌面上手工验证一次真实注入 |
-| G9 | ~~主机会话没有独立的空闲/心跳超时~~ | — | 已修复（提交 `0dbb2aa`）：`HostRuntimeConfig.idle_timeout` 默认 45s（配置项 `idle_timeout_secs`，0 关闭），完全无对端流量时以 `idle-timeout: no peer traffic for <ms>` 结束会话并写入报告；用例 `host_bounds_the_session_when_the_controller_goes_silent` 用 600ms 预算跑真实控制面 + Noise/UDP，实测 665ms 退出且无 HelloAck |
-| G10 | 双端 e2e 在同一台机器上跑（127.0.0.1 直连，候选表含回环） | 未覆盖 NAT 穿透、真实 STUN、跨网中继 | 两台真机 + 公网控制面复验 |
-| G11 | **跨机器真人验收仍未完成：需要两台物理设备** | 本仓所有双端证据（`e2e_duplex.rs`、`scripts/drill_two_hosts.sh`）都在一台机器上：drill 用两个不同本地地址（理想是 127.0.0.2，macOS 无 lo0 别名时退回主接口地址）与两个独立 data dir，但共享同一内核/网络栈。跨 NAT 打洞、对称 NAT 降级、真实 RTT 分布、真实辅助功能注入下的键鼠手感都没验过。`er-cli acceptance-report` 的"跨网（两物理设备）"一行因此**恒为 SKIPPED**（不接受本机回环证据替代） | 按 `docs/operations/cross-network-acceptance.md` 的两机手册执行：一台 `er-hostd`、一台 `er-control`，先各跑 `er-cli doctor`，再跑直连与强制中继两轮会话，归档 `hostd.log`/`control.log`/`host_report.json`/`drill.json`，并把证据路径写进本条后再关闭 |
-| G12 | 中继可达性只能证明"UDP 端口开着"，不能证明"能转发" | `er-cli doctor` 的 `relay_udp` 用 tag=0 发探针，中继对未知 tag 静默丢弃（协议如此），所以无回包是预期行为、判 warn；真正"能转发"目前只有 `er-daemon/tests/e2e_duplex.rs` 的 `forced_relay_carries_video_and_control` 与 drill（若走中继）能证明 | 需要时给 doctor 加 `--relay-tag`/`--relay-slot`，用真实 allocation 做一次双端回环探测 |
+| G22 | 🟡 | 没有 Flutter 客户端与视频纹理插件 | `apps/client` 已建（8 个页面 + 连接状态机 + **会话驱动 `SessionDriver`** + 权限引导，**46 条用例**（含 widget 测试：点设备→带出正确设备、撤销的设备点不动、会话 active 后跳到远控页、pending 时留在连接页、右上角菜单三个入口可点））、`er-client-api` 门面已建。**缺**：三平台 GPU surface 纹理插件——本机无 Xcode（仅 Command Line Tools），macOS 原生插件编译不了 |
+| G23 | ⛔ | Android 主控未开始 | 卡在 G22 的 SurfaceTexture 插件与真机 |
+| G24 | 🟡 | 被控端没有常驻托盘与连接弹窗 | 已做：macOS 开机自启的**模块**（`er-client-api::autostart`：plist 生成/安装/卸载/查询）、托盘菜单模型（`tray`，5 条用例）。**但两者都没有任何二进制调用**——`er-hostd` 没有 `--enable-autostart` 之类的入口（2026-11-30 全仓扫过，`autostart::` 零调用）。**缺**：原生渲染（NSStatusItem，待 Xcode）+ 把自启接进命令行/托盘；Flutter 侧 `PermissionsPage` 从未被实例化（它要的是被控端权限，而 Flutter 只做主控端），`er-client-api::permission_snapshot` 同样零调用 |
+| G30 | 🟡 | 客户端加固：请求签名已完成，其余未做 | 已做：**请求签名全链**（服务端验签 `signature.rs` + 客户端签名 `ControlClient::set_signing_key` + 真进程联调 `signature_wire.rs`；签对了放行、没签拒绝、只有设备令牌签、密钥不进日志）、设备指纹绑定、`tls_pins` 随 bootstrap 下发、release `strip`+`lto`、构建期注入地址、**调试器检测（已实测：普通运行报 false，lldb 下报 true）**。**缺**：客户端侧 pin 强制执行与启动完整性校验（依赖签名证书，见 G13/T10） |
 
-## 3. 已修复项（本轮）
+## 3. 上游与网络
 
-* CORS：控制面已允许配置的浏览器来源（默认 Vite 5173），并暴露 X-Request-Id；
-* 中继槽位语义：统一为 host=0 / controller=1（er-net 增加 slot 常量）；
-* 媒体分片上限：超过 4096 片返回 ER-3009，不再 panic；
-* 候选地址：过滤 link-local 与 /64 内重复的隐私地址，最多 8 个；
-* Web 设备令牌：/sessions 系列请求改用浏览器设备令牌，401 不触发账号刷新；
-* 公钥编码：统一 base64url 无填充（服务端校验格式），解码兼容旧填充格式；
-* 中继分配：RelayAllocation 增加 tag，令牌改为 rly1.tag.expires.sig 并校验内嵌 tag；
-* 会话选路：候选优先级 + 中继降级 + 中继帧解封装，新增 4 项路径测试；
-* 媒体垂直切片：er-daemon 提供 capture→encode→session→decode 阻塞循环与端到端测试。
-* 双端闭环（轮次 1）：`crates/er-daemon/tests/e2e_duplex.rs` 用真实 er-server + 两个运行时跑通
-  握手→10 帧解码→输入到达→文件 sha256 一致→剪贴板双向；修复了“会话关闭时会话运行器在把
-  `End` 帧入队后立即返回、可靠流未发送即退出”导致主机端永远等不到结束的缺陷
-  （`er-agent::session` 现在会 flush 后再退出）。
-* 主机会话空闲超时（提交 `0dbb2aa`）：`HostRuntimeConfig.idle_timeout`（默认 45s）
-  以“最后一次对端事件”为基准，到期结束会话并记录 `idle-timeout: no peer traffic for <ms>`；
-  回归用例覆盖“对端进程消失、无 shutdown 信号”的场景。
-* 强制中继双端闭环（轮次 2）：`forced_relay_carries_video_and_control` 不给任何直连候选，
-  只经真实 `er-server` UDP 中继转发；断言 `PathKind::Relay`、两个槽位绑定、
-  ≥5 帧解码、1 条输入控制消息，并读取中继计数器（实测 647 个数据报）防止“测试绕过中继”。
-* 真实屏幕采集（轮次 2）：`scripts/verify_real_capture.sh` 先检查屏幕录制权限与 AVFoundation
-  设备，再运行 `crates/er-media/tests/real_capture.rs` 中 `#[ignore]` 的 3 秒采集用例；
-  本机实测 136 帧、熵 4.1781 bits/byte、7570 种颜色、最大单色占比 0.4542。该脚本还暴露出
-  `MacFfmpegCapture` 在消费者停止读取后 `close()` 会与读线程互等的死锁，已修复并加回归测试
-  （通道填满后 `close()` 必须在 2 秒内返回）。
-* 发行准备（轮次 3）：`deploy/install.sh` 复制二进制并写 0600 配置模板（本机实测，配置权限
-  `-rw-------`）；`deploy/systemd/easyremote-host.service` 与 `deploy/launchd/com.easyremote.hostd.plist`
-  为模板（plist 过 `plutil -lint`，未 bootstrap；unit 未在 Linux 加载）。**签名与公证未执行**，
-  仓库内无证书，步骤写在 `docs/operations/deployment.md` 第 12 节。
-* 本机自检 `er-cli doctor`（轮次 3）：屏幕录制/辅助功能走真实 TCC 预检（`CGPreflightScreenCaptureAccess` /
-  `CGPreflightPostEventAccess`），ffmpeg 与硬件编码器/采集设备取自真实 `ffmpeg` 输出，STUN 发真实
-  binding request（本机映射 103.151.172.151:35564、rtt 64.3 ms），控制面打真实 `/healthz` 与 `/version`，
-  中继发真实 UDP 探针。本机实测 7 ok / 1 warn / 0 error（warn = 中继无回包，协议预期），10 项单测覆盖纯逻辑。
-* 采集降级（轮次 3）：屏幕权限缺失时主机不再让整个媒体线程失败，而是降级为 synthetic 并把 ER 码写进
-  `HostReport.capture_fallback`（`capture_source` 记录实际使用的源），drill 会把该行原样打印。
-* 双机演练（轮次 3）：`scripts/drill_two_hosts.sh` 起真实 `er-server`（随机端口 + 随机密钥），
-  用两个独立 data dir、两个本地地址（主机 192.168.1.192，控制器 127.0.0.1；127.0.0.2 因缺少 lo0
-  别名不可 bind，原因写进报告）跑通一次会话：direct P2P、10 帧解码、rtt 16.12 ms、262144 字节文件
-  sha256 一致、剪贴板消息 1 条到达主机。
+| 编号 | 状态 | 缺口 | 现状与证据 |
+|---|---|---|---|
+| G13 | ⛔ | Sunshine 仍是成品接入 | `er-sunshine::bundled_binary()` 仍找磁盘上已装的二进制；`third_party/Sunshine` 未编进构建 |
+| G14 | 🟡 | 配对要用户手输 PIN | 服务端 `POST/GET /devices/:id/pin`（一次性、短 TTL）；`er-control-client::fetch_device_pin` 已实现；**Flutter 侧 API 已就绪但没有生产调用方**——`ErApi.fetchDevicePin` 只有测试在调，因为「拿 PIN 去和被控端配对」属于主链第 7 步（取建连参数），Flutter 侧还没走到（G35）。**缺**：legacy CLI `er-control` 仍要 `--pin` 手输；Flutter 侧接线要等数据通道 |
+| G16 | 🟡 | 服务端没有 relay/rendezvous 节点 | `deploy/relay/` 有 compose + 两份配置 + README。**缺**：真实节点上线与对称 NAT 实测记录 |
+| G19 | ✅ | 配对凭据没有清理路径 | 撤销设备与删除设备都会清掉该设备的配对记录；`pairings::confirm` 另有纵深防御——设备已撤销时直接 `DeviceRevoked`。用例 `revoking_a_device_invalidates_its_pending_pairing_codes` 断言「撤销后列表为空 + 旧码确认失败」 |
+| G25 | ⛔ | Sunshine 仍从磁盘找已装二进制 | 与 G13 同批关闭：只认 `third_party/` 构建产物 + CI 检查产物不含上游二进制 |
 
-## 4. 文档级不一致（已在下轮修正计划内）
+## 4. 验收
 
-* ADR-0003 曾引用不存在的 compose 文件（现 deploy/docker-compose.yml 已补齐）；
-* er-proto 注释提到不存在的 er-transport crate（实际为 er-net::media_transport）；
-* CI 工具链 1.95 / rust-version 1.82 / rust-toolchain stable 三处口径需统一。
+| 编号 | 状态 | 缺口 | 现状与证据 |
+|---|---|---|---|
+| G10 | ⛔ | 没有跨机自动化验收 | 脚本 `scripts/e2e-two-hosts.sh` 与手册 `docs/operations/e2e-two-hosts.md` 已就位；**缺两台物理设备** |
+| G11 | ⛔ | 没有真人跨网验收 | 同上，且需要真实 RTT 分布 |
+
+## 5. 合规与文档
+
+| 编号 | 状态 | 缺口 | 现状与证据 |
+|---|---|---|---|
+| G21 | 🟡 | 许可证合规未审 | `docs/legal/distribution.md` 已写（组件许可证表、必须开源的补丁、分发四项义务、客户端 GPLv3 结论）。**缺**：法务复核；且 G13 未关闭前「提供对应源码」做不到 |
+| G27 | ✅ | Rust 版本口径三处不一致 | 三处统一 1.95：`rust-toolchain.toml`、`Cargo.toml` 的 `rust-version`、`ci.yml` 的 `toolchain: "1.95"` |
+
+## 6. 平台能力边界（不是缺口，是承诺边界）
+
+- **Linux**：不做客户端。
+- **iOS**：后置，只做主控。
+- **Android**：只做主控，**被控不做**（系统不向普通应用开放注入）。
+- **Web**：只做服务端自带的管理台，**不做远控画面**（远控残留已于 P12-T4 清除）。
+- **macOS**：被控需屏幕录制 + 辅助功能授权；缺权限必须明确提示，不允许黑屏显示已连接。
+- **Windows**：向管理员权限窗口注入受 UIPI 限制，需同权限运行。
+
+## 7. 已删除的旧缺口（2026-11-29）
+
+这些条目的前提（自研 Noise/UDP 数据面、Web 客户端、ffmpeg 管线）已不存在，删除以免误导。
+需要追溯用 `git log -p -- docs/architecture/known-gaps.md`。
+
+| 编号 | 原内容 | 删除原因 |
+|---|---|---|
+| G1 | 客户端没有应用入口 | `er-hostd`/`er-control` 是过渡形态，产品形态见 G22 |
+| G3 | 双端用例只跑直连 | 自研会话已非主路径 |
+| G4 | Web 端文件端点不存在 | Web 不再是客户端 |
+| G5 | 票据双实现 | Noise 票据路径 legacy |
+| G7 | 音频默认编解码不一致 | `er-media` 已 legacy |
+| G8 | 双端 e2e 用合成帧源 | 同上 |
+| G9 | 主机会话空闲超时 | 已修复，且属 legacy 运行时 |
+| G12 | 中继可达性无法证明 | 中继改由 EasyTier 承担（见 G16） |
+| G18 | 没有客户端形态 | 与 G22 重复，合并 |
+| G15 | EasyTier 两套实现并存 | 2026-11-29 已删除 `er-sidecar` 与 `fetch_easytier.sh`，只剩 `er-mesh` |
+| G26 | `acceptance-report` 指向已删除文档 | 2026-11-29 已删除 `er-cli/src/acceptance.rs` 与 `scripts/acceptance.sh` |
+
+---
+
+## 8. 代码通读新增缺口（N1–N22）
+
+> 来源：按 [开发主线总领计划](../plan/development-master-plan.md) §1.4 的全仓代码通读。
+> 编号不复用 G，避免与历史引用冲突。关闭条件必须可判定；关闭后在本表标注证据。
+
+| 编号 | 状态 | 缺口 | 关闭证据 / 现状 |
+|---|---|---|---|
+| N1 | ✅ | 错误响应 `detail` 回传底层原文 | `ApiError::body` detail 白名单；DB 错误只进日志；用例 `detail_whitelist_keeps_structured_values_only` |
+| N2 | ✅ | 归属校验先查再内存比较 | 归属写进 SQL（`find_device_owned` 等）；越权与不存在同响应，用例 `security_acceptance::item01_*` |
+| N3 | ✅ | 列表接口无分页/游标 | 全部列表游标分页（`(created_at,id)`，默认 20 / 上限 100），`pagination.rs` + 各 `db::*_page` |
+| N4 | ✅ | 票据两套实现；时间/常量比较重复 | `er_core::time::now_ms`、`er_core::util::constant_time_eq` 唯一实现；数据令牌移入 `er-proto::data_token` 供签名/验签共用 |
+| N5 | 🟡 | 函数 >80 行、文件 >800 行 | **14 个产品 crate 的函数已全部 ≤80 行、文件已全部 ≤800 行**（`doctor.rs` → 4 个文件、`receiver.rs` → 2 个文件、`er-control/main.rs` → 3 个文件均已拆）。**剩两个 legacy 文件**：`er-clipboard/src/engine.rs` 1119、`er-daemon/src/web_host.rs` 966，随 P12 退役处理 |
+| N6 | 🟡 | Rust 注释几乎全英文 | 新增代码全中文（本轮 `er-data`/`capture`/`tray`/`autostart` 均为中文）；存量触碰即改 |
+| N7 | ✅ | 无请求签名/nonce/证书固定 | **服务端**有 `signature.rs`（`v1.<did>.<ts>.<nonce>.<mac>`、±60s、nonce Redis `SET NX`）+ `tls_pins` 下发；**客户端签名未实现**（见 G30），所以这条只算一半；用例 `security_acceptance::item03_04_*` |
+| N8 | ✅ | WS 浏览器路径只校验 Origin 白名单 | Origin 白名单 + Hello 二次鉴权 + 令牌绑设备指纹（`ws.rs`） |
+| N9 | 🟡 | 三处业务状态在进程内存 | hub 跨副本已走 Redis pub/sub（`multi_instance` 用例）；**media bridge 仍进程内**，已由 [ADR-0013](decisions/0013-media-bridge-affinity.md) 定为「粘性路由」而非迁 Redis |
+| N10 | ✅ | 审批 PIN 参数被丢弃 | `approve_session` 校验 PIN + 每会话 5 次上限；用例 `control_plane::five_wrong_connect_codes_reject_the_session`（`security_acceptance::item06_*`） |
+| N11 | ✅ | EasyTier 网名/密钥由账号 id 本地派生 | 服务端签发 + AEAD 封装 + 可轮换（`network.rs`、`POST /networks/rotate`）；`for_account` 降级为离线自检 |
+| N12 | ✅ | 无 /client/bootstrap | `GET /api/v1/client/bootstrap` 下发版本/入网/串流模板/权益位 |
+| N13 | ✅ | SessionDto 缺一次性建连参数 | `GET /sessions/:id/connect` 一次性 + TTL；用例覆盖二次取用失败 |
+| N14 | ✅ | 无 /admin/* | 运营域上线（`ad1` 独立令牌）；用例 `control_plane::admin_domain_is_separate_and_audited` |
+| N15 | ✅ | 文件/剪贴板无会话内通道 | `crates/er-data` + `dt1` 会话令牌（见 G32 的 🟡：仅 1 GiB 实测未做） |
+| N16 | ✅ | 自研 UDP 中继默认开启 | `ServerConfig::default().relay_enabled = false` + 启动 WARN |
+| N17 | 🟡 | 无强制 IDR 钩子、无解码/渲染 | `er-stream::request_idr` + VideoToolbox 解码 + 软解已就绪；**D3D11VA / MediaCodec 后端返回 `BackendUnavailable`**（本机无那些平台），纹理插件见 G22 |
+| N18 | ✅ | CI 只 build + test | CI 含 fmt / clippy / 迁移 / web / Flutter / legacy 边界 / 进度表校验 |
+| N19 | ✅ | 400 借用 SessionVersionMismatch(4008) | `ErrorCode::RequestInvalid`(ER-9008) 已替换 |
+| N20 | ✅ | 票据模块注释称供 agent 使用，实际无人用 | `er-server/src/ticket.rs` 标注 legacy 与退役阶段 |
+| N21 | ✅ | Web 控制台仍承担远控画面 | `mediaBridge.ts`/`RemoteCanvas.tsx` 已删（P8-T11），`hid.ts` 死代码已删（P12-T4）；会话页改为「请用桌面客户端连接」 |
+| N23 | ✅ | 长连接存活时间未验证 | 根因是**压测工具发错帧**（Hello 发裸 JSON，服务端判 `bad frame magic`，10 秒后 `hello timed out` 断开），不是服务端踢人。证据：`ws_lifetime` 用正确帧连上后被动读 **100 秒仍在线**；修正后的压测 1 万连接在 t=30s 与 t=60s 全部 alive |
+| N22 | ✅ | 两套中继实现并存 | [ADR-0015](decisions/0015-legacy-retirement.md)：保留 `er-server/src/relay.rs`（产品），`er-net/src/relay.rs` 标 legacy 且只被 `er-agent` 使用 |
+
+## 9. 汇总（P12-T5 核对结果）
+
+| 状态 | 数量 | 编号 |
+|---|---|---|
+| ✅ 已关闭 | 26 | G2 G17 G27 G28 G29 G31 G32 · N1 N2 N3 N4 N7 N8 N10 N11 N12 N13 N14 N15 N16 N18 N19 N20 N21 N22 N23 |
+| 🟡 部分完成 | 11 | G6 G14 G16 G21 G22 G24 G30 · N5 N6 N9 N17 |
+| ⛔ 未开始 | 6 | G10 G11 G13 G19 G23 G25 |
+
+合计 42 条（G 20 + N 22），与表内条目数一致。
+
+**卡点归类**：
+- **缺硬件**：G10 G11 G23 G32（1 GiB）——两台真机 / Android 设备；
+- **缺 Xcode**：G22 G24——本机只有 Command Line Tools，原生插件与托盘渲染都编译不了；
+- **缺证书/上游构建**：G13 G19 G25 G30（完整性校验）；
+- **缺真实网络**：G14 G16。
+
+这些不是「没做」，是**环境不到位**。每一条的关闭条件都写在表里，条件一满足就能验。

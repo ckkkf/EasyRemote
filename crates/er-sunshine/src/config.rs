@@ -8,7 +8,12 @@ use std::time::Duration;
 ///
 /// Verified against Sunshine 2026.914 on macOS: with `port = 57989` it listens on
 /// 57984 (HTTPS control), 57989 (HTTP), 57990 (web UI) and 58010 (RTSP).
-pub const PORT_BLOCK: PortBlock = PortBlock { https_offset: -5, http_offset: 0, web_ui_offset: 1, rtsp_offset: 21 };
+pub const PORT_BLOCK: PortBlock = PortBlock {
+    https_offset: -5,
+    http_offset: 0,
+    web_ui_offset: 1,
+    rtsp_offset: 21,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PortBlock {
@@ -35,8 +40,15 @@ impl PortBlock {
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum SunshineError {
-    #[error("sunshine binary not found; looked in {0:?}")]
+    #[error(
+        "bundled sunshine binary not found; looked in {0:?}. Build it with scripts/build_sunshine.sh \
+         (third_party/Sunshine) and reinstall — EasyRemote does not use a system-wide Sunshine"
+    )]
     BinaryNotFound(Vec<String>),
+    #[error("sunshine port {0} is already in use")]
+    PortConflict(u16),
+    #[error("sunshine failed to stay up after {0} restart attempts")]
+    RestartExhausted(u32),
     #[error("sunshine failed to start: {0}")]
     SpawnFailed(String),
     #[error("sunshine did not answer on its web UI within {0:?}")]
@@ -73,6 +85,9 @@ pub struct SunshineConfig {
     pub address: String,
     /// How long to wait for the web UI to answer.
     pub startup_timeout_ms: u64,
+    /// 配对 PIN（P6-T4）：有值时启动时通过 stdin 喂给 Sunshine（配置里加 `flags = 0`
+    /// 开启 PIN_STDIN），PIN 由我方生成并已在服务端登记。
+    pub pin: Option<String>,
     /// Extra `key = value` lines appended verbatim.
     pub extra: Vec<String>,
 }
@@ -89,6 +104,7 @@ impl Default for SunshineConfig {
             encoder: String::new(),
             address: "127.0.0.1".to_string(),
             startup_timeout_ms: 20_000,
+            pin: None,
             extra: Vec::new(),
         }
     }
@@ -110,12 +126,18 @@ impl SunshineConfig {
 
     /// Web UI URL, which is also the pairing API root.
     pub fn web_url(&self) -> String {
-        format!("https://{}:{}/", self.address, PORT_BLOCK.web_ui(self.base_port))
+        format!(
+            "https://{}:{}/",
+            self.address,
+            PORT_BLOCK.web_ui(self.base_port)
+        )
     }
 
     pub fn validate(&self) -> Result<(), SunshineError> {
         if self.username.trim().is_empty() {
-            return Err(SunshineError::InvalidConfig("username must not be empty".into()));
+            return Err(SunshineError::InvalidConfig(
+                "username must not be empty".into(),
+            ));
         }
         if self.password.len() < 8 {
             return Err(SunshineError::InvalidConfig(
@@ -150,10 +172,16 @@ impl SunshineConfig {
             format!("password = {}", self.password),
             "min_log_level = info".to_string(),
             "upnp = off".to_string(),
-            "origin_web_ui_allowed = wan".to_string(),
+            // P6-T3：Web UI 只允许 loopback 访问。写 wan 等于把管理界面挂到公网，
+            // 上游默认值不是这个，是我们早期图省事写错的。
+            "origin_web_ui_allowed = pc".to_string(),
         ];
         if !self.encoder.is_empty() {
             lines.push(format!("encoder = {}", self.encoder));
+        }
+        // P6-T4：PIN 由我方生成并通过 stdin 喂给 Sunshine（feature flag '0' = PIN_STDIN）。
+        if self.pin.is_some() {
+            lines.push("flags = 0".to_string());
         }
         lines.extend(self.extra.iter().cloned());
         lines.join("\n") + "\n"
@@ -184,7 +212,10 @@ impl SunshineConfig {
                 "exit-timeout": "0"
             }]
         });
-        std::fs::write(&path, serde_json::to_string_pretty(&apps).unwrap())
+        let rendered = serde_json::to_string_pretty(&apps).map_err(|e| {
+            SunshineError::InvalidConfig(format!("cannot serialise apps.json: {e}"))
+        })?;
+        std::fs::write(&path, rendered)
             .map_err(|e| SunshineError::InvalidConfig(format!("cannot write apps.json: {e}")))?;
         Ok(path)
     }
@@ -217,62 +248,45 @@ pub fn binary_names() -> &'static [&'static str] {
     }
 }
 
-/// Where we look for the Sunshine binary, in order.
-pub fn search_paths(explicit: Option<&Path>) -> Vec<String> {
-    let mut out = Vec::new();
-    if let Some(path) = explicit {
-        out.push(path.display().to_string());
-    }
-    if let Ok(value) = std::env::var("EASYREMOTE_SUNSHINE") {
-        if !value.trim().is_empty() {
-            out.push(value);
-        }
-    }
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            for name in binary_names() {
-                out.push(dir.join(name).display().to_string());
-                out.push(dir.join("sunshine").join(name).display().to_string());
-                out.push(dir.join("..").join("Resources").join("bin").join(name).display().to_string());
-            }
-        }
-    }
-    // Our own build first: build/sunshine/Sunshine.app from scripts/build_sunshine.sh
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            for up in ["..", "../..", "../../.."] {
-                out.push(
-                    dir.join(up)
-                        .join("build/sunshine/Sunshine.app/Contents/MacOS/Sunshine")
-                        .display()
-                        .to_string(),
-                );
-            }
-        }
-    }
-    for dir in ["/usr/local/bin", "/opt/homebrew/bin", "/opt/sunshine"] {
-        for name in binary_names() {
-            out.push(Path::new(dir).join(name).display().to_string());
-        }
-    }
-    // Bundled macOS app layout.
-    for name in binary_names() {
-        out.push(format!("/Applications/Sunshine.app/Contents/MacOS/{name}"));
-    }
-    out
-}
+/// 构建产物目录（相对仓库根）：`scripts/build_sunshine.sh` 把二进制放这里。
+pub const BUNDLED_DIR: &str = "build/sunshine";
 
-/// Find an executable Sunshine binary.
-pub fn locate_binary(explicit: Option<&Path>) -> Result<PathBuf, SunshineError> {
-    // An explicit path is authoritative: silently falling back to a different
-    // Sunshine (for example one the user installed) would run the wrong build.
+/// 定位**我们自己构建**的 Sunshine（P6-T2）。
+///
+/// 只认构建产物：`build/sunshine/` 或 macOS 的 `Sunshine.app/Contents/MacOS/`。
+/// 不再搜索 `/usr/local/bin`、`/opt/homebrew/bin` 之类的系统路径——用系统里的
+/// Sunshine 意味着版本、补丁、配置全都不受控（G25）。
+pub fn bundled_binary(explicit: Option<&Path>) -> Result<PathBuf, SunshineError> {
     if let Some(path) = explicit {
         if is_executable(path) {
             return Ok(path.to_path_buf());
         }
-        return Err(SunshineError::BinaryNotFound(vec![path.display().to_string()]));
+        return Err(SunshineError::BinaryNotFound(vec![path
+            .display()
+            .to_string()]));
     }
-    let candidates = search_paths(explicit);
+    let mut candidates = Vec::new();
+    if let Ok(overridden) = std::env::var("ER_SUNSHINE_BUNDLE") {
+        candidates.push(overridden);
+    }
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(|p| p.parent())
+        .map(|p| p.to_path_buf())
+        .unwrap_or_default();
+    let bundle = root.join(BUNDLED_DIR);
+    for name in binary_names() {
+        candidates.push(bundle.join(name).display().to_string());
+    }
+    for name in binary_names() {
+        candidates.push(
+            bundle
+                .join("Sunshine.app/Contents/MacOS")
+                .join(name)
+                .display()
+                .to_string(),
+        );
+    }
     for candidate in &candidates {
         let path = PathBuf::from(candidate);
         if is_executable(&path) {
@@ -310,6 +324,26 @@ mod tests {
             work_dir: std::env::temp_dir().join("er-sunshine-test"),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn web_ui_is_loopback_only_and_pin_enables_stdin() {
+        let mut cfg = config();
+        cfg.pin = Some("1234".to_string());
+        let rendered = cfg.render();
+        assert!(
+            rendered.contains("origin_web_ui_allowed = pc"),
+            "{rendered}"
+        );
+        assert!(!rendered.contains("origin_web_ui_allowed = wan"));
+        assert!(rendered.contains("upnp = off"));
+        assert!(
+            rendered.contains("flags = 0"),
+            "PIN_STDIN flag missing: {rendered}"
+        );
+
+        cfg.pin = None;
+        assert!(!cfg.render().contains("flags = 0"));
     }
 
     #[test]
@@ -393,7 +427,7 @@ mod tests {
 
     #[test]
     fn missing_binary_is_typed() {
-        let err = locate_binary(Some(Path::new("/nope/sunshine"))).unwrap_err();
+        let err = bundled_binary(Some(Path::new("/nope/sunshine"))).unwrap_err();
         assert!(matches!(err, SunshineError::BinaryNotFound(_)));
     }
 
@@ -412,7 +446,7 @@ mod tests {
         file.write_all(b"#!/bin/sh\nexit 0\n").unwrap();
         drop(file);
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-        assert_eq!(locate_binary(Some(&path)).unwrap(), path);
+        assert_eq!(bundled_binary(Some(&path)).unwrap(), path);
         std::fs::remove_dir_all(&dir).ok();
     }
 }

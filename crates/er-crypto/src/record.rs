@@ -82,7 +82,11 @@ pub struct RecordSender {
 
 impl RecordSender {
     pub fn new(key: &SymmetricKey, prefix: [u8; 4]) -> Self {
-        Self { cipher: ChaCha20Poly1305::new(Key::from_slice(key.as_bytes())), prefix, counter: 0 }
+        Self {
+            cipher: ChaCha20Poly1305::new(Key::from_slice(key.as_bytes())),
+            prefix,
+            counter: 0,
+        }
     }
 
     /// Seal one record. Output is counter || ciphertext.
@@ -95,7 +99,13 @@ impl RecordSender {
         let ad = counter.to_be_bytes();
         let ciphertext = self
             .cipher
-            .encrypt(&nonce, Payload { msg: plaintext, aad: &ad })
+            .encrypt(
+                &nonce,
+                Payload {
+                    msg: plaintext,
+                    aad: &ad,
+                },
+            )
             .map_err(|_| CryptoError::EncryptFailed)?;
         self.counter += 1;
         let mut out = Vec::with_capacity(RECORD_COUNTER_LEN + ciphertext.len());
@@ -120,7 +130,11 @@ pub struct RecordReceiver {
 
 impl RecordReceiver {
     pub fn new(key: &SymmetricKey, prefix: [u8; 4]) -> Self {
-        Self { cipher: ChaCha20Poly1305::new(Key::from_slice(key.as_bytes())), prefix, next_counter: 0 }
+        Self {
+            cipher: ChaCha20Poly1305::new(Key::from_slice(key.as_bytes())),
+            prefix,
+            next_counter: 0,
+        }
     }
 
     pub fn open(&mut self, record: &[u8]) -> Result<Vec<u8>, CryptoError> {
@@ -140,7 +154,13 @@ impl RecordReceiver {
         let nonce = nonce_from(self.prefix, counter);
         let plaintext = self
             .cipher
-            .decrypt(&nonce, Payload { msg: &record[RECORD_COUNTER_LEN..], aad: &counter_bytes })
+            .decrypt(
+                &nonce,
+                Payload {
+                    msg: &record[RECORD_COUNTER_LEN..],
+                    aad: &counter_bytes,
+                },
+            )
             .map_err(|_| CryptoError::DecryptFailed)?;
         self.next_counter += 1;
         Ok(plaintext)
@@ -253,13 +273,22 @@ pub struct PacketSender {
 
 impl PacketSender {
     pub fn new(key: &SymmetricKey, prefix: [u8; 4]) -> Self {
-        Self { cipher: ChaCha20Poly1305::new(Key::from_slice(key.as_bytes())), prefix }
+        Self {
+            cipher: ChaCha20Poly1305::new(Key::from_slice(key.as_bytes())),
+            prefix,
+        }
     }
 
     pub fn seal(&self, seq: u64, plaintext: &[u8], ad: &[u8]) -> Result<Vec<u8>, CryptoError> {
         let nonce = nonce_from(self.prefix, seq);
         self.cipher
-            .encrypt(&nonce, Payload { msg: plaintext, aad: ad })
+            .encrypt(
+                &nonce,
+                Payload {
+                    msg: plaintext,
+                    aad: ad,
+                },
+            )
             .map_err(|_| CryptoError::EncryptFailed)
     }
 }
@@ -284,7 +313,13 @@ impl PacketReceiver {
         let nonce = nonce_from(self.prefix, seq);
         let plaintext = self
             .cipher
-            .decrypt(&nonce, Payload { msg: ciphertext, aad: ad })
+            .decrypt(
+                &nonce,
+                Payload {
+                    msg: ciphertext,
+                    aad: ad,
+                },
+            )
             .map_err(|_| CryptoError::DecryptFailed)?;
         if !self.window.accept(seq) {
             return Err(CryptoError::ReplayDetected);
@@ -394,7 +429,10 @@ mod tests {
         let mut record = sender.seal(b"hello").unwrap();
         let last = record.len() - 1;
         record[last] ^= 1;
-        assert!(matches!(receiver.open(&record), Err(CryptoError::DecryptFailed)));
+        assert!(matches!(
+            receiver.open(&record),
+            Err(CryptoError::DecryptFailed)
+        ));
     }
 
     #[test]
@@ -406,7 +444,10 @@ mod tests {
         let second = sender.seal(b"b").unwrap();
         assert!(receiver.open(&second).is_err());
         assert!(receiver.open(&first).is_ok());
-        assert!(matches!(receiver.open(&first), Err(CryptoError::ReplayDetected)));
+        assert!(matches!(
+            receiver.open(&first),
+            Err(CryptoError::ReplayDetected)
+        ));
         assert!(receiver.open(&second).is_ok());
     }
 
@@ -430,7 +471,10 @@ mod tests {
         assert_eq!(receiver.open(2, &p2, ad).unwrap(), b"two");
         assert_eq!(receiver.open(3, &p3, ad).unwrap(), b"three");
         assert_eq!(receiver.open(1, &p1, ad).unwrap(), b"one");
-        assert!(matches!(receiver.open(1, &p1, ad), Err(CryptoError::ReplayDetected)));
+        assert!(matches!(
+            receiver.open(1, &p1, ad),
+            Err(CryptoError::ReplayDetected)
+        ));
         assert_eq!(receiver.dropped(), 1);
     }
 

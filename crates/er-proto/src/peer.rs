@@ -84,33 +84,76 @@ pub enum PeerMessage {
         requires_pin: bool,
     },
     /// Host refuses.
-    Reject { code: ErrorCode, message: String },
+    Reject {
+        code: ErrorCode,
+        message: String,
+    },
     /// Optional PIN challenge for input permission.
-    PinRequired { attempts_left: u8 },
-    PinSubmit { pin: String },
-    PinResult { ok: bool, attempts_left: u8 },
+    PinRequired {
+        attempts_left: u8,
+    },
+    PinSubmit {
+        pin: String,
+    },
+    PinResult {
+        ok: bool,
+        attempts_left: u8,
+    },
 
-    Displays { displays: Vec<DisplayInfo> },
-    SelectDisplay { index: u8 },
+    Displays {
+        displays: Vec<DisplayInfo>,
+    },
+    SelectDisplay {
+        index: u8,
+    },
     /// Video profile (re)negotiation, e.g. after a resolution change.
-    SetVideoProfile { profile: VideoProfile },
+    SetVideoProfile {
+        profile: VideoProfile,
+    },
     /// Ask for an IDR frame, e.g. after packet loss or a new viewer.
-    RequestKeyframe { reason: String },
+    RequestKeyframe {
+        reason: String,
+    },
 
-    Input { event: InputEvent },
-    Clipboard { update: ClipboardUpdate },
-    ClipboardAck { seq: u64 },
+    Input {
+        event: InputEvent,
+    },
+    Clipboard {
+        update: ClipboardUpdate,
+    },
+    ClipboardAck {
+        seq: u64,
+    },
     /// Clipboard sync toggled by the host during the session.
-    ClipboardControl { enabled: bool },
+    ClipboardControl {
+        enabled: bool,
+    },
 
-    Ping { seq: u64, sent_us: u64 },
-    Pong { seq: u64, sent_us: u64, echo_us: u64 },
-    HostStats { stats: HostStats },
-    ClientStats { stats: ClientStats },
+    Ping {
+        seq: u64,
+        sent_us: u64,
+    },
+    Pong {
+        seq: u64,
+        sent_us: u64,
+        echo_us: u64,
+    },
+    HostStats {
+        stats: HostStats,
+    },
+    ClientStats {
+        stats: ClientStats,
+    },
     /// Host reports a recoverable or fatal problem.
-    Error { code: ErrorCode, message: String, fatal: bool },
+    Error {
+        code: ErrorCode,
+        message: String,
+        fatal: bool,
+    },
     /// Session shutdown with a machine readable reason.
-    End { reason: String },
+    End {
+        reason: String,
+    },
 }
 
 impl PeerMessage {
@@ -151,7 +194,14 @@ impl PeerMessage {
         }
     }
 
-    /// Messages that must not be logged with their payload.
+    /// 这些消息的**载荷**不能进日志（R5）。
+    ///
+    /// **现状（2026-11-30）：没有调用方。** 全仓扫过，目前也没有任何地方
+    /// 打印 `PeerMessage` 的载荷，所以**没有东西在漏**。
+    ///
+    /// 留着是因为它把「哪几类消息敏感」写成了可执行的判断：
+    /// 以后谁要加一条「收到 xxx 消息」的日志，应该先问它一句，
+    /// 而不是自己判断「剪贴板内容应该不算敏感吧」。
     pub fn is_sensitive(&self) -> bool {
         matches!(
             self,

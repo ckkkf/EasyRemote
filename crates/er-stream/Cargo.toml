@@ -6,10 +6,12 @@ license.workspace = true
 
 [dependencies]
 er-core = { workspace = true }
+er-proto = { workspace = true }
 tracing = { workspace = true }
 er-pairing = { workspace = true }
 reqwest = { workspace = true }
 hex = { workspace = true }
+thiserror = { workspace = true }
 
 [build-dependencies]
 cc = "1"

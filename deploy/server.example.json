@@ -1,6 +1,6 @@
 {
   "bind": "127.0.0.1:8787",
-  "db_path": "data/easyremote.db",
+  "database_url": "postgres://easyremote:easyremote@127.0.0.1:55432/easyremote",
   "jwt_secret": "dev-only-jwt-secret-change-me-32-bytes",
   "ticket_secret": "dev-only-ticket-secret-change-me-32-bytes",
   "relay_bind": "0.0.0.0:3479",

@@ -25,6 +25,18 @@ Start it with \"--config <file>\" where the file sets \"web_dir\" to the built c
 or use the desktop app, which serves the console itself.\n";
 
 pub async fn serve(State(state): State<AppState>, uri: Uri) -> Response {
+    // **`/api/*` 不走 SPA 回退**：以前一个拼错端点的请求会拿到 200 + 一段纯文本
+    // （没配 web_dir）或 200 + index.html（配了），于是「这个端点存不存在」用探针
+    // 判不出来——2026-11-30 冒烟时用 /api/v1/nonexistent 试出来的。
+    // 现在统一 404 + 标准错误体（R6：错误码走 ErrorCode）。
+    if uri.path().starts_with("/api/") {
+        return crate::error::ApiError::new(
+            er_core::error::ErrorCode::RouteNotFound,
+            "no such endpoint",
+        )
+        .into_response();
+    }
+
     let Some(root) = state.config.web_dir.as_ref() else {
         return (
             StatusCode::OK,
@@ -51,16 +63,14 @@ pub async fn serve(State(state): State<AppState>, uri: Uri) -> Response {
         Ok(bytes) => {
             let mime = mime_for(&file_path);
             let mut response = Response::new(Body::from(bytes));
-            response.headers_mut().insert(
-                header::CONTENT_TYPE,
-                HeaderValue::from_static(mime),
-            );
+            response
+                .headers_mut()
+                .insert(header::CONTENT_TYPE, HeaderValue::from_static(mime));
             // The console is versioned by the server binary; a short cache keeps
             // reloads snappy without pinning stale assets across upgrades.
-            response.headers_mut().insert(
-                header::CACHE_CONTROL,
-                HeaderValue::from_static("no-cache"),
-            );
+            response
+                .headers_mut()
+                .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
             response
         }
         Err(_) => (StatusCode::NOT_FOUND, "web console not found").into_response(),
@@ -72,9 +82,8 @@ fn sanitize(path: &str) -> PathBuf {
     let trimmed = path.trim_start_matches('/');
     let mut out = PathBuf::new();
     for component in Path::new(trimmed).components() {
-        match component {
-            Component::Normal(part) => out.push(part),
-            _ => {}
+        if let Component::Normal(part) = component {
+            out.push(part)
         }
     }
     out

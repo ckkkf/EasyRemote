@@ -1,0 +1,19 @@
+[package]
+name = "er-client-api"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+er-core = { workspace = true }
+er-proto = { workspace = true }
+er-control-client = { workspace = true }
+er-sunshine = { workspace = true }
+er-crypto = { workspace = true }
+base64 = { workspace = true }
+sha2 = { workspace = true }
+hex = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }

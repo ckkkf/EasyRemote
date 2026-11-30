@@ -20,7 +20,7 @@ use er_core::ids::{DeviceId, UserId};
 use er_core::version::{is_compatible, PROTOCOL_VERSION};
 use er_proto::control::{SignalClientToServer, SignalServerToClient};
 use er_proto::framing::{Frame, FrameKind};
-use futures_util::stream::SplitSink;
+use futures_util::stream::{SplitSink, SplitStream};
 use futures_util::{SinkExt, StreamExt};
 use std::time::Duration;
 
@@ -138,12 +138,57 @@ async fn send_error(sink: &mut WsSink, code: ErrorCode, message: &str, fatal: bo
     let _ = send_signal(sink, &signal).await;
 }
 
-async fn serve(
-    state: AppState,
-    authenticated: Option<(DeviceRecord, UserId)>,
-    socket: WebSocket,
-) {
+async fn serve(state: AppState, authenticated: Option<(DeviceRecord, UserId)>, socket: WebSocket) {
     let (mut sink, mut stream) = socket.split();
+
+    let Some((claimed_device, claimed_token, protocol_version)) =
+        await_hello(&mut sink, &mut stream).await
+    else {
+        let _ = sink.close().await;
+        return;
+    };
+
+    if !is_compatible(protocol_version) {
+        fail(
+            &mut sink,
+            ErrorCode::SessionVersionMismatch,
+            "unsupported protocol version",
+        )
+        .await;
+        return;
+    }
+
+    let (device, user_id) =
+        match resolve_device(&state, authenticated, claimed_device, &claimed_token).await {
+            Ok(pair) => pair,
+            Err((code, message)) => {
+                fail(&mut sink, code, &message).await;
+                return;
+            }
+        };
+
+    let mut registration = register_presence(&state, &device, user_id).await;
+    let generation = registration.generation;
+    if !announce(&state, &mut sink, &device, user_id).await {
+        state.hub.unregister_generation(device.id, generation);
+        return;
+    }
+
+    run_socket_loop(&state, &device, &mut sink, &mut stream, &mut registration).await;
+    teardown(&state, &device, user_id, generation, &mut sink).await;
+}
+
+/// 发一条致命错误并关闭 socket（之前这段在 `serve` 里重复了 8 次）。
+async fn fail(sink: &mut WsSink, code: ErrorCode, message: &str) {
+    send_error(sink, code, message, true).await;
+    let _ = sink.close().await;
+}
+
+/// 等第一条 Hello；超时或对端关闭返回 None。
+async fn await_hello(
+    sink: &mut WsSink,
+    stream: &mut SplitStream<WebSocket>,
+) -> Option<(DeviceId, String, u16)> {
     let handshake = tokio::time::timeout(HELLO_TIMEOUT, async {
         loop {
             match stream.next().await {
@@ -155,7 +200,7 @@ async fn serve(
                     }) => return Some((device_id, device_token, protocol_version)),
                     Inbound::Signal(_) => continue,
                     Inbound::Invalid(reason) => {
-                        send_error(&mut sink, crate::error::BAD_REQUEST, &reason, false).await;
+                        send_error(sink, crate::error::BAD_REQUEST, &reason, false).await;
                     }
                     Inbound::Ignored => continue,
                     Inbound::Closed => return None,
@@ -170,104 +215,74 @@ async fn serve(
     })
     .await;
 
-    let (claimed_device, claimed_token, protocol_version) = match handshake {
-        Ok(Some(values)) => values,
+    match handshake {
+        Ok(Some(values)) => Some(values),
         Ok(None) => {
-            send_error(
-                &mut sink,
-                ErrorCode::AuthTokenInvalid,
-                "hello message required",
-                true,
-            )
-            .await;
-            let _ = sink.close().await;
-            return;
+            fail(sink, ErrorCode::AuthTokenInvalid, "hello message required").await;
+            None
         }
         Err(_) => {
-            send_error(
-                &mut sink,
-                ErrorCode::AuthTokenInvalid,
-                "hello message timed out",
-                true,
-            )
-            .await;
-            let _ = sink.close().await;
-            return;
+            fail(sink, ErrorCode::AuthTokenInvalid, "hello message timed out").await;
+            None
         }
-    };
-
-    if !is_compatible(protocol_version) {
-        send_error(
-            &mut sink,
-            ErrorCode::SessionVersionMismatch,
-            "unsupported protocol version",
-            true,
-        )
-        .await;
-        let _ = sink.close().await;
-        return;
     }
-    // With an upgrade header the device is already known and Hello must
-    // re-assert the same identity. Without one (browser) the Hello token is
-    // the credential and resolves the device here.
-    let (device, user_id) = match authenticated {
+}
+
+/// 把 Hello 里的身份换成设备记录。
+///
+/// 带升级头时设备已经鉴权过，Hello 只是「再断言一次同一身份」；
+/// 浏览器路径没有头，Hello 的令牌就是凭证。两条路都必须验签。
+async fn resolve_device(
+    state: &AppState,
+    authenticated: Option<(DeviceRecord, UserId)>,
+    claimed_device: DeviceId,
+    claimed_token: &str,
+) -> Result<(DeviceRecord, UserId), (ErrorCode, String)> {
+    let verified = match authenticated {
         Some((device, user_id)) => {
             if claimed_device != device.id {
-                send_error(
-                    &mut sink,
+                return Err((
                     ErrorCode::AuthTokenInvalid,
-                    "hello device does not match the authenticated device",
-                    true,
-                )
-                .await;
-                let _ = sink.close().await;
-                return;
+                    "hello device does not match the authenticated device".to_string(),
+                ));
             }
-            match auth::verify_device_token(&state, claimed_device, &claimed_token).await {
-                Ok(verified) => {
-                    if verified.id != device.id {
-                        send_error(
-                            &mut sink,
-                            ErrorCode::SessionPermissionDenied,
-                            "device mismatch",
-                            true,
-                        )
-                        .await;
-                        let _ = sink.close().await;
-                        return;
-                    }
+            match auth::verify_device_token(state, claimed_device, claimed_token).await {
+                Ok(verified) if verified.id == device.id => (device, user_id),
+                Ok(_) => {
+                    return Err((
+                        ErrorCode::SessionPermissionDenied,
+                        "device mismatch".to_string(),
+                    ))
                 }
-                Err(err) => {
-                    send_error(&mut sink, err.code, &err.message, true).await;
-                    let _ = sink.close().await;
-                    return;
-                }
+                Err(err) => return Err((err.code, err.message)),
             }
-            (device, user_id)
         }
-        None => {
-            let verified = match auth::verify_device_token(&state, claimed_device, &claimed_token)
-                .await
-            {
-                Ok(verified) => verified,
-                Err(err) => {
-                    send_error(&mut sink, err.code, &err.message, true).await;
-                    let _ = sink.close().await;
-                    return;
-                }
-            };
-            let user_id = verified.user_id;
-            (verified, user_id)
-        }
+        None => match auth::verify_device_token(state, claimed_device, claimed_token).await {
+            Ok(verified) => {
+                let user_id = verified.user_id;
+                (verified, user_id)
+            }
+            Err(err) => return Err((err.code, err.message)),
+        },
     };
+    Ok(verified)
+}
 
-    let mut registration = state.hub.register(device.id, user_id);
+/// 注册到本副本 hub 并写在线状态。
+async fn register_presence(
+    state: &AppState,
+    device: &DeviceRecord,
+    user_id: UserId,
+) -> crate::hub::ClientRegistration {
+    let registration = state.hub.register(device.id, user_id);
+    // presence 权威视图在 Redis：连接建立即写入，心跳与断开时续期/清除。
+    state.mark_presence(device.id, user_id, true).await;
     if registration.replaced {
         tracing::info!(device_id = %device.id, "previous signalling socket replaced");
     }
     record_audit(
-        &state,
-        "ws.connect",
+        state,
+        crate::service::audit_action::WS_CONNECT,
         Some(user_id),
         Some(device.id),
         None,
@@ -275,31 +290,51 @@ async fn serve(
         None,
     )
     .await;
+    registration
+}
 
+/// 发 Welcome + 在线快照 + 广播上线。返回 false 表示 socket 已经不能写。
+async fn announce(
+    state: &AppState,
+    sink: &mut WsSink,
+    device: &DeviceRecord,
+    user_id: UserId,
+) -> bool {
     let welcome = SignalServerToClient::Welcome {
         device_id: device.id,
         server_time_ms: now_ms(),
         heartbeat_ms: state.config.heartbeat_ms,
         protocol_version: PROTOCOL_VERSION,
     };
-    if !send_signal(&mut sink, &welcome).await {
-        state.hub.unregister(device.id);
-        return;
+    if !send_signal(sink, &welcome).await {
+        return false;
     }
-    send_presence_snapshot(&state, user_id, device.id, &mut sink).await;
+    send_presence_snapshot(state, user_id, device.id, sink).await;
     let presence = SignalServerToClient::Presence {
         device_id: device.id,
         online: true,
         last_seen_ms: now_ms(),
     };
-    state.hub.broadcast(user_id, &presence, Some(device.id));
+    state
+        .broadcast_to_user(user_id, &presence, Some(device.id))
+        .await;
+    true
+}
 
+/// 主循环：出站信令与入站信令两条路，任一结束就退出。
+async fn run_socket_loop(
+    state: &AppState,
+    device: &DeviceRecord,
+    sink: &mut WsSink,
+    stream: &mut SplitStream<WebSocket>,
+    registration: &mut crate::hub::ClientRegistration,
+) {
     loop {
         tokio::select! {
             outgoing = registration.receiver.recv() => {
                 match outgoing {
                     Some(message) => {
-                        if !send_signal(&mut sink, &message).await {
+                        if !send_signal(sink, &message).await {
                             break;
                         }
                     }
@@ -310,12 +345,12 @@ async fn serve(
                 match incoming {
                     Some(Ok(message)) => match decode_inbound(message) {
                         Inbound::Signal(signal) => {
-                            if !handle_signal(&state, &device, &mut sink, signal).await {
+                            if !handle_signal(state, device, sink, signal).await {
                                 break;
                             }
                         }
                         Inbound::Invalid(reason) => {
-                            send_error(&mut sink, crate::error::BAD_REQUEST, &reason, false).await;
+                            send_error(sink, crate::error::BAD_REQUEST, &reason, false).await;
                         }
                         Inbound::Ignored => {}
                         Inbound::Closed => break,
@@ -329,15 +364,21 @@ async fn serve(
             }
         }
     }
+}
 
-    state.hub.unregister(device.id);
+/// 收尾：注销、落 last_seen、清 presence、广播下线、关 socket。
+async fn teardown(
+    state: &AppState,
+    device: &DeviceRecord,
+    user_id: UserId,
+    generation: u64,
+    sink: &mut WsSink,
+) {
+    // 只注销「自己那一次注册」：旧 socket 的清理是异步的，
+    // 无条件按 device_id 删会把刚重连上的新连接一起删掉。
+    state.hub.unregister_generation(device.id, generation);
     let seen = now_ms();
-    let device_id = device.id;
-    if let Err(err) = state
-        .db
-        .call_domain(move |conn| Ok(db::touch_device(conn, device_id, seen)?))
-        .await
-    {
+    if let Err(err) = db::touch_device(state.db.pool(), device.id, seen).await {
         tracing::warn!(error = %err, "failed to persist last_seen on disconnect");
     }
     let offline = SignalServerToClient::Presence {
@@ -345,7 +386,10 @@ async fn serve(
         online: false,
         last_seen_ms: seen,
     };
-    state.hub.broadcast(user_id, &offline, Some(device.id));
+    state.mark_presence(device.id, user_id, false).await;
+    state
+        .broadcast_to_user(user_id, &offline, Some(device.id))
+        .await;
     let _ = sink.close().await;
 }
 
@@ -355,13 +399,10 @@ async fn send_presence_snapshot(
     self_device: DeviceId,
     sink: &mut WsSink,
 ) {
-    let devices = state
-        .db
-        .call_domain(move |conn| Ok(db::list_devices(conn, user_id)?))
-        .await;
-    let devices = match devices {
+    let devices = match db::list_devices_for_presence(state.db.pool(), user_id).await {
         Ok(devices) => devices,
         Err(err) => {
+            let err = err.into_domain();
             send_error(sink, err.code, &err.message, false).await;
             return;
         }
@@ -372,7 +413,7 @@ async fn send_presence_snapshot(
         }
         let message = SignalServerToClient::Presence {
             device_id: device.id,
-            online: state.hub.is_online(device.id),
+            online: state.is_online(device.id).await,
             last_seen_ms: device.last_seen,
         };
         if !send_signal(sink, &message).await {
@@ -424,7 +465,7 @@ async fn handle_signal(
             }
         }
         SignalClientToServer::Approve { session_id, pin } => {
-            match service::approve_session(state, device, session_id, pin, now_ms()).await {
+            match service::approve_session(state, device, session_id, pin, now_ms(), None).await {
                 Ok(_) => true,
                 Err(err) => {
                     report_service_error(err.clone());
@@ -434,7 +475,7 @@ async fn handle_signal(
             }
         }
         SignalClientToServer::Reject { session_id, reason } => {
-            match service::deny_session(state, device, session_id, &reason, now_ms()).await {
+            match service::deny_session(state, device, session_id, &reason, now_ms(), None).await {
                 Ok(_) => true,
                 Err(err) => {
                     report_service_error(err.clone());
@@ -444,7 +485,7 @@ async fn handle_signal(
             }
         }
         SignalClientToServer::End { session_id, reason } => {
-            match service::end_session(state, device, session_id, &reason, now_ms()).await {
+            match service::end_session(state, device, session_id, &reason, now_ms(), None).await {
                 Ok(_) => true,
                 Err(err) => {
                     report_service_error(err.clone());

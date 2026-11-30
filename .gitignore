@@ -55,3 +55,9 @@ third_party/
 
 # Sunshine build tree
 build/
+
+# Flutter 客户端（P8）
+apps/client/.dart_tool/
+apps/client/build/
+apps/client/.flutter-plugins*
+apps/client/pubspec.lock

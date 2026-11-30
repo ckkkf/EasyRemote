@@ -146,21 +146,17 @@ impl InputEvent {
     /// Cheap sanity checks applied on the receiving side before injection.
     pub fn validate(&self) -> Result<()> {
         match self {
-            InputEvent::Key { code, .. } => {
-                if code.0 > 0x0fff {
-                    return Err(EasyRemoteError::new(
-                        ErrorCode::InputUnsupportedEvent,
-                        format!("key usage {} out of range", code.0),
-                    ));
-                }
+            InputEvent::Key { code, .. } if code.0 > 0x0fff => {
+                return Err(EasyRemoteError::new(
+                    ErrorCode::InputUnsupportedEvent,
+                    format!("key usage {} out of range", code.0),
+                ));
             }
-            InputEvent::Text { text } => {
-                if text.len() > 16 * 1024 {
-                    return Err(EasyRemoteError::new(
-                        ErrorCode::InputUnsupportedEvent,
-                        "text event too large",
-                    ));
-                }
+            InputEvent::Text { text } if text.len() > 16 * 1024 => {
+                return Err(EasyRemoteError::new(
+                    ErrorCode::InputUnsupportedEvent,
+                    "text event too large",
+                ));
             }
             InputEvent::PointerMove { x, y, absolute, .. } => {
                 if *absolute && (!(0.0..=1.0).contains(x) || !(0.0..=1.0).contains(y)) {
@@ -176,7 +172,9 @@ impl InputEvent {
                     ));
                 }
             }
-            InputEvent::Touch { id, x, y, pressure, .. } => {
+            InputEvent::Touch {
+                id, x, y, pressure, ..
+            } => {
                 if *id > 10 {
                     return Err(EasyRemoteError::new(
                         ErrorCode::InputUnsupportedEvent,
@@ -196,21 +194,25 @@ impl InputEvent {
                     ));
                 }
             }
-            InputEvent::Gamepad { index, .. } => {
-                if *index > 7 {
-                    return Err(EasyRemoteError::new(
-                        ErrorCode::InputUnsupportedEvent,
-                        "gamepad index out of range",
-                    ));
-                }
+            InputEvent::Gamepad { index, .. } if *index > 7 => {
+                return Err(EasyRemoteError::new(
+                    ErrorCode::InputUnsupportedEvent,
+                    "gamepad index out of range",
+                ));
             }
             _ => {}
         }
         Ok(())
     }
 
-    /// True when the event modifies keyboard state, used by the host to track
-    /// which keys must be released at session end.
+    /// 这个事件会不会改变键盘状态（会话结束时要把按住的键放开）。
+    ///
+    /// **现状（2026-11-30）：没有调用方。** 那个「会话结束时放开按住的键」的机制
+    /// 在 `er-input::InputSession` 里：它自己记按住集合，`release_all()` 统一放开
+    /// （`injector.rs` 的 `ReleaseAll` 分支与 Drop 都会调）。所以**没有东西漏放**。
+    ///
+    /// 留着是因为它把「哪些事件算键盘」写成了可执行的判断——
+    /// 以后谁要在协议层做统计或过滤，先问它一句，别自己列 match。
     pub fn is_keyboard(&self) -> bool {
         matches!(self, InputEvent::Key { .. } | InputEvent::Text { .. })
     }
@@ -229,7 +231,10 @@ mod tests {
 
     #[test]
     fn json_shape_is_tagged() {
-        let ev = InputEvent::PointerButton { button: MouseButton::Right, pressed: true };
+        let ev = InputEvent::PointerButton {
+            button: MouseButton::Right,
+            pressed: true,
+        };
         let json = serde_json::to_string(&ev).unwrap();
         assert!(json.contains("\"type\":\"pointer_button\""));
         let back: InputEvent = serde_json::from_str(&json).unwrap();
@@ -238,7 +243,12 @@ mod tests {
 
     #[test]
     fn validation_catches_out_of_range() {
-        let ev = InputEvent::PointerMove { x: 1.5, y: 0.5, absolute: true, display: 0 };
+        let ev = InputEvent::PointerMove {
+            x: 1.5,
+            y: 0.5,
+            absolute: true,
+            display: 0,
+        };
         assert!(ev.validate().is_err());
 
         let ev = InputEvent::Touch {
@@ -250,20 +260,40 @@ mod tests {
         };
         assert!(ev.validate().is_err());
 
-        let ev = InputEvent::Gamepad { index: 9, state: GamepadState::default() };
+        let ev = InputEvent::Gamepad {
+            index: 9,
+            state: GamepadState::default(),
+        };
         assert!(ev.validate().is_err());
     }
 
     #[test]
     fn valid_events_pass() {
         let events = vec![
-            InputEvent::Key { code: KeyCode::new(0x04), pressed: true, modifiers: 2 },
-            InputEvent::Text { text: "hello 世界".into() },
-            InputEvent::PointerMove { x: 0.5, y: 0.5, absolute: true, display: 1 },
-            InputEvent::Wheel { delta_x: 0, delta_y: -120 },
+            InputEvent::Key {
+                code: KeyCode::new(0x04),
+                pressed: true,
+                modifiers: 2,
+            },
+            InputEvent::Text {
+                text: "hello 世界".into(),
+            },
+            InputEvent::PointerMove {
+                x: 0.5,
+                y: 0.5,
+                absolute: true,
+                display: 1,
+            },
+            InputEvent::Wheel {
+                delta_x: 0,
+                delta_y: -120,
+            },
             InputEvent::Gamepad {
                 index: 0,
-                state: GamepadState { buttons: gamepad_buttons::A, axes: [0; 6] },
+                state: GamepadState {
+                    buttons: gamepad_buttons::A,
+                    axes: [0; 6],
+                },
             },
             InputEvent::ReleaseAll,
         ];

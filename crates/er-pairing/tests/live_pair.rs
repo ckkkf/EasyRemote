@@ -60,7 +60,9 @@ async fn pairs_with_a_local_sunshine() {
     let response = client
         .post(format!("https://127.0.0.1:{web}/api/pin"))
         .basic_auth("easyremote", Some("live-test-password"))
-        .json(&serde_json::json!({ "pairing_id": pairing_id, "pin": pin, "name": "EasyRemote Test" }))
+        .json(
+            &serde_json::json!({ "pairing_id": pairing_id, "pin": pin, "name": "EasyRemote Test" }),
+        )
         .send()
         .await;
     match &response {
@@ -70,7 +72,10 @@ async fn pairs_with_a_local_sunshine() {
 
     match pairing.await.expect("join") {
         Ok(outcome) => {
-            println!("PAIRED, host certificate {} bytes", outcome.server_cert_pem.len());
+            println!(
+                "PAIRED, host certificate {} bytes",
+                outcome.server_cert_pem.len()
+            );
             assert!(outcome.server_cert_pem.contains("BEGIN CERTIFICATE"));
         }
         Err(err) => panic!("pairing failed: {err:?}"),

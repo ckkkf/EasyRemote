@@ -5,7 +5,9 @@
 
 use er_core::error::{EasyRemoteError, ErrorCode, Result};
 use er_pairing::PairingIdentity;
-use er_stream::{app_list, connect, launch, server_info, set_video_sink, stats, stop, ServerTarget, StreamConfig};
+use er_stream::{
+    app_list, connect, launch, server_info, set_video_sink, stats, stop, ServerTarget, StreamConfig,
+};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -58,9 +60,15 @@ pub async fn run(data_dir: PathBuf, options: StreamOptions) -> Result<u64> {
             return Err(fail("the host has not paired with this client; pass --pin"));
         }
         tracing::info!("pairing with PIN");
-        er_pairing::pair(&options.host, options.base_port, options.https_port(), &options.pin, &identity)
-            .await
-            .map_err(|e| fail(format!("pairing: {e}")))?;
+        er_pairing::pair(
+            &options.host,
+            options.base_port,
+            options.https_port(),
+            &options.pin,
+            &identity,
+        )
+        .await
+        .map_err(|e| fail(format!("pairing: {e}")))?;
         info = server_info(&options.host, options.https_port(), &unique_id, &identity)
             .await
             .map_err(|e| fail(format!("serverinfo after pairing: {e}")))?;

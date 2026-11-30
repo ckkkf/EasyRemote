@@ -69,7 +69,9 @@ impl CaptureConfig {
                 ),
             ));
         }
-        if self.format.requires_even_dimensions() && (self.width % 2 != 0 || self.height % 2 != 0) {
+        if self.format.requires_even_dimensions()
+            && (!self.width.is_multiple_of(2) || !self.height.is_multiple_of(2))
+        {
             return Err(EasyRemoteError::new(
                 ErrorCode::MediaProfileUnsupported,
                 format!("{} capture needs even dimensions", self.format),

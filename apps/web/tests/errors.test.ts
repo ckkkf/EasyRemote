@@ -70,4 +70,30 @@ describe("ER-code registry", () => {
     expect(timeout.displayCode).toBe("LOCAL");
     expect(timeout.toJSON().kind).toBe("timeout");
   });
+
+  it("把服务端的 retry_after 读出来，并只在限流时改文案", () => {
+    const limited = new ApiError({
+      kind: "http",
+      status: 429,
+      token: "AUTH_RATE_LIMITED",
+      detail: "retry_after=42",
+    });
+    expect(limited.retryAfterSeconds).toBe(42);
+    expect(limited.userMessage).toBe("操作太频繁，请 42 秒后再试");
+
+    // 别的可重试码也带 retry_after（服务端 2026-11-30 起对所有可重试码都发），
+    // 但文案不该被改写——「设备离线，请 1 秒后再试」很怪。
+    const offline = new ApiError({
+      kind: "http",
+      status: 409,
+      token: "DEVICE_OFFLINE",
+      detail: "retry_after=1",
+    });
+    expect(offline.retryAfterSeconds).toBe(1);
+    expect(offline.userMessage).toBe("目标设备当前离线");
+
+    // 没有 detail 时是 null，不瞎猜。
+    const plain = new ApiError({ kind: "http", status: 500, token: "INTERNAL_ERROR" });
+    expect(plain.retryAfterSeconds).toBeNull();
+  });
 });

@@ -61,7 +61,11 @@ pub struct WebHostConfig {
 }
 
 impl WebHostConfig {
-    pub fn new(host_name: impl Into<String>, capture: CaptureConfig, encoder: EncoderConfig) -> Self {
+    pub fn new(
+        host_name: impl Into<String>,
+        capture: CaptureConfig,
+        encoder: EncoderConfig,
+    ) -> Self {
         Self {
             host_name: host_name.into(),
             source: CaptureSourceKind::Platform,
@@ -104,6 +108,10 @@ pub fn ws_codec_for(encoder_name: &str) -> WsVideoCodec {
 }
 
 /// What the bridge delivers to the runtime.
+///
+/// TODO(N5)：Message 变体较大（PeerMessage 约 300 字节），Box 化需要同步改桥接层；
+/// 留到 P12 与 WS 媒体桥一起收敛。
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone)]
 pub enum WebHostInbound {
     /// The bridge paired this socket with the browser.
@@ -115,6 +123,7 @@ pub enum WebHostInbound {
 }
 
 /// What the runtime hands to the bridge.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone)]
 pub enum WebHostOutbound {
     Video {
@@ -125,7 +134,9 @@ pub enum WebHostOutbound {
     },
     Control(PeerMessage),
     /// The runtime is finished; the transport should close the socket.
-    Finish { reason: String },
+    Finish {
+        reason: String,
+    },
 }
 
 /// What the host observed during one web session.
@@ -206,7 +217,11 @@ pub async fn run_web_host<P: EventPoster>(
             &media_stop,
             Some(&media_keyframe_requests),
         )?;
-        Ok(MediaRun { stats, source: used_source, fallback })
+        Ok(MediaRun {
+            stats,
+            source: used_source,
+            fallback,
+        })
     });
 
     // --- event loop ---------------------------------------------------------
@@ -435,23 +450,20 @@ pub async fn run_web_host<P: EventPoster>(
     report.elapsed_ms = started.elapsed().as_millis() as u64;
     let _ = outbound
         .send(WebHostOutbound::Finish {
-            reason: report.closed.clone().unwrap_or_else(|| "finished".to_string()),
+            reason: report
+                .closed
+                .clone()
+                .unwrap_or_else(|| "finished".to_string()),
         })
         .await;
     report
 }
 
-/// Permissions the host grants: never more than it allows or the peer asked for.
 /// Compare two secrets without leaking the matching prefix length.
+///
+/// 唯一实现在 [`er_core::util::constant_time_eq`]（R6）。
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (x, y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
-    }
-    diff == 0
+    er_core::util::constant_time_eq(a, b)
 }
 
 pub fn grant_permissions(
@@ -503,7 +515,10 @@ mod tests {
         fn new() -> (Self, Arc<Mutex<Vec<Posted>>>) {
             let events = Arc::new(Mutex::new(Vec::new()));
             (
-                Self { events: Arc::clone(&events), name: "recording" },
+                Self {
+                    events: Arc::clone(&events),
+                    name: "recording",
+                },
                 events,
             )
         }
@@ -518,7 +533,10 @@ mod tests {
                 PlatformEvent::MouseMove { x, y } => Posted::Pointer { x, y },
                 _ => Posted::Other,
             };
-            self.events.lock().unwrap_or_else(|poison| poison.into_inner()).push(recorded);
+            self.events
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .push(recorded);
             Ok(())
         }
 
@@ -556,9 +574,7 @@ mod tests {
         config
     }
 
-    fn input_session(
-        poster: RecordingPoster,
-    ) -> InputSession<RecordingPoster> {
+    fn input_session(poster: RecordingPoster) -> InputSession<RecordingPoster> {
         InputSession::new(
             poster,
             DisplayLayout::single(160.0, 90.0, 1.0),
@@ -566,9 +582,7 @@ mod tests {
         )
     }
 
-    async fn drain_until_finish(
-        mut rx: mpsc::Receiver<WebHostOutbound>,
-    ) -> Vec<WebHostOutbound> {
+    async fn drain_until_finish(mut rx: mpsc::Receiver<WebHostOutbound>) -> Vec<WebHostOutbound> {
         let mut out = Vec::new();
         while let Ok(Some(item)) = tokio::time::timeout(Duration::from_secs(10), rx.recv()).await {
             let finish = matches!(item, WebHostOutbound::Finish { .. });
@@ -629,7 +643,10 @@ mod tests {
         let report = handle.await.expect("runtime finishes");
         assert!(report.hello_acked);
         assert_eq!(report.peer_platform, Some(Platform::Web));
-        assert!(report.ws_media_enabled, "a web peer must enable the WS fallback");
+        assert!(
+            report.ws_media_enabled,
+            "a web peer must enable the WS fallback"
+        );
         assert_eq!(report.closed.as_deref(), Some("browser closed"));
     }
 
@@ -655,7 +672,10 @@ mod tests {
             }))
             .await
             .expect("hello");
-        in_tx.send(WebHostInbound::Closed("done".into())).await.expect("close");
+        in_tx
+            .send(WebHostInbound::Closed("done".into()))
+            .await
+            .expect("close");
         let _ = drain_until_finish(out_rx).await;
         let report = handle.await.expect("runtime finishes");
         assert_eq!(report.peer_platform, Some(Platform::Macos));
@@ -695,21 +715,29 @@ mod tests {
             }))
             .await
             .expect("key");
-        in_tx.send(WebHostInbound::Closed("bye".into())).await.expect("close");
+        in_tx
+            .send(WebHostInbound::Closed("bye".into()))
+            .await
+            .expect("close");
         let _ = drain_until_finish(out_rx).await;
         let report = handle.await.expect("runtime finishes");
         assert_eq!(report.input_events, 2);
         assert_eq!(report.input_injected, 2, "both events reached the poster");
         assert_eq!(report.input_failures, 0);
         assert!(report.input_skipped_reason.is_none());
-        let events = posted.lock().unwrap_or_else(|poison| poison.into_inner()).clone();
+        let events = posted
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .clone();
         assert!(
             // 0.5 of a 160-point display is 80 points; 0.25 of 90 is 22.5.
             events.iter().any(|event| matches!(event, Posted::Pointer { x, y } if (*x - 80.0).abs() < 1e-6 && (*y - 22.5).abs() < 1e-6)),
             "the pointer position must reach the poster: {events:?}"
         );
         assert!(
-            events.iter().any(|event| matches!(event, Posted::Key { pressed: true, .. })),
+            events
+                .iter()
+                .any(|event| matches!(event, Posted::Key { pressed: true, .. })),
             "the key press must reach the poster: {events:?}"
         );
     }
@@ -739,7 +767,10 @@ mod tests {
             }))
             .await
             .expect("input");
-        in_tx.send(WebHostInbound::Closed("bye".into())).await.expect("close");
+        in_tx
+            .send(WebHostInbound::Closed("bye".into()))
+            .await
+            .expect("close");
         let _ = drain_until_finish(out_rx).await;
         let report = handle.await.expect("runtime finishes");
         assert_eq!(report.input_events, 1);
@@ -819,15 +850,24 @@ mod tests {
             .await
             .expect("allowed input");
 
-        in_tx.send(WebHostInbound::Closed("bye".into())).await.expect("close");
+        in_tx
+            .send(WebHostInbound::Closed("bye".into()))
+            .await
+            .expect("close");
         let _ = drain_until_finish(out_rx).await;
         let report = handle.await.expect("runtime finishes");
 
         assert!(report.pin_required, "the host must ask for the PIN");
         assert!(report.pin_verified, "the correct PIN must be accepted");
         assert_eq!(report.input_events, 2);
-        assert_eq!(report.input_rejected_pin, 1, "input before the PIN is refused");
-        assert_eq!(report.input_injected, 1, "only the unlocked event is injected");
+        assert_eq!(
+            report.input_rejected_pin, 1,
+            "input before the PIN is refused"
+        );
+        assert_eq!(
+            report.input_injected, 1,
+            "only the unlocked event is injected"
+        );
     }
 
     #[tokio::test]
@@ -879,9 +919,16 @@ mod tests {
         let mut frames = 0usize;
         let mut saw_keyframe = false;
         let mut saw_annexb_start_code = false;
-        while let Ok(Some(item)) = tokio::time::timeout(Duration::from_secs(20), out_rx.recv()).await {
+        while let Ok(Some(item)) =
+            tokio::time::timeout(Duration::from_secs(20), out_rx.recv()).await
+        {
             match item {
-                WebHostOutbound::Video { data, keyframe, codec, .. } => {
+                WebHostOutbound::Video {
+                    data,
+                    keyframe,
+                    codec,
+                    ..
+                } => {
                     frames += 1;
                     if frames == 3 {
                         // A browser would keep the session open; closing it here
@@ -906,8 +953,14 @@ mod tests {
         assert!(frames > 0, "the capture produced no frames");
         assert!(report.video_frames_sent > 0, "report: {report:?}");
         assert_eq!(report.capture_source, CaptureSourceKind::Synthetic);
-        assert!(report.capture_fallback.is_none(), "a configured synthetic source is not a fallback");
+        assert!(
+            report.capture_fallback.is_none(),
+            "a configured synthetic source is not a fallback"
+        );
         assert!(saw_keyframe, "the first frames of a GOP must be keyframes");
-        assert!(saw_annexb_start_code, "encoded access units must be Annex B");
+        assert!(
+            saw_annexb_start_code,
+            "encoded access units must be Annex B"
+        );
     }
 }

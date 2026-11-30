@@ -120,6 +120,51 @@ impl<P: EventPoster> InputSession<P> {
         self.pressed_buttons.len()
     }
 
+    /// 注入一次按键：HID usage → 平台键码 → 分发 → 记按住集合。
+    ///
+    /// 三种拒绝都算「不支持」并计入统计：超出键盘页、usage 0、本平台没有对应键码。
+    /// 这些不是错误用法，而是对端给了这台机器打不出来的键。
+    fn inject_key(
+        &mut self,
+        code: &er_proto::input::KeyCode,
+        pressed: bool,
+        modifiers: u8,
+    ) -> Result<()> {
+        if code.0 > 0xff {
+            self.stats.unsupported += 1;
+            return Err(EasyRemoteError::new(
+                ErrorCode::InputUnsupportedEvent,
+                format!("HID usage {:#06x} exceeds the keyboard page", code.0),
+            ));
+        }
+        let hid = code.hid();
+        if hid == 0 {
+            self.stats.unsupported += 1;
+            return Err(EasyRemoteError::new(
+                ErrorCode::InputUnsupportedEvent,
+                "HID usage 0 is not a key",
+            ));
+        }
+        let Some(native) = crate::mapping::keycode(hid) else {
+            self.stats.unsupported += 1;
+            return Err(EasyRemoteError::new(
+                ErrorCode::InputUnsupportedEvent,
+                format!("HID usage {hid:#04x} has no native key code on this platform"),
+            ));
+        };
+        self.dispatch(PlatformEvent::Key {
+            code: native,
+            pressed,
+            modifiers,
+        })?;
+        if pressed {
+            self.pressed_keys.insert(native);
+        } else {
+            self.pressed_keys.remove(&native);
+        }
+        Ok(())
+    }
+
     /// Inject one protocol event.
     pub fn inject(&mut self, event: &InputEvent) -> Result<()> {
         if self.closed {
@@ -135,44 +180,7 @@ impl<P: EventPoster> InputSession<P> {
                 code,
                 pressed,
                 modifiers,
-            } => {
-                if code.0 > 0xff {
-                    self.stats.unsupported += 1;
-                    return Err(EasyRemoteError::new(
-                        ErrorCode::InputUnsupportedEvent,
-                        format!("HID usage {:#06x} exceeds the keyboard page", code.0),
-                    ));
-                }
-                let hid = code.hid();
-                if hid == 0 {
-                    self.stats.unsupported += 1;
-                    return Err(EasyRemoteError::new(
-                        ErrorCode::InputUnsupportedEvent,
-                        "HID usage 0 is not a key",
-                    ));
-                }
-                let native = match crate::mapping::keycode(hid) {
-                    Some(code) => code,
-                    None => {
-                        self.stats.unsupported += 1;
-                        return Err(EasyRemoteError::new(
-                            ErrorCode::InputUnsupportedEvent,
-                            format!("HID usage {hid:#04x} has no native key code on this platform"),
-                        ));
-                    }
-                };
-                self.dispatch(PlatformEvent::Key {
-                    code: native,
-                    pressed: *pressed,
-                    modifiers: *modifiers,
-                })?;
-                if *pressed {
-                    self.pressed_keys.insert(native);
-                } else {
-                    self.pressed_keys.remove(&native);
-                }
-                Ok(())
-            }
+            } => self.inject_key(code, *pressed, *modifiers),
             InputEvent::Text { text } => {
                 if text.is_empty() {
                     return Ok(());

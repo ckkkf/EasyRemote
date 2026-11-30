@@ -1,5 +1,10 @@
 # EasyTier 网络层深度分析（面向 EasyRemote 复用评估）
 
+> 📌 **调研快照（2026-11-28）**：针对上游源码与竞品的分析，供二开参考，**不是需求依据**。
+> 需求见 [requirements.md](../product/requirements.md)；上游使用方式见
+> [ADR-0009](../architecture/decisions/0009-fork-upstream-stack.md)；源码版本以 `third_party/VERSIONS.md` 为准。
+> 文中"V1.0 承诺 / EasyRemote V1.0"均指旧基线，已作废。
+
 > 源码快照：`main` @ `177107e`（2026-11-28），workspace 版本 `2.7.1`
 > 分析方式：`git clone --depth 1` 到 `/tmp/research/easytier`（48 MB）后阅读真实源码，辅以仓库内 `docs/`、`README_CN.md` 与 GitHub REST API
 > 证据约定：结论后附 `相对路径:行号`；无法从源码或官方文档直接验证的内容统一标注 **待确认**，并在第 8 节汇总

@@ -25,8 +25,9 @@ export const useDevicesStore = create<DevicesState>((set, get) => ({
   load: async (options) => {
     if (!options?.silent) set({ status: get().status === "ready" ? "ready" : "loading", error: null });
     try {
-      const devices = await devicesApi.list();
-      set({ status: "ready", items: devices, error: null, loadedAt: Date.now() });
+      // 第一页足够渲染设备列表；翻页（next_cursor）留给「加载更多」按钮。
+      const page = await devicesApi.list();
+      set({ status: "ready", items: page.items, error: null, loadedAt: Date.now() });
     } catch (err) {
       const apiError = toApiError(err);
       set({ status: "error", error: apiError });

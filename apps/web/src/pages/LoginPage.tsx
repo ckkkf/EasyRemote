@@ -1,6 +1,8 @@
 import { useEffect, useMemo, useState } from "react";
 import { Navigate, useLocation, useNavigate } from "react-router-dom";
 import { ApiError, toApiError } from "../api/errors";
+import { authApi } from "../api/client";
+import type { CaptchaDto } from "../api/types";
 import { useAuthStore } from "../store/auth";
 import { useHealthStore } from "../store/health";
 import { Button, Card, InlineNote, TextField } from "../components/ui";
@@ -13,6 +15,7 @@ interface FormErrors {
   password?: string;
   displayName?: string;
   confirm?: string;
+  captcha?: string;
 }
 
 const EMAIL_RE = /^[^@\s]+@[^@\s]+\.[^@\s]+$/;
@@ -41,11 +44,28 @@ export function LoginPage(): JSX.Element {
   const [confirm, setConfirm] = useState("");
   const [errors, setErrors] = useState<FormErrors>({});
   const [formError, setFormError] = useState<ApiError | null>(null);
+  const [captcha, setCaptcha] = useState<CaptchaDto | null>(null);
+  const [captchaCode, setCaptchaCode] = useState("");
 
   const from = useMemo(() => {
     const state = location.state as { from?: string } | null;
     return state?.from && state.from !== "/login" ? state.from : "/";
   }, [location.state]);
+
+  const refreshCaptcha = async () => {
+    try {
+      setCaptcha(await authApi.captcha());
+      setCaptchaCode("");
+    } catch {
+      // 服务端没开验证码或暂时不可用时，退回「无验证码」表单。
+      setCaptcha(null);
+    }
+  };
+
+  useEffect(() => {
+    void refreshCaptcha();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   useEffect(() => {
     setFormError(null);
@@ -78,6 +98,7 @@ export function LoginPage(): JSX.Element {
       if (displayName.trim().length === 0) next.displayName = "请输入显示名称";
       if (confirm !== password) next.confirm = "两次输入的密码不一致";
     }
+    if (captcha && captchaCode.trim().length === 0) next.captcha = "请输入图形验证码";
     setErrors(next);
     return Object.keys(next).length === 0;
   };
@@ -86,13 +107,16 @@ export function LoginPage(): JSX.Element {
     event.preventDefault();
     setFormError(null);
     if (!validate()) return;
+    const answer = captcha ? { id: captcha.captcha_id, code: captchaCode.trim() } : undefined;
     try {
-      if (mode === "login") await login(email.trim(), password);
-      else await register(email.trim(), password, displayName.trim());
+      if (mode === "login") await login(email.trim(), password, answer);
+      else await register(email.trim(), password, displayName.trim(), answer);
       navigate(from, { replace: true });
     } catch (err) {
       const apiError = err instanceof ApiError ? err : toApiError(err);
       setFormError(apiError);
+      // 验证码一次性：失败后必须换一张。
+      if (captcha) void refreshCaptcha();
     }
   };
 
@@ -243,6 +267,35 @@ export function LoginPage(): JSX.Element {
                   error={errors.confirm}
                   required
                 />
+              ) : null}
+
+              {captcha ? (
+                <div className="auth__captcha">
+                  <TextField
+                    label="图形验证码"
+                    id="captcha"
+                    inputMode="numeric"
+                    autoComplete="off"
+                    value={captchaCode}
+                    onChange={(event) => setCaptchaCode(event.target.value)}
+                    error={errors.captcha}
+                    placeholder="输入右侧数字"
+                    required
+                  />
+                  <button
+                    type="button"
+                    className="auth__captcha-image"
+                    onClick={() => void refreshCaptcha()}
+                    title="看不清？换一张"
+                  >
+                    <img
+                      src={`data:image/png;base64,${captcha.png_base64}`}
+                      alt="图形验证码"
+                      width={150}
+                      height={50}
+                    />
+                  </button>
+                </div>
               ) : null}
 
               <Button type="submit" size="lg" loading={pending} className="auth__submit">

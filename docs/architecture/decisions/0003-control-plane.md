@@ -1,6 +1,7 @@
 # ADR-0003：控制面单体优先
 
-* 状态：已接受
+* 状态：已接受，**部分取代（2026-11-29）**——单体仍成立，但部署形态改为单一官方云（[ADR-0008](0008-single-cloud-saas.md)），
+  存储从 SQLite 改为 Postgres + Redis（[ADR-0011](0011-data-layer-multi-instance.md)）
 * 日期：2026-11-28
 
 ## 决策
@@ -12,6 +13,7 @@ V1 控制面是一个 axum 服务 + SQLite：认证、设备、配对、会话�
 
 * 当前规模下，会话与设备状态强相关，拆服务会引入分布式事务与额外运维；
 * SQLite 足够支撑单机数万设备；写入集中在设备心跳与会话状态，可后续替换 PostgreSQL；
+  → **2026-11-29 已执行替换**：改 Postgres + Redis，见 [ADR-0011](0011-data-layer-multi-instance.md)；
 * 中继与信令同进程便于共享分配表（tag 到两个 peer 槽位），减少一次 RPC。
 
 ## 演进路径

@@ -15,7 +15,9 @@ pub mod reliable;
 pub mod stun;
 
 pub use candidate::{gather, Candidate, CandidateKind};
-pub use media_transport::{BitrateController, Dest, MediaEvent, MediaReceiver, MediaSender, ReceivedFrame};
+pub use media_transport::{
+    BitrateController, Dest, MediaEvent, MediaReceiver, MediaSender, ReceivedFrame,
+};
 pub use path::{HealthMonitor, LatencyBudget, PathKind, PathSnapshot, PathState};
 pub use relay::RelayClient;
 pub use reliable::{FrameReader, ReliableConfig, ReliableReceiver, ReliableSender};

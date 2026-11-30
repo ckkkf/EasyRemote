@@ -7,7 +7,8 @@ license.workspace = true
 [dependencies]
 serde = { workspace = true }
 serde_json = { workspace = true }
-er-core = { workspace = true }
+er-core = { workspace = true, features = ["sqlx"] }
+er-crypto = { workspace = true }
 er-proto = { workspace = true }
 axum = { workspace = true }
 tokio = { workspace = true }
@@ -15,16 +16,20 @@ tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 argon2 = { workspace = true }
 rand = { workspace = true }
-rusqlite = { workspace = true }
+sqlx = { workspace = true }
+redis = { workspace = true }
 hmac = { workspace = true }
 sha2 = { workspace = true }
 hex = { workspace = true }
 base64 = { workspace = true }
+png = { workspace = true }
 thiserror = { workspace = true }
 tower-http = { workspace = true }
 futures-util = { workspace = true }
 bytes = { workspace = true }
 
 [dev-dependencies]
+er-control-client = { workspace = true }
+reqwest = { workspace = true }
 tower = { version = "0.5", features = ["util"] }
 tokio-tungstenite = "0.24"

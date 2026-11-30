@@ -79,7 +79,10 @@ pub struct Frame {
 
 impl Frame {
     pub fn new(kind: FrameKind, payload: impl Into<Bytes>) -> Self {
-        Self { kind, payload: payload.into() }
+        Self {
+            kind,
+            payload: payload.into(),
+        }
     }
 
     /// Serialise into a fresh buffer.
@@ -102,10 +105,16 @@ impl Frame {
     /// Parse a complete frame from a buffer.
     pub fn decode(mut buf: Bytes) -> Result<Self> {
         if buf.len() < HEADER_LEN {
-            return Err(EasyRemoteError::new(ErrorCode::InternalError, "frame truncated"));
+            return Err(EasyRemoteError::new(
+                ErrorCode::InternalError,
+                "frame truncated",
+            ));
         }
         if buf[0..2] != MAGIC {
-            return Err(EasyRemoteError::new(ErrorCode::InternalError, "bad frame magic"));
+            return Err(EasyRemoteError::new(
+                ErrorCode::InternalError,
+                "bad frame magic",
+            ));
         }
         if buf[2] != FRAME_VERSION {
             return Err(EasyRemoteError::new(
@@ -117,10 +126,16 @@ impl Frame {
         buf.advance(4);
         let len = buf.get_u32() as usize;
         if len > MAX_FRAME_LEN {
-            return Err(EasyRemoteError::new(ErrorCode::NetMtuExceeded, "frame too large"));
+            return Err(EasyRemoteError::new(
+                ErrorCode::NetMtuExceeded,
+                "frame too large",
+            ));
         }
         if buf.len() < len {
-            return Err(EasyRemoteError::new(ErrorCode::InternalError, "frame payload truncated"));
+            return Err(EasyRemoteError::new(
+                ErrorCode::InternalError,
+                "frame payload truncated",
+            ));
         }
         let payload = buf.split_to(len);
         Ok(Self { kind, payload })
@@ -129,10 +144,16 @@ impl Frame {
     /// Parse just the header; returns (kind, payload_len) for zero-copy readers.
     pub fn peek_header(header: &[u8]) -> Result<(FrameKind, usize)> {
         if header.len() < HEADER_LEN {
-            return Err(EasyRemoteError::new(ErrorCode::InternalError, "header truncated"));
+            return Err(EasyRemoteError::new(
+                ErrorCode::InternalError,
+                "header truncated",
+            ));
         }
         if header[0..2] != MAGIC {
-            return Err(EasyRemoteError::new(ErrorCode::InternalError, "bad frame magic"));
+            return Err(EasyRemoteError::new(
+                ErrorCode::InternalError,
+                "bad frame magic",
+            ));
         }
         if header[2] != FRAME_VERSION {
             return Err(EasyRemoteError::new(
@@ -143,7 +164,10 @@ impl Frame {
         let kind = FrameKind::from_u8(header[3])?;
         let len = u32::from_be_bytes([header[4], header[5], header[6], header[7]]) as usize;
         if len > MAX_FRAME_LEN {
-            return Err(EasyRemoteError::new(ErrorCode::NetMtuExceeded, "frame too large"));
+            return Err(EasyRemoteError::new(
+                ErrorCode::NetMtuExceeded,
+                "frame too large",
+            ));
         }
         Ok((kind, len))
     }
@@ -173,14 +197,20 @@ mod tests {
 
     #[test]
     fn rejects_bad_magic() {
-        let mut bytes = Frame::new(FrameKind::Control, vec![1, 2, 3]).encode().unwrap().to_vec();
+        let mut bytes = Frame::new(FrameKind::Control, vec![1, 2, 3])
+            .encode()
+            .unwrap()
+            .to_vec();
         bytes[0] = 0;
         assert!(Frame::decode(Bytes::from(bytes)).is_err());
     }
 
     #[test]
     fn rejects_version_mismatch() {
-        let mut bytes = Frame::new(FrameKind::Control, vec![]).encode().unwrap().to_vec();
+        let mut bytes = Frame::new(FrameKind::Control, vec![])
+            .encode()
+            .unwrap()
+            .to_vec();
         bytes[2] = 99;
         let err = Frame::decode(Bytes::from(bytes)).unwrap_err();
         assert_eq!(err.code, ErrorCode::SessionVersionMismatch);
@@ -199,7 +229,10 @@ mod tests {
 
     #[test]
     fn rejects_truncated_payload() {
-        let mut bytes = Frame::new(FrameKind::File, vec![9; 10]).encode().unwrap().to_vec();
+        let mut bytes = Frame::new(FrameKind::File, vec![9; 10])
+            .encode()
+            .unwrap()
+            .to_vec();
         bytes.truncate(bytes.len() - 1);
         assert!(Frame::decode(Bytes::from(bytes)).is_err());
     }

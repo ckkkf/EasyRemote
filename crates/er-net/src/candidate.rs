@@ -40,7 +40,8 @@ impl CandidateKind {
         }
     }
 
-    pub fn from_str(value: &str) -> Option<Self> {
+    /// 解析线上的种类名（`host` / `srflx` / `relay`）。
+    pub fn parse_name(value: &str) -> Option<Self> {
         match value {
             "host" => Some(CandidateKind::Host),
             "srflx" => Some(CandidateKind::ServerReflexive),
@@ -60,7 +61,12 @@ pub struct Candidate {
 
 impl Candidate {
     pub fn host(address: SocketAddr) -> Self {
-        Self { kind: CandidateKind::Host, address, priority: CandidateKind::Host.priority(), related: None }
+        Self {
+            kind: CandidateKind::Host,
+            address,
+            priority: CandidateKind::Host.priority(),
+            related: None,
+        }
     }
 
     pub fn server_reflexive(address: SocketAddr, base: SocketAddr) -> Self {
@@ -73,7 +79,12 @@ impl Candidate {
     }
 
     pub fn relay(address: SocketAddr) -> Self {
-        Self { kind: CandidateKind::Relay, address, priority: CandidateKind::Relay.priority(), related: None }
+        Self {
+            kind: CandidateKind::Relay,
+            address,
+            priority: CandidateKind::Relay.priority(),
+            related: None,
+        }
     }
 
     pub fn to_dto(&self) -> CandidateDto {
@@ -87,11 +98,17 @@ impl Candidate {
     }
 
     pub fn from_dto(dto: &CandidateDto) -> Result<Self> {
-        let kind = CandidateKind::from_str(&dto.kind).ok_or_else(|| {
-            EasyRemoteError::new(ErrorCode::NetNoCandidatePair, format!("unknown candidate kind {}", dto.kind))
+        let kind = CandidateKind::parse_name(&dto.kind).ok_or_else(|| {
+            EasyRemoteError::new(
+                ErrorCode::NetNoCandidatePair,
+                format!("unknown candidate kind {}", dto.kind),
+            )
         })?;
         let address: SocketAddr = dto.address.parse().map_err(|_| {
-            EasyRemoteError::new(ErrorCode::NetNoCandidatePair, format!("bad candidate address {}", dto.address))
+            EasyRemoteError::new(
+                ErrorCode::NetNoCandidatePair,
+                format!("bad candidate address {}", dto.address),
+            )
         })?;
         let related = match &dto.related {
             Some(value) => Some(value.parse().map_err(|_| {
@@ -99,7 +116,12 @@ impl Candidate {
             })?),
             None => None,
         };
-        Ok(Self { kind, address, priority: dto.priority, related })
+        Ok(Self {
+            kind,
+            address,
+            priority: dto.priority,
+            related,
+        })
     }
 }
 
@@ -118,11 +140,7 @@ pub fn local_addresses() -> Vec<IpAddr> {
     if let Ok(interfaces) = if_addrs::get_if_addrs() {
         for iface in interfaces {
             let ip = iface.ip();
-            if ip.is_loopback()
-                || ip.is_unspecified()
-                || ip.is_multicast()
-                || is_link_local(ip)
-            {
+            if ip.is_loopback() || ip.is_unspecified() || ip.is_multicast() || is_link_local(ip) {
                 continue;
             }
             if let IpAddr::V6(v6) = ip {
@@ -160,7 +178,11 @@ pub fn primary_address() -> Option<IpAddr> {
     let socket = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
     // No packet is sent; connect() only selects a route.
     socket.connect("8.8.8.8:80").ok()?;
-    socket.local_addr().ok().map(|a| a.ip()).filter(|ip| !ip.is_unspecified())
+    socket
+        .local_addr()
+        .ok()
+        .map(|a| a.ip())
+        .filter(|ip| !ip.is_unspecified())
 }
 
 /// Gather host candidates for a bound UDP socket.
@@ -186,9 +208,9 @@ pub async fn gather(
     stun_servers: &[String],
     timeout: Duration,
 ) -> Result<Vec<Candidate>> {
-    let local = socket
-        .local_addr()
-        .map_err(|e| EasyRemoteError::new(ErrorCode::NetNoCandidatePair, format!("local addr: {e}")))?;
+    let local = socket.local_addr().map_err(|e| {
+        EasyRemoteError::new(ErrorCode::NetNoCandidatePair, format!("local addr: {e}"))
+    })?;
     let mut candidates = host_candidates(local);
     if !stun_servers.is_empty() {
         match stun::query_any(socket, stun_servers, timeout).await {
@@ -298,7 +320,9 @@ mod tests {
         )
         .await
         .unwrap();
-        assert!(candidates.iter().any(|c| c.kind == CandidateKind::Host && c.address == local));
+        assert!(candidates
+            .iter()
+            .any(|c| c.kind == CandidateKind::Host && c.address == local));
         assert!(candidates
             .iter()
             .any(|c| c.kind == CandidateKind::ServerReflexive && c.address == local));

@@ -351,3 +351,49 @@ export function connectedDuration(state: SessionMachineState, now = Date.now()):
 export function permissionsSummary(permissions: SessionPermissions | null): string {
   return permissions ? describePermissions(permissions).join(" · ") || "无权限" : "—";
 }
+
+/**
+ * 服务端上报的连接路径 → 徽标文案。
+ *
+ * 与 `pathHintLabel` 的区别：那个是**交换候选时猜的**（还没有真正的连接），
+ * 这个是**两端激活后确认的**。所以这里只认 `p2p` / `relay`，
+ * 其他一律返回 null——不知道就说不知道，别显示一个猜的。
+ */
+export function pathKindLabel(
+  kind: "p2p" | "relay" | null | undefined,
+): string | null {
+  switch (kind) {
+    case "p2p":
+      return "直连";
+    case "relay":
+      return "中继";
+    default:
+      return null;
+  }
+}
+
+/** 连接路径 → 徽标色调：中继要显眼（体验明显更差），直连用正常色。 */
+export function pathKindTone(
+  kind: "p2p" | "relay" | null | undefined,
+): "success" | "warning" | null {
+  switch (kind) {
+    case "p2p":
+      return "success";
+    case "relay":
+      return "warning";
+    default:
+      return null;
+  }
+}
+
+/**
+ * 轮换网络密钥前的提示文案。
+ *
+ * 轮换会让**该账号下所有设备**的入网密钥立刻失效、正在跑的会话断开，
+ * 所以这句话必须把后果说清楚——它出现在确认对话框里，用户点之前唯一的信息来源。
+ */
+export function networkRotateWarning(deviceCount: number): string {
+  const scope =
+    deviceCount > 0 ? `该账号下的 ${deviceCount} 台设备` : "该账号下的所有设备";
+  return `轮换后${scope}会立刻失去入网密钥，正在进行的会话会断开；每台设备需要重新入网。确定继续？`;
+}

@@ -1,6 +1,6 @@
 // File-transfer transport for one session.
 //
-// TODO(api): crates/er-proto/src/api.rs defines no file endpoints. The console
+// TODO(G4): crates/er-proto/src/api.rs defines no file endpoints. The console
 // targets the proposed session-scoped routes below; when er-server answers 404
 // or ER-9006 the queue surfaces the failure verbatim instead of pretending the
 // transfer ran. Payloads never leave the browser unless these requests succeed.

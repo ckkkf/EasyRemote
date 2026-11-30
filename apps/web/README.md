@@ -1,9 +1,15 @@
 # EasyRemote Web Console
 
-React + TypeScript + Vite console for the EasyRemote control plane. It is a
-**controller / observer UI**: it consumes the REST contract in
-`crates/er-proto/src/api.rs` and the signalling contract in
-`crates/er-proto/src/control.rs`. It never fabricates session metrics.
+> ⚠️ **定位变更（2026-11-29）**：本控制台从"客户端"降级为**服务端自带的管理台**。
+> 远控画面（WebCodecs + WS 媒体桥）**不再作为产品能力**（拍板 D9）；客户端是 Flutter 应用（ADR-0010）。
+> 需求见 [docs/product/requirements.md](../../docs/product/requirements.md)。
+
+React + TypeScript + Vite console for the EasyRemote control plane.
+
+**现在的定位：管理台。** 账号、设备管理、会话审批、审计查询、版本与运营视图。
+远控画面（WebCodecs + WS 媒体桥）保留代码但**不作为产品能力**——客户端是 Flutter 应用（ADR-0010），
+Web 端不做远控（D9）。控制台消费 `crates/er-proto/src/api.rs` 的 REST 契约与
+`crates/er-proto/src/control.rs` 的信令契约，不编造任何指标。
 
 ## Commands
 

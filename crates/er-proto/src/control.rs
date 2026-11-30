@@ -17,17 +17,34 @@ use serde::{Deserialize, Serialize};
 pub enum SignalClientToServer {
     /// First message on the socket. Authenticates with the device token issued
     /// at device registration.
-    Hello { device_id: DeviceId, device_token: String, protocol_version: u16 },
+    Hello {
+        device_id: DeviceId,
+        device_token: String,
+        protocol_version: u16,
+    },
     /// Application level heartbeat; the server answers with Pong.
     Ping { nonce: u64, sent_at_ms: i64 },
     /// Publish local candidates for a session.
-    Candidates { session_id: SessionId, generation: u32, candidates: Vec<CandidateDto> },
+    Candidates {
+        session_id: SessionId,
+        generation: u32,
+        candidates: Vec<CandidateDto>,
+    },
     /// Host answer to an incoming session request.
-    Approve { session_id: SessionId, pin: Option<String> },
+    Approve {
+        session_id: SessionId,
+        pin: Option<String>,
+    },
     /// Host refusal.
-    Reject { session_id: SessionId, reason: String },
+    Reject {
+        session_id: SessionId,
+        reason: String,
+    },
     /// Either side ends the session.
-    End { session_id: SessionId, reason: String },
+    End {
+        session_id: SessionId,
+        reason: String,
+    },
     /// Ask for the current device presence snapshot.
     Resync,
     /// Graceful close.
@@ -44,9 +61,17 @@ pub enum SignalServerToClient {
         heartbeat_ms: u64,
         protocol_version: u16,
     },
-    Pong { nonce: u64, sent_at_ms: i64, server_time_ms: i64 },
+    Pong {
+        nonce: u64,
+        sent_at_ms: i64,
+        server_time_ms: i64,
+    },
     /// Presence change of another device owned by the same account.
-    Presence { device_id: DeviceId, online: bool, last_seen_ms: i64 },
+    Presence {
+        device_id: DeviceId,
+        online: bool,
+        last_seen_ms: i64,
+    },
     /// A controller asks to connect: the host must approve.
     IncomingSession { session: SessionDto },
     /// Session state transition.
@@ -56,9 +81,16 @@ pub enum SignalServerToClient {
         permissions: SessionPermissions,
     },
     /// Peer candidates arrived.
-    Candidates { session_id: SessionId, generation: u32, candidates: Vec<CandidateDto> },
+    Candidates {
+        session_id: SessionId,
+        generation: u32,
+        candidates: Vec<CandidateDto>,
+    },
     /// Relay allocation is ready for this session.
-    Relay { session_id: SessionId, relay: RelayAllocation },
+    Relay {
+        session_id: SessionId,
+        relay: RelayAllocation,
+    },
     /// Server-side error; the socket stays usable unless fatal is true.
     Error {
         code: er_core::error::ErrorCode,
@@ -98,7 +130,10 @@ mod tests {
         };
         let json = serde_json::to_string(&msg).unwrap();
         let back: SignalServerToClient = serde_json::from_str(&json).unwrap();
-        assert!(matches!(back, SignalServerToClient::Presence { online: true, .. }));
+        assert!(matches!(
+            back,
+            SignalServerToClient::Presence { online: true, .. }
+        ));
     }
 
     #[test]

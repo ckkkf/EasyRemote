@@ -17,6 +17,8 @@
 //! can stream from it.
 
 pub mod config;
+pub mod gate;
+pub mod permissions;
 pub mod process;
 
 pub use config::{SunshineConfig, SunshineError, PORT_BLOCK};

@@ -26,8 +26,13 @@ interface AuthState {
   error: ApiError | null;
   pending: boolean;
   init: () => Promise<void>;
-  login: (email: string, password: string) => Promise<void>;
-  register: (email: string, password: string, displayName: string) => Promise<void>;
+  login: (email: string, password: string, captcha?: { id: string; code: string }) => Promise<void>;
+  register: (
+    email: string,
+    password: string,
+    displayName: string,
+    captcha?: { id: string; code: string },
+  ) => Promise<void>;
   logout: () => Promise<void>;
   applyTokenPair: (pair: TokenPair) => void;
   clearSession: () => void;
@@ -103,10 +108,16 @@ export const useAuthStore = create<AuthState>((set, get) => ({
     }
   },
 
-  login: async (email, password) => {
+  login: async (email, password, captcha) => {
     set({ pending: true, error: null });
     try {
-      const pair = await authApi.login({ email, password, device_hint: "web-console" });
+      const pair = await authApi.login({
+        identifier: email,
+        password,
+        captcha_id: captcha?.id,
+        captcha_code: captcha?.code,
+        device_hint: "web-console",
+      });
       get().applyTokenPair(pair);
       set({ status: "authenticated", pending: false, unverified: false });
     } catch (err) {
@@ -116,10 +127,16 @@ export const useAuthStore = create<AuthState>((set, get) => ({
     }
   },
 
-  register: async (email, password, displayName) => {
+  register: async (email, password, displayName, captcha) => {
     set({ pending: true, error: null });
     try {
-      const pair = await authApi.register({ email, password, display_name: displayName });
+      const pair = await authApi.register({
+        email,
+        password,
+        display_name: displayName,
+        captcha_id: captcha?.id,
+        captcha_code: captcha?.code,
+      });
       get().applyTokenPair(pair);
       set({ status: "authenticated", pending: false, unverified: false });
     } catch (err) {

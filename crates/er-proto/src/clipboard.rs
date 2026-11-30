@@ -5,8 +5,8 @@
 //! file lists) are deliberately absent from the wire format until a platform
 //! backend exists for them.
 
-use er_core::ids::DeviceId;
 use er_core::error::{EasyRemoteError, ErrorCode, Result};
+use er_core::ids::DeviceId;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -84,7 +84,12 @@ impl ClipboardUpdate {
     pub fn new(seq: u64, origin: DeviceId, content: ClipboardContent) -> Result<Self> {
         content.validate()?;
         let digest_hex = hex::encode(content.digest());
-        Ok(Self { seq, origin, content, digest_hex })
+        Ok(Self {
+            seq,
+            origin,
+            content,
+            digest_hex,
+        })
     }
 
     /// Verify the self-describing digest matches the payload.
@@ -107,8 +112,12 @@ mod tests {
 
     #[test]
     fn digest_is_line_ending_agnostic() {
-        let a = ClipboardContent::Text { text: "line1\r\nline2".into() };
-        let b = ClipboardContent::Text { text: "line1\nline2".into() };
+        let a = ClipboardContent::Text {
+            text: "line1\r\nline2".into(),
+        };
+        let b = ClipboardContent::Text {
+            text: "line1\nline2".into(),
+        };
         assert_eq!(a.digest(), b.digest());
     }
 
@@ -121,14 +130,18 @@ mod tests {
 
     #[test]
     fn oversize_is_rejected() {
-        let big = ClipboardContent::Text { text: "x".repeat(MAX_TEXT_BYTES + 1) };
+        let big = ClipboardContent::Text {
+            text: "x".repeat(MAX_TEXT_BYTES + 1),
+        };
         let err = big.validate().unwrap_err();
         assert_eq!(err.code, ErrorCode::ClipboardPayloadTooLarge);
     }
 
     #[test]
     fn nul_is_rejected() {
-        let bad = ClipboardContent::Text { text: "a\u{0}b".into() };
+        let bad = ClipboardContent::Text {
+            text: "a\u{0}b".into(),
+        };
         assert!(bad.validate().is_err());
     }
 
@@ -138,7 +151,9 @@ mod tests {
         let update = ClipboardUpdate::new(
             7,
             origin,
-            ClipboardContent::Text { text: "hello".into() },
+            ClipboardContent::Text {
+                text: "hello".into(),
+            },
         )
         .unwrap();
         update.verify().unwrap();
@@ -147,7 +162,9 @@ mod tests {
         assert_eq!(back, update);
 
         let mut tampered = update.clone();
-        tampered.content = ClipboardContent::Text { text: "tampered".into() };
+        tampered.content = ClipboardContent::Text {
+            text: "tampered".into(),
+        };
         assert!(tampered.verify().is_err());
     }
 }

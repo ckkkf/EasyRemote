@@ -84,7 +84,7 @@ impl<'a> BitReader<'a> {
     /// Signed Exp-Golomb code.
     pub fn se(&mut self) -> Result<i32> {
         let value = self.ue()?;
-        let magnitude = ((value + 1) / 2) as i32;
+        let magnitude = value.div_ceil(2) as i32;
         Ok(if value % 2 == 0 {
             -magnitude
         } else {

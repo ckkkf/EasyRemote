@@ -4,14 +4,13 @@
 //! modification-time field of an offer; all transfer timing uses
 //! [`tokio::time::Instant`] so that tests can run on a virtual clock.
 
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::UNIX_EPOCH;
 
-/// Milliseconds since the Unix epoch, saturating at 0 on clock skew.
+/// Milliseconds since the Unix epoch.
+///
+/// 唯一实现在 [`er_core::time::now_ms`]（R6）。
 pub fn now_ms() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0)
+    er_core::time::now_ms()
 }
 
 /// Modification time of a file in milliseconds since the Unix epoch (0 if the

@@ -54,11 +54,33 @@ impl Default for MeshConfig {
 }
 
 impl MeshConfig {
-    /// Derive a stable network identity from an account id.
+    /// 用**服务端签发**的网络身份构造配置（P5-T3）。
     ///
-    /// Every device of one account must land in the same network, and no device
-    /// should have to type a name or a secret, so both are a hash of the account
-    /// id. Changing the account changes the network.
+    /// 服务端是唯一权威：网名、密钥、网段、peers 全部来自 bootstrap 响应，
+    /// 客户端不再自己派生——否则密钥轮换（P5-T2）永远追不上。
+    pub fn from_server(
+        network_name: impl Into<String>,
+        network_secret: impl Into<String>,
+        network_cidr: impl Into<String>,
+        peers: Vec<String>,
+        ipv4: Option<Ipv4Addr>,
+        hostname: impl Into<String>,
+    ) -> Self {
+        Self {
+            network_name: network_name.into(),
+            network_secret: network_secret.into(),
+            network_cidr: network_cidr.into(),
+            peers,
+            ipv4,
+            hostname: hostname.into(),
+            ..Default::default()
+        }
+    }
+
+    /// 从账号 id 派生网络身份——**仅用于离线自检/单机测试**（P5-T3 降级）。
+    ///
+    /// 产品路径必须用 [MeshConfig::from_server]：派生出来的密钥无法被服务端轮换，
+    /// 也无法参与 ACL 撤销。
     pub fn for_account(account_id: &str, hostname: impl Into<String>) -> Self {
         use sha2::{Digest, Sha256};
         let mut hasher = Sha256::new();
@@ -106,7 +128,11 @@ impl MeshConfig {
             None => out.push_str("dhcp = true\n"),
         }
         if !self.listeners.is_empty() {
-            let list: Vec<String> = self.listeners.iter().map(|l| format!("\"{}\"", l)).collect();
+            let list: Vec<String> = self
+                .listeners
+                .iter()
+                .map(|l| format!("\"{}\"", l))
+                .collect();
             out.push_str(&format!("listeners = [{}]\n", list.join(", ")));
         }
         out.push_str("\n[network_identity]\n");
@@ -128,12 +154,19 @@ pub fn parse_cidr(value: &str) -> Option<(u32, u8)> {
     if prefix > 32 {
         return None;
     }
-    let octets: Vec<u8> = addr.split('.').map(|p| p.parse::<u8>().ok()).collect::<Option<Vec<u8>>>()?;
+    let octets: Vec<u8> = addr
+        .split('.')
+        .map(|p| p.parse::<u8>().ok())
+        .collect::<Option<Vec<u8>>>()?;
     if octets.len() != 4 {
         return None;
     }
     let raw = u32::from_be_bytes([octets[0], octets[1], octets[2], octets[3]]);
-    let mask = if prefix == 0 { 0 } else { u32::MAX << (32 - prefix) };
+    let mask = if prefix == 0 {
+        0
+    } else {
+        u32::MAX << (32 - prefix)
+    };
     Some((raw & mask, prefix))
 }
 #[cfg(test)]
@@ -147,7 +180,10 @@ mod tests {
         let c = MeshConfig::for_account("usr_2", "mac");
         assert_eq!(a.network_name, b.network_name, "same account, same network");
         assert_eq!(a.network_secret, b.network_secret);
-        assert_ne!(a.network_name, c.network_name, "different account, different network");
+        assert_ne!(
+            a.network_name, c.network_name,
+            "different account, different network"
+        );
         assert!(a.network_name.starts_with("er-"));
         assert_eq!(a.network_name.len(), 19);
         assert_eq!(a.network_secret.len(), 32);
@@ -163,7 +199,10 @@ mod tests {
         assert!(toml.contains("[network_identity]"));
         assert!(toml.contains("[[peer]]"));
         assert!(toml.contains("[flags]"));
-        assert!(!toml.contains("dhcp = true"), "a fixed address replaces dhcp");
+        assert!(
+            !toml.contains("dhcp = true"),
+            "a fixed address replaces dhcp"
+        );
     }
 
     #[test]

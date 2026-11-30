@@ -1,3 +1,5 @@
+//! 产品中继（ADR-0015 / N22：与 `er-net::relay` 二选一时保留**这一个**）。
+//!
 //! UDP relay.
 //!
 //! Wire format of every datagram:
@@ -428,6 +430,78 @@ mod tests {
         assert_eq!(relay.prune_expired(now + 120_000), 1);
         assert_eq!(relay.allocation_count(), 0);
         assert_eq!(relay.prune_expired(now + 120_000), 0);
+    }
+
+    /// 会话之间不能互相干扰：别人的租约既不该被我的分配挤掉，
+    /// 也不该被我的释放清掉——否则一个会话能间接踢掉另一个会话的中继。
+    #[tokio::test]
+    async fn allocations_are_isolated_between_sessions() {
+        let relay = RelayService::bind(test_config(), b"relay-test-secret-0123456789".to_vec())
+            .await
+            .unwrap();
+        let now = now_ms();
+        let mine = SessionId::generate();
+        let theirs = SessionId::generate();
+        let my_allocation = relay.allocate(mine, now).unwrap();
+        let their_allocation = relay.allocate(theirs, now).unwrap();
+        assert_ne!(my_allocation.tag, their_allocation.tag);
+        assert_eq!(relay.allocation_count(), 2);
+
+        // 我再分配一次（会 retain 一遍表），对方的租约必须还在。
+        let _ = relay.allocate(mine, now).unwrap();
+        assert!(
+            relay.lease_info(theirs, now).is_some(),
+            "another session's lease must survive my reallocation"
+        );
+
+        // 释放我的：只掉我这一条。
+        assert_eq!(relay.release_session(mine), 1);
+        assert!(relay.lease_info(mine, now).is_none());
+        assert!(
+            relay.lease_info(theirs, now).is_some(),
+            "releasing one session must not touch another"
+        );
+        assert_eq!(relay.release_session(theirs), 1);
+        assert_eq!(relay.allocation_count(), 0);
+    }
+
+    /// 过期之后即使没 prune，`lease_info` 也不能再返回租约。
+    #[tokio::test]
+    async fn an_expired_lease_is_not_reported_even_before_pruning() {
+        let relay = RelayService::bind(test_config(), b"relay-test-secret-0123456789".to_vec())
+            .await
+            .unwrap();
+        let session = SessionId::generate();
+        let now = now_ms();
+        relay.allocate(session, now).unwrap();
+        let after_ttl = now + 120_000;
+        assert!(
+            relay.lease_info(session, after_ttl).is_none(),
+            "an expired lease must not be reported"
+        );
+        // 表里还在（等清理），但对调用方已经不可见。
+        assert_eq!(relay.allocation_count(), 1);
+        assert_eq!(relay.prune_expired(after_ttl), 1);
+    }
+
+    /// 标签不能是 0，且在大量分配下不重复。
+    #[tokio::test]
+    async fn tags_are_nonzero_and_unique() {
+        let relay = RelayService::bind(test_config(), b"relay-test-secret-0123456789".to_vec())
+            .await
+            .unwrap();
+        let now = now_ms();
+        let mut tags = std::collections::HashSet::new();
+        for _ in 0..200 {
+            let allocation = relay.allocate(SessionId::generate(), now).unwrap();
+            assert_ne!(allocation.tag, 0, "tag 0 must never be handed out");
+            assert!(
+                tags.insert(allocation.tag),
+                "duplicate tag {}",
+                allocation.tag
+            );
+        }
+        assert_eq!(relay.allocation_count(), 200);
     }
 
     #[tokio::test]

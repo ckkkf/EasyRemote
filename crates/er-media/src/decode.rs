@@ -394,7 +394,7 @@ impl FfmpegDecoder {
             if nal_type(nal) != crate::annexb::nal_type::SPS {
                 continue;
             }
-            let info = match parse_sps(&nal) {
+            let info = match parse_sps(nal) {
                 Ok(info) => info,
                 Err(err) => {
                     tracing::warn!(%err, "ignoring an unparsable SPS");

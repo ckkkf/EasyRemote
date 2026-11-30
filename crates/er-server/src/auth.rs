@@ -27,7 +27,7 @@ use serde::{Deserialize, Serialize};
 /// Access token type marker.
 pub const ACCESS_TOKEN_TYPE: &str = "access";
 /// Prefix of opaque device tokens.
-pub const DEVICE_TOKEN_PREFIX: &str = "erd";
+pub use er_proto::signature::DEVICE_TOKEN_PREFIX;
 /// Prefix of opaque refresh tokens.
 pub const REFRESH_TOKEN_PREFIX: &str = "rt";
 const JWT_HEADER_JSON: &str = r#"{"alg":"HS256","typ":"JWT"}"#;
@@ -143,6 +143,46 @@ pub fn normalize_email(email: &str) -> Result<String> {
     Ok(email)
 }
 
+/// 用户名规则：3–32 位，小写字母/数字/点/下划线/连字符，必须以字母或数字开头。
+pub fn normalize_username(raw: &str) -> Result<String> {
+    let name = raw.trim().to_ascii_lowercase();
+    let len = name.chars().count();
+    let starts_ok = name
+        .chars()
+        .next()
+        .map(|c| c.is_ascii_alphanumeric())
+        .unwrap_or(false);
+    let chars_ok = name
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'));
+    if !(3..=32).contains(&len) || !starts_ok || !chars_ok {
+        return Err(EasyRemoteError::new(
+            crate::error::BAD_REQUEST,
+            "username must be 3-32 characters of a-z, 0-9, dot, underscore or dash",
+        ));
+    }
+    Ok(name)
+}
+
+/// 由邮箱本地部分派生一个合法用户名（冲突时调用方追加后缀）。
+pub fn username_from_email(email: &str) -> String {
+    let local = email.split('@').next().unwrap_or("user");
+    let cleaned: String = local
+        .chars()
+        .map(|c| {
+            let lower = c.to_ascii_lowercase();
+            if lower.is_ascii_alphanumeric() || matches!(lower, '.' | '_' | '-') {
+                lower
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let trimmed = cleaned.trim_matches(|c| matches!(c, '.' | '_' | '-'));
+    let candidate = if trimmed.len() >= 3 { trimmed } else { "user" };
+    candidate.chars().take(32).collect()
+}
+
 /// Validate and trim a display name.
 pub fn normalize_display_name(name: &str) -> Result<String> {
     let name = name.trim();
@@ -167,7 +207,7 @@ pub fn issue_access_token(
         sub: user_id.to_string(),
         exp: issued_at.saturating_add(ttl_secs as i64),
         iat: issued_at,
-        jti: hex::encode(&random_bytes(12)),
+        jti: hex::encode(random_bytes(12)),
         typ: ACCESS_TOKEN_TYPE.to_string(),
     };
     let payload = serde_json::to_vec(&claims)?;
@@ -332,7 +372,8 @@ impl AuthContext {
     }
 }
 
-fn bearer_token(headers: &HeaderMap) -> Option<String> {
+/// 从 Authorization 头取 Bearer 令牌（鉴权与设备守卫共用）。
+pub fn bearer_token(headers: &HeaderMap) -> Option<String> {
     let raw = headers
         .get(axum::http::header::AUTHORIZATION)?
         .to_str()
@@ -356,9 +397,7 @@ pub async fn authenticate(state: &AppState, headers: &HeaderMap) -> Result<AuthC
     })?;
     if token.starts_with(&format!("{DEVICE_TOKEN_PREFIX}_")) {
         let token_hash = device_token_hash(&token);
-        let device = state
-            .db
-            .call_domain(move |conn| Ok(db::find_device_by_token_hash(conn, &token_hash)?))
+        let device = db::find_device_by_token_hash(state.db.pool(), &token_hash)
             .await?
             .ok_or_else(|| {
                 EasyRemoteError::new(ErrorCode::AuthTokenInvalid, "unknown device token")
@@ -369,19 +408,26 @@ pub async fn authenticate(state: &AppState, headers: &HeaderMap) -> Result<AuthC
                 "device token was revoked",
             ));
         }
-        let user = state
-            .db
-            .call_domain(move |conn| Ok(db::find_user_by_id(conn, device.user_id)?))
+        let user = db::find_user_by_id(state.db.pool(), device.user_id)
             .await?
             .ok_or_else(|| {
                 EasyRemoteError::new(ErrorCode::AuthTokenInvalid, "device owner no longer exists")
             })?;
+        // 封禁与版本门禁对设备令牌同样生效（T2/T9）：不能靠「设备已配对」绕过。
+        if user.status == "banned" {
+            return Err(EasyRemoteError::new(
+                ErrorCode::AuthForbidden,
+                "account is banned",
+            ));
+        }
+        if crate::util::version_is_older(&device.app_version, &state.config.min_client_version) {
+            return Err(EasyRemoteError::new(
+                ErrorCode::ClientVersionTooOld,
+                "this client version is no longer supported; please update",
+            ));
+        }
         let seen = now_ms();
-        if let Err(err) = state
-            .db
-            .call_domain(move |conn| Ok(db::touch_device(conn, device.id, seen)?))
-            .await
-        {
+        if let Err(err) = db::touch_device(state.db.pool(), device.id, seen).await {
             tracing::warn!(error = %err, "failed to update device last_seen");
         }
         return Ok(AuthContext {
@@ -392,13 +438,17 @@ pub async fn authenticate(state: &AppState, headers: &HeaderMap) -> Result<AuthC
 
     let claims = verify_access_token(state.config.jwt_secret.as_bytes(), &token, now_ms())?;
     let user_id = claims.user_id()?;
-    let user = state
-        .db
-        .call_domain(move |conn| Ok(db::find_user_by_id(conn, user_id)?))
+    let user = db::find_user_by_id(state.db.pool(), user_id)
         .await?
         .ok_or_else(|| {
             EasyRemoteError::new(ErrorCode::AuthTokenInvalid, "unknown token subject")
         })?;
+    if user.status == "banned" {
+        return Err(EasyRemoteError::new(
+            ErrorCode::AuthForbidden,
+            "account is banned",
+        ));
+    }
     Ok(AuthContext { user, device: None })
 }
 
@@ -409,9 +459,7 @@ pub async fn verify_device_token(
     raw_token: &str,
 ) -> Result<DeviceRecord> {
     let token_hash = device_token_hash(raw_token);
-    let device = state
-        .db
-        .call_domain(move |conn| Ok(db::find_device_by_token_hash(conn, &token_hash)?))
+    let device = db::find_device_by_token_hash(state.db.pool(), &token_hash)
         .await?
         .ok_or_else(|| EasyRemoteError::new(ErrorCode::AuthTokenInvalid, "unknown device token"))?;
     if device.id != device_id {
@@ -462,8 +510,7 @@ pub async fn issue_token_pair(
         used_at: None,
         revoked: false,
     };
-    db.call_domain(move |conn| Ok(db::insert_refresh(conn, &record)?))
-        .await?;
+    db::insert_refresh(db.pool(), &record).await?;
     Ok(TokenPair {
         access_token: issued.token,
         refresh_token: refresh.raw,
@@ -485,12 +532,9 @@ pub async fn rotate_refresh_token(
 ) -> Result<(TokenPair, UserRecord)> {
     let jti = parse_refresh_token(raw_token)?;
     let lookup = jti.clone();
-    let record = db
-        .call_domain(move |conn| Ok(db::find_refresh(conn, &lookup)?))
-        .await?
-        .ok_or_else(|| {
-            EasyRemoteError::new(ErrorCode::AuthTokenInvalid, "unknown refresh token")
-        })?;
+    let record = db::find_refresh(db.pool(), &lookup).await?.ok_or_else(|| {
+        EasyRemoteError::new(ErrorCode::AuthTokenInvalid, "unknown refresh token")
+    })?;
     if !refresh_token_matches(&record.token_hash, raw_token) {
         return Err(EasyRemoteError::new(
             ErrorCode::AuthTokenInvalid,
@@ -499,8 +543,7 @@ pub async fn rotate_refresh_token(
     }
     if record.revoked || record.used_at.is_some() {
         let family = record.family_id.clone();
-        db.call_domain(move |conn| Ok(db::revoke_family(conn, &family)?))
-            .await?;
+        db::revoke_family(db.pool(), &family).await?;
         tracing::warn!(user_id = %record.user_id, family = %record.family_id, "refresh token reuse detected");
         return Err(EasyRemoteError::new(
             ErrorCode::AuthRefreshReuse,
@@ -509,29 +552,24 @@ pub async fn rotate_refresh_token(
     }
     if record.expires_at <= now {
         let revoked = record.jti.clone();
-        db.call_domain(move |conn| Ok(db::revoke_refresh(conn, &revoked)?))
-            .await?;
+        db::revoke_refresh(db.pool(), &revoked).await?;
         return Err(EasyRemoteError::new(
             ErrorCode::AuthTokenExpired,
             "refresh token expired",
         ));
     }
     let used_jti = record.jti.clone();
-    let marked = db
-        .call_domain(move |conn| Ok(db::mark_refresh_used(conn, &used_jti, now)?))
-        .await?;
+    let marked = db::mark_refresh_used(db.pool(), &used_jti, now).await?;
     if marked == 0 {
         let family = record.family_id.clone();
-        db.call_domain(move |conn| Ok(db::revoke_family(conn, &family)?))
-            .await?;
+        db::revoke_family(db.pool(), &family).await?;
         return Err(EasyRemoteError::new(
             ErrorCode::AuthRefreshReuse,
             "refresh token raced with another use",
         ));
     }
     let user_id = record.user_id;
-    let user = db
-        .call_domain(move |conn| Ok(db::find_user_by_id(conn, user_id)?))
+    let user = db::find_user_by_id(db.pool(), user_id)
         .await?
         .ok_or_else(|| {
             EasyRemoteError::new(ErrorCode::AuthTokenInvalid, "unknown refresh subject")
@@ -628,6 +666,75 @@ mod tests {
         );
     }
 
+    /// JWT 最经典的攻击：把 header 的 `alg` 改成 `none`，签名留空。
+    /// 校验器必须**先看 alg**，不能因为「没有签名就没什么可验」而放行。
+    #[test]
+    fn the_alg_none_attack_is_rejected() {
+        let user = UserId::generate();
+        let issued = issue_access_token(SECRET, user, 900, now()).unwrap();
+        let payload = issued.token.split('.').nth(1).expect("payload");
+        for header in [
+            r#"{"alg":"none","typ":"JWT"}"#,
+            r#"{"alg":"None","typ":"JWT"}"#,
+            r#"{"alg":"RS256","typ":"JWT"}"#,
+            r#"{"alg":"HS512","typ":"JWT"}"#,
+        ] {
+            // 空签名版本。
+            let unsigned = format!("{}.{}.{}", b64url_encode(header.as_bytes()), payload, "");
+            assert_eq!(
+                verify_access_token(SECRET, &unsigned, now())
+                    .unwrap_err()
+                    .code,
+                ErrorCode::AuthTokenInvalid,
+                "header {header} with an empty signature must be rejected"
+            );
+            // 拿 HS256 的签名冒充（alg 混淆）。
+            let input = format!("{}.{}", b64url_encode(header.as_bytes()), payload);
+            let signature = hmac_sha256(SECRET, input.as_bytes());
+            let confused = format!("{input}.{}", b64url_encode(&signature));
+            assert_eq!(
+                verify_access_token(SECRET, &confused, now())
+                    .unwrap_err()
+                    .code,
+                ErrorCode::AuthTokenInvalid,
+                "header {header} must be rejected even with a valid HS256 signature"
+            );
+        }
+    }
+
+    /// 过期的边界是「`exp <= now` 即失效」：正好到期那一刻不能再过。
+    #[test]
+    fn the_expiry_boundary_is_inclusive() {
+        let user = UserId::generate();
+        let issued = issue_access_token(SECRET, user, 60, now()).unwrap();
+        let exp_ms = issued.claims.exp * 1000;
+        // 到期前一秒仍然有效。
+        assert!(verify_access_token(SECRET, &issued.token, exp_ms - 1000).is_ok());
+        // 正好到期：失效。
+        assert_eq!(
+            verify_access_token(SECRET, &issued.token, exp_ms)
+                .unwrap_err()
+                .code,
+            ErrorCode::AuthTokenExpired
+        );
+    }
+
+    /// header 不是 JSON 或不是合法 base64 时给 AUTH_TOKEN_INVALID，不能 panic。
+    #[test]
+    fn malformed_headers_are_rejected_without_panicking() {
+        let user = UserId::generate();
+        let issued = issue_access_token(SECRET, user, 900, now()).unwrap();
+        let payload = issued.token.split('.').nth(1).expect("payload");
+        for header in ["!!!", "bm90LWpzb24", "e30"] {
+            let token = format!("{header}.{payload}.");
+            assert_eq!(
+                verify_access_token(SECRET, &token, now()).unwrap_err().code,
+                ErrorCode::AuthTokenInvalid,
+                "header {header} must be rejected"
+            );
+        }
+    }
+
     #[test]
     fn password_hash_verifies_and_rejects() {
         let hash = hash_password("correct horse").unwrap();
@@ -665,6 +772,22 @@ mod tests {
     }
 
     #[test]
+    fn username_rules() {
+        assert_eq!(normalize_username("  Ada.Dev ").unwrap(), "ada.dev");
+        assert!(normalize_username("ab").is_err());
+        assert!(normalize_username("_ada").is_err());
+        assert!(normalize_username("ada dev").is_err());
+        assert!(normalize_username(&"a".repeat(33)).is_err());
+        assert_eq!(
+            username_from_email("Ada.Lovelace@example.com"),
+            "ada.lovelace"
+        );
+        // 非法字符被替换，且不会留下首尾的分隔符。
+        assert_eq!(username_from_email("a+b@example.com"), "a_b");
+        assert_eq!(username_from_email("x@example.com"), "user");
+    }
+
+    #[test]
     fn refresh_token_shape_and_matching() {
         let generated = generate_refresh_token();
         assert!(generated.raw.starts_with("rt_"));
@@ -686,18 +809,18 @@ mod tests {
 
     #[tokio::test]
     async fn refresh_rotation_and_reuse_detection() {
-        let db = Db::open_in_memory().unwrap();
+        let db = Db::for_test().await.unwrap();
         let user = UserRecord {
             id: UserId::generate(),
             email: "r@example.com".into(),
+            username: "r".into(),
             display_name: "R".into(),
             password_hash: "x".into(),
+            status: "active".into(),
             created_at: now(),
         };
         let user_clone = user.clone();
-        db.call_domain(move |conn| Ok(db::insert_user(conn, &user_clone)?))
-            .await
-            .unwrap();
+        db::insert_user(db.pool(), &user_clone).await.unwrap();
         let first = issue_token_pair(&db, "secret-0123456789", 900, 86_400, &user, None, now())
             .await
             .unwrap();

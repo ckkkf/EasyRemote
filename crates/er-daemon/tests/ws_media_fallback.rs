@@ -28,10 +28,14 @@ use std::time::{Duration, Instant};
 use tokio::net::UdpSocket;
 
 fn encode_units(count: usize) -> Vec<(Vec<u8>, bool)> {
-    let capture = CaptureConfig { width: 160, height: 90, fps: 10, ..Default::default() };
+    let capture = CaptureConfig {
+        width: 160,
+        height: 90,
+        fps: 10,
+        ..Default::default()
+    };
     let mut source = SyntheticSource::new(capture).expect("synthetic source");
-    let mut encoder =
-        FfmpegEncoder::new(EncoderConfig::new(160, 90, 10, 400)).expect("encoder");
+    let mut encoder = FfmpegEncoder::new(EncoderConfig::new(160, 90, 10, 400)).expect("encoder");
     let mut units: Vec<(Vec<u8>, bool)> = Vec::new();
     while units.len() < count {
         let frame = source.next_frame().expect("capture frame");
@@ -60,8 +64,11 @@ async fn establish_pair(host_config: SessionConfig, controller_config: SessionCo
     let host_identity = DeviceIdentity::generate();
     let controller_identity = DeviceIdentity::generate();
     let host_socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.expect("host socket"));
-    let controller_socket =
-        Arc::new(UdpSocket::bind("127.0.0.1:0").await.expect("controller socket"));
+    let controller_socket = Arc::new(
+        UdpSocket::bind("127.0.0.1:0")
+            .await
+            .expect("controller socket"),
+    );
     let host_addr = host_socket.local_addr().expect("host addr");
     let controller_addr = controller_socket.local_addr().expect("controller addr");
 
@@ -75,7 +82,19 @@ async fn establish_pair(host_config: SessionConfig, controller_config: SessionCo
         let identity = host_identity.clone();
         let peer = controller_identity.noise_static_public();
         let ticket = ticket.clone();
-        async move { establish_host(socket, host_addr, &identity, Some(peer), &ticket, host_config, None, 0).await }
+        async move {
+            establish_host(
+                socket,
+                host_addr,
+                &identity,
+                Some(peer),
+                &ticket,
+                host_config,
+                None,
+                0,
+            )
+            .await
+        }
     });
     let (controller, path) = establish_controller(
         Arc::clone(&controller_socket),
@@ -97,14 +116,20 @@ async fn establish_pair(host_config: SessionConfig, controller_config: SessionCo
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn fallback_frames_reach_the_peer_and_input_still_crosses() {
     let session_id = SessionId::generate();
-    let mut host_config = SessionConfig::new(Role::Host, session_id, "127.0.0.1:9".parse().unwrap());
+    let mut host_config =
+        SessionConfig::new(Role::Host, session_id, "127.0.0.1:9".parse().unwrap());
     host_config.ws_media = WsMediaConfig::enabled();
     let mut controller_config =
         SessionConfig::new(Role::Controller, session_id, "127.0.0.1:9".parse().unwrap());
     controller_config.handshake_timeout = Duration::from_secs(3);
 
-    let Pair { mut host, mut controller } = establish_pair(host_config, controller_config).await;
-    let units = tokio::task::spawn_blocking(move || encode_units(6)).await.expect("encode task");
+    let Pair {
+        mut host,
+        mut controller,
+    } = establish_pair(host_config, controller_config).await;
+    let units = tokio::task::spawn_blocking(move || encode_units(6))
+        .await
+        .expect("encode task");
     assert_eq!(units.len(), 6);
 
     // Controller: collect the fallback frames, then send one input event.
@@ -113,13 +138,22 @@ async fn fallback_frames_reach_the_peer_and_input_still_crosses() {
         let mut payloads: Vec<(u32, bool, u64, Vec<u8>)> = Vec::new();
         while payloads.len() < 6 {
             let remaining = deadline.saturating_duration_since(Instant::now());
-            assert!(!remaining.is_zero(), "timed out after {} frames", payloads.len());
+            assert!(
+                !remaining.is_zero(),
+                "timed out after {} frames",
+                payloads.len()
+            );
             match tokio::time::timeout(remaining, controller.events.recv()).await {
                 Ok(Some(er_agent::session::SessionEvent::ControlFrame(frame)))
                     if frame.kind == FrameKind::Video =>
                 {
                     let (header, data) = WsVideoHeader::decode(&frame.payload).expect("header");
-                    payloads.push((header.frame_id, header.keyframe, header.timestamp_us, data.to_vec()));
+                    payloads.push((
+                        header.frame_id,
+                        header.keyframe,
+                        header.timestamp_us,
+                        data.to_vec(),
+                    ));
                 }
                 Ok(Some(_)) => continue,
                 Ok(None) => panic!("controller events ended after {} frames", payloads.len()),
@@ -155,7 +189,12 @@ async fn fallback_frames_reach_the_peer_and_input_still_crosses() {
 
     for (index, (data, keyframe)) in units.iter().enumerate() {
         let outcome = host
-            .send_video_ws(data, *keyframe, index as u64 * 33_000, WsVideoCodec::AvcAnnexB)
+            .send_video_ws(
+                data,
+                *keyframe,
+                index as u64 * 33_000,
+                WsVideoCodec::AvcAnnexB,
+            )
             .await
             .expect("queue fallback frame")
             .is_queued();
@@ -170,8 +209,9 @@ async fn fallback_frames_reach_the_peer_and_input_still_crosses() {
             Ok(Some(er_agent::session::SessionEvent::ControlFrame(frame)))
                 if frame.kind == FrameKind::Control =>
             {
-                if let Ok(PeerMessage::Input { event: InputEvent::Key { code, pressed, .. } }) =
-                    PeerMessage::decode(&frame.payload)
+                if let Ok(PeerMessage::Input {
+                    event: InputEvent::Key { code, pressed, .. },
+                }) = PeerMessage::decode(&frame.payload)
                 {
                     assert_eq!(code, KeyCode::new(0x04));
                     assert!(pressed);
@@ -181,10 +221,17 @@ async fn fallback_frames_reach_the_peer_and_input_still_crosses() {
             _ => continue,
         }
     }
-    assert!(got_input, "the input event never crossed the reliable channel");
+    assert!(
+        got_input,
+        "the input event never crossed the reliable channel"
+    );
     host.send_control(er_proto::framing::Frame::new(
         FrameKind::Control,
-        PeerMessage::End { reason: "test-done".into() }.encode().expect("end"),
+        PeerMessage::End {
+            reason: "test-done".into(),
+        }
+        .encode()
+        .expect("end"),
     ))
     .await
     .expect("end");
@@ -192,8 +239,15 @@ async fn fallback_frames_reach_the_peer_and_input_still_crosses() {
     let payloads = controller_task.await.expect("controller task");
     assert_eq!(payloads.len(), 6, "every fallback frame must arrive");
     for (index, (frame_id, keyframe, timestamp_us, data)) in payloads.iter().enumerate() {
-        assert_eq!(*frame_id, index as u32, "frame ids must be monotonic and gapless");
-        assert_eq!(*timestamp_us, index as u64 * 33_000, "timestamps must be the queued ones");
+        assert_eq!(
+            *frame_id, index as u32,
+            "frame ids must be monotonic and gapless"
+        );
+        assert_eq!(
+            *timestamp_us,
+            index as u64 * 33_000,
+            "timestamps must be the queued ones"
+        );
         if index == 0 {
             assert!(*keyframe, "the stream must open with a keyframe");
         }
@@ -212,7 +266,10 @@ async fn fallback_frames_reach_the_peer_and_input_still_crosses() {
         stats = host.ws_media_stats();
     }
     assert_eq!(stats.frames_queued, 6);
-    assert_eq!(stats.inflight_bytes, 0, "queued bytes must be released: {stats:?}");
+    assert_eq!(
+        stats.inflight_bytes, 0,
+        "queued bytes must be released: {stats:?}"
+    );
     assert_eq!(stats.frames_dropped_backpressure, 0);
     println!("ws media stats: {stats:?}");
 }
@@ -225,9 +282,15 @@ async fn a_disabled_fallback_sends_nothing() {
     let mut controller_config =
         SessionConfig::new(Role::Controller, session_id, "127.0.0.1:9".parse().unwrap());
     controller_config.handshake_timeout = Duration::from_secs(3);
-    let Pair { host, mut controller } = establish_pair(host_config, controller_config).await;
+    let Pair {
+        host,
+        mut controller,
+    } = establish_pair(host_config, controller_config).await;
 
-    match host.send_video_ws(b"payload", true, 0, WsVideoCodec::AvcAnnexB).await {
+    match host
+        .send_video_ws(b"payload", true, 0, WsVideoCodec::AvcAnnexB)
+        .await
+    {
         Ok(WsMediaSend::Disabled) => {}
         other => panic!("expected the disabled outcome, got {other:?}"),
     }
@@ -249,7 +312,10 @@ async fn a_disabled_fallback_sends_nothing() {
         0,
         "a disabled channel must not queue anything"
     );
-    match host.send_video_ws(b"payload", true, 0, WsVideoCodec::AvcAnnexB).await {
+    match host
+        .send_video_ws(b"payload", true, 0, WsVideoCodec::AvcAnnexB)
+        .await
+    {
         Ok(WsMediaSend::Disabled) => {}
         other => panic!("expected the disabled outcome, got {other:?}"),
     }

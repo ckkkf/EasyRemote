@@ -1,6 +1,9 @@
 import { describe, expect, it } from "vitest";
 import {
   computePathHint,
+  networkRotateWarning,
+  pathKindLabel,
+  pathKindTone,
   initialSessionState,
   isTerminalPhase,
   pathHintLabel,
@@ -178,5 +181,38 @@ describe("session state machine", () => {
     expect(phaseFromSessionState("rejected")).toBe("rejected");
     expect(sessionPhaseLabel("awaiting_approval")).toBe("等待对方批准");
     expect(sessionPhaseLabel("connected")).toBe("已连接");
+  });
+});
+
+describe("服务端上报的连接路径", () => {
+  it("p2p 显示直连、relay 显示中继", () => {
+    expect(pathKindLabel("p2p")).toBe("直连");
+    expect(pathKindLabel("relay")).toBe("中继");
+  });
+
+  it("还没上报时不显示，而不是猜一个", () => {
+    expect(pathKindLabel(null)).toBeNull();
+    expect(pathKindLabel(undefined)).toBeNull();
+  });
+
+  it("中继用警告色，直连用正常色", () => {
+    // 中继能连上但体验差一截，徽标要让用户一眼看出来。
+    expect(pathKindTone("relay")).toBe("warning");
+    expect(pathKindTone("p2p")).toBe("success");
+    expect(pathKindTone(null)).toBeNull();
+  });
+});
+
+describe("网络密钥轮换的提示", () => {
+  it("说清后果：所有设备要重新入网、会话会断", () => {
+    const text = networkRotateWarning(3);
+    expect(text).toContain("3 台设备");
+    expect(text).toContain("会话会断开");
+    expect(text).toContain("重新入网");
+  });
+
+  it("没有设备时也不说「0 台设备」", () => {
+    expect(networkRotateWarning(0)).toContain("所有设备");
+    expect(networkRotateWarning(0)).not.toContain("0 台");
   });
 });

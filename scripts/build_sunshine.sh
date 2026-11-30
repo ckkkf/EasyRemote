@@ -1,37 +1,47 @@
-#!/bin/sh
-# Build the vendored Sunshine (host-side capture/encode/stream engine).
+#!/usr/bin/env bash
+# 从 third_party/Sunshine 源码构建被控端（P6-T1）。
 #
-# Sunshine is compiled from third_party/Sunshine as part of the EasyRemote
-# build; we do not ship their prebuilt release.
+# 产物：build/sunshine/sunshine（macOS 还会打成 Sunshine.app）。
+# 我们不使用系统里已安装的 Sunshine：版本、补丁、配置都必须由本仓库控制（G25）。
 #
-# Requirements on macOS:
-#   brew install cmake pkgconf boost nlohmann-json miniupnpc pcre2 opus ffmpeg
+# 用法：
+#   ./scripts/build_sunshine.sh [--clean]
 #
-# Usage: ./scripts/build_sunshine.sh [build-dir]
-set -eu
+# 依赖：cmake >= 3.25、C++23 编译器、平台 SDK（macOS: Xcode CLT；Windows: VS 2022）。
+set -euo pipefail
 
-here=$(cd "$(dirname "$0")/.." && pwd)
-build="${1:-$here/build/sunshine}"
-src="$here/third_party/Sunshine"
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+SRC="$ROOT/third_party/Sunshine"
+BUILD="$ROOT/build/sunshine"
 
-if [ ! -d "$src" ]; then
-  echo "Sunshine is not vendored; run scripts/vendor_upstreams.sh" >&2
+if [ ! -d "$SRC" ]; then
+  echo "third_party/Sunshine 不存在：先初始化子模块" >&2
   exit 1
 fi
 
-ICU_LIB=$(ls -d /opt/homebrew/opt/icu4c/lib 2>/dev/null || true)
+if ! command -v cmake >/dev/null 2>&1; then
+  echo "缺少 cmake（>= 3.25）" >&2
+  exit 1
+fi
 
-echo "==> configuring"
-cmake -S "$src" -B "$build" \
+if [ "${1:-}" = "--clean" ]; then
+  rm -rf "$BUILD"
+fi
+
+mkdir -p "$BUILD"
+cmake -S "$SRC" -B "$BUILD" \
   -DCMAKE_BUILD_TYPE=Release \
-  -DCMAKE_PREFIX_PATH="/opt/homebrew${ICU_LIB:+;$ICU_LIB/..}" \
-  ${ICU_LIB:+-DCMAKE_EXE_LINKER_FLAGS="-L$ICU_LIB"} \
   -DSUNSHINE_ENABLE_TRAY=OFF \
-  -DSUNSHINE_ENABLE_TESTS=OFF \
-  -DBUILD_TESTING=OFF
+  -DSUNSHINE_ENABLE_CUDA=OFF \
+  -DSUNSHINE_PUBLISHER_NAME=EasyRemote
 
-echo "==> building"
-cmake --build "$build" --config Release -j "$(sysctl -n hw.ncpu 2>/dev/null || echo 4)"
+cmake --build "$BUILD" --config Release --parallel "$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 4)"
 
-echo "==> built:"
-ls -lh "$build/Sunshine.app/Contents/MacOS/Sunshine" 2>/dev/null || ls -lh "$build/sunshine"
+# 统一产物路径：bundled_binary() 只认这里（P6-T2）。
+BIN="$(find "$BUILD" -maxdepth 4 -type f \( -name sunshine -o -name sunshine.exe \) -perm -u+x | head -n1)"
+if [ -z "${BIN:-}" ]; then
+  echo "构建完成但没找到 sunshine 可执行文件，检查 CMake 输出" >&2
+  exit 1
+fi
+cp -f "$BIN" "$BUILD/$(basename "$BIN")"
+echo "OK: $BUILD/$(basename "$BIN")"

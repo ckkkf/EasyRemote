@@ -1,456 +1,212 @@
-# 客户端架构
+# 客户端架构（2026-11-29 重写）
 
-> 上游文档：[总体架构](overview.md)。本文展开客户端侧（`crates/er-core` … `crates/er-agent` 与 `apps/web`）的 crate 依赖、平台适配、线程模型、Web 边界、移动端 FFI 计划与构建产物。
+> 对齐 [需求基线 V2.0](../product/requirements.md) 第 2、5、7 节。
+> 决策：[ADR-0009](decisions/0009-fork-upstream-stack.md)（上游二开）、[ADR-0010](decisions/0010-client-stack-flutter.md)（Flutter）、
+> [ADR-0012](decisions/0012-client-hardening.md)（客户端不可信）。
 >
-> 全部结论基于 2026-11-28 的工作树。与 [server-architecture](server-architecture.md) 的分工：控制面在那边，客户端只描述"我这一侧怎么跑"。
+> 核实基准：2026-11-29 工作树。
 
-## 目录
+## 0. 一页结论
 
-- [1. 客户端由哪些东西组成](#1-客户端由哪些东西组成)
-- [2. Rust crate 依赖图](#2-rust-crate-依赖图)
-- [3. 各 crate 在客户端中的职责](#3-各-crate-在客户端中的职责)
-- [4. 平台适配层](#4-平台适配层)
-- [5. 线程与异步模型](#5-线程与异步模型)
-- [6. 一次会话在客户端内部的运行形态](#6-一次会话在客户端内部的运行形态)
-- [7. Web 客户端边界](#7-web-客户端边界)
-- [8. 移动端 FFI 计划（未实现）](#8-移动端-ffi-计划未实现)
-- [9. 构建产物与打包](#9-构建产物与打包)
-- [10. 已知限制](#10-已知限制)
+客户端 = **Flutter 外壳 + Rust 核心**。Dart 只画界面；协议、鉴权、网络、解码、文件与剪贴板全在 Rust。
 
----
-
-## 1. 客户端由哪些东西组成
-
-客户端不是"一个 App"，而是**一套库 + 若干外壳**：
-
-```
-┌────────────────────────────── 外壳（现在都不存在，除 Web） ──────────────────────────────┐
-│  macOS/Windows/Linux 桌面壳（计划：托盘 + 窗口 + 本地回环 Web UI）                          │
-│  Android/iOS 壳（计划：Flutter + FFI）        CLI（er-cli，当前只打印版本）                │
-└───────────────────────────────────────┬────────────────────────────────────────────────┘
-                                        │ 调用 Rust API（未来：FFI / 本地 HTTP）
-┌───────────────────────────────────────▼────────────────────────────────────────────────┐
-│ 客户端核心库                                                                             │
-│   er-agent  会话编排（握手、可靠流、媒体通道）                                             │
-│   er-net    网络（候选/STUN/路径/中继/可靠流/媒体收发）                                     │
-│   er-crypto 身份与加密（Noise、AEAD、票据、密钥存储）                                       │
-│   er-media  采集/编码/解码（ffmpeg 子进程）                                                │
-│   er-input  输入注入（平台后端）                                                           │
-│   er-files / er-clipboard  数据服务                                                       │
-│   er-proto / er-core  协议与基础设施                                                       │
-└──────────────────────────────────────────────────────────────────────────────────────────┘
-```
-
-**当前现实**：只有 Web 外壳（`apps/web`，React 控制台）与库层存在。桌面/移动壳、托盘、安装包、自动更新都没有代码。
-
----
-
-## 2. Rust crate 依赖图
-
-### 2.1 真实依赖（来自各 `Cargo.toml`）
-
-```
-er-core        （无内部依赖）
-   ▲
-   ├── er-proto        → er-core
-   ├── er-crypto       → er-core
-   ├── er-media        → er-core, er-proto
-   ├── er-files        → er-core, er-proto
-   ├── er-input        → er-core, er-proto
-   ├── er-clipboard    → er-core, er-proto
-   ├── er-net          → er-core, er-proto, er-crypto
-   ├── er-server       → er-core, er-proto   （不依赖 er-crypto/net/agent）
-   ├── er-agent        → er-core, er-proto, er-crypto, er-net, er-files, er-clipboard, er-media, er-input
-   └── er-cli          → er-core, er-proto, er-crypto, er-net, er-agent, er-files
-```
-
-说明：
-- `er-cli` **已经**依赖 `er-agent`/`er-net`/`er-files`，说明它被设计成"能跑自检和会话"的入口，但目前 `main.rs` 只打印版本（`er_core::version::APP_VERSION`），属于未接线的壳。
-- `er-server` 不依赖 `er-crypto`：票据签名/校验在 `er-server/src/ticket.rs` 里用 `hmac`+`sha2` 自行实现（这也是 [security](security.md) 第 6 节要讨论的双实现问题）。
-- 没有 crate 依赖 `er-server`：客户端不可能"顺手"引用服务端类型。
-
-### 2.2 允许与禁止的依赖方向
-
-| 方向 | 允许 | 理由 |
+| 关注点 | 主路径 | legacy（保留不扩展） |
 |---|---|---|
-| `er-agent` → 所有库 crate | ✅ | 编排层需要看到全部能力 |
-| `er-net` → `er-crypto` | ✅（仅 AEAD 调用） | 数据报逐包加密 |
-| `er-media` → `er-net` | ❌ | 媒体管线不关心传输；否则换传输会牵动编解码 |
-| `er-files` → `er-net` | ❌ | 文件服务只产出 `FileMessage`/`ChunkHeader`，由会话层封帧 |
-| `er-input` → `er-agent` | ❌ | 平台层不回引编排层 |
-| 任意库 → `er-server` | ❌ | 客户端不编译控制面 |
+| 组网 | `er-mesh`（EasyTier 进程内） | `er-net`（自研 STUN/打洞/可靠流） |
+| 串流 | `er-stream`（moonlight-common-c）+ Sunshine | `er-media`（ffmpeg 采集编码） |
+| 会话编排 | GameStream + 服务端下发的建连参数 | `er-agent`（Noise 会话） |
+| 输入注入 | **Sunshine 自己做** | `er-input` 的注入后端 |
+| 文件 / 剪贴板 | 虚拟网内的独立数据服务（见 §6.3） | `er-files`/`er-clipboard` 走 legacy 控制流 |
 
----
+## 0.1 实现现状（2026-11-29）
+
+| 层 | 状态 | 位置 |
+|---|---|---|
+| Flutter 工程 | ✅ 已建 | `apps/client`（`flutter analyze` 0 issue、28 条用例） |
+| 页面：登录（含验证码） | ✅ | `lib/pages/login_page.dart` |
+| 页面：设备列表（在线/策略/设备码） | ✅ | `lib/pages/devices_page.dart` |
+| 页面：连接中（三方式状态机） | ✅ | `lib/pages/connect_page.dart` + `lib/state/connect_machine.dart` |
+| 页面：设置 / 诊断 / 历史 | ✅ | `settings_page.dart` / `diagnostics_page.dart` / `history_page.dart` |
+| 页面：权限引导 | ✅ | `permissions_page.dart`（探测来自 `er-sunshine::permissions`） |
+| 页面：全屏远控 | ⛔ 待 T2 | 依赖原生纹理插件 |
+| Rust 门面 | ✅（不含 FRB 代码生成） | `crates/er-client-api` |
+| 纹理插件（D3D11/IOSurface/SurfaceTexture） | ⛔ 待做 | 唯一必须自研的图形代码 |
+| 托盘 / 自启 / 打包 | ⛔ 待做 | 平台原生 |
+
+**错误呈现**：Dart 侧只按 ER 码渲染中文文案（`lib/api/errors.dart`），未知码显示「未知错误（ER-xxxx）」并带 request_id，不暴露服务端原文。
+码取自响应体的 `er_code`（`ER-xxxx`）；老服务端没有该字段时退回 `code`（SCREAMING_SNAKE 名），此时会落到「未知错误」——这正是加 `er_code` 的原因。
+
+**安全姿态**：release 用 `lto=thin` + `strip` + `codegen-units=1`；控制面地址由 `--dart-define=ER_API_BASE` 构建期注入，源码不硬编码；`er-client-api::security_posture` 检测调试器与符号（只上报，不阻断）。
+
+## 1. 组成
+
+```
+┌──────────────────── Flutter 应用（Windows / macOS / Android）────────────────────┐
+│ 页面：登录 · 设备列表 · 连接中 · 全屏远控 · 设置 · 诊断                            │
+│ 托盘：常驻、连接申请弹窗、一键暂停被控、状态提示                                    │
+│ 视频：Texture ← 原生 GPU surface（D3D11 / IOSurface / SurfaceTexture）             │
+└───────────────────────────────┬──────────────────────────────────────────────────┘
+                                │ flutter_rust_bridge（命令 / 流 / 裸指针帧）
+┌───────────────────────────────▼──────────────────────────────────────────────────┐
+│ Rust 核心                                                                         │
+│   er-client-api（已建）：bridge 门面，聚合下面所有能力                              │
+│   er-stream      moonlight-common-c 源码编译 + FFI（拉流、输入、统计）              │
+│   er-pairing     GameStream 配对（按 Sunshine nvhttp.cpp 实现）                    │
+│   er-sunshine    托管 Sunshine 子进程（采集/编码/推流由它做）                       │
+│   er-mesh        EasyTier 进程内组网                                               │
+│   er-files / er-clipboard  文件与剪贴板引擎                                        │
+│   er-core / er-proto       错误码、ID、配置、线格式                                 │
+└──────────────────────────────────────────────────────────────────────────────────┘
+```
+
+## 2. crate 依赖图（来自各 `Cargo.toml`）
+
+```
+er-core （无内部依赖）
+ ├── er-proto        → er-core
+ ├── er-crypto       → er-core
+ ├── er-pairing      → er-core
+ ├── er-sunshine     → er-core
+ ├── er-files        → er-core, er-proto
+ ├── er-input        → er-core, er-proto
+ ├── er-clipboard    → er-core, er-proto
+ ├── er-mesh         → er-core（+ easytier-ffi，进程内）
+ ├── er-stream       → er-core, er-pairing（+ moonlight-common-c 编译产物）
+ ├── er-media        → er-core, er-proto                      [legacy]
+ ├── er-net          → er-core, er-proto, er-crypto            [legacy]
+ ├── er-agent        → er-core, er-proto, er-crypto, er-net,
+ │                     er-files, er-clipboard, er-media, er-input   [legacy]
+ ├── er-server       → er-core, er-proto（+ axum / sqlx / redis）
+ ├── er-daemon       → er-core, er-proto, er-crypto, er-net, er-agent, er-mesh,
+ │                     er-media, er-files, er-clipboard, er-input
+ ├── er-hostd        → er-daemon, er-sunshine, er-agent, er-media, er-input, er-clipboard
+ ├── er-control      → er-daemon, er-stream, er-pairing, er-agent, er-files, er-clipboard
+ └── er-cli          → er-core, er-proto, er-crypto, er-net, er-agent, er-files, er-media
+```
+
+**依赖规则**：`er-core` 不依赖任何人；库 crate 不依赖 `er-server`；客户端不编译服务端代码。
 
 ## 3. 各 crate 在客户端中的职责
 
-| crate | 客户端角色 | 关键类型 | 线程模型 | 状态 |
-|---|---|---|---|---|
-| `er-core` | 配置、错误码、ID、日志 | `ClientConfig`（含 `NetworkConfig`/`CaptureConfig`/`StreamConfig`/`AudioConfig`/`FileConfig`/`ClipboardConfig`/`InputConfig`/`LogConfig`/`ControlConfig`）、`ErrorCode`、`Id128` | 无状态 | 已实现 |
-| `er-proto` | 全部线上类型 | `PeerMessage`、`Frame`、`MediaHeader`、`Feedback`、`FileOffer`、`ClipboardUpdate`、`InputEvent`、`Capabilities` | 无状态 | 已实现 |
-| `er-crypto` | 设备身份、握手、记录层 | `DeviceIdentity`、`PeerHandshake`、`SessionKeys`、`RecordSender/Receiver`、`PacketSender/Receiver`、`ReplayWindow`、`SecretStore` | 纯 CPU，调用方线程 | 已实现 |
-| `er-net` | 网络 | `candidate::gather`、`stun::query_any`、`ReliableSender/Receiver`、`MediaSender/Receiver`、`BitrateController`、`HealthMonitor`、`RelayClient` | `ReliableSender/Receiver` 无异步；`MediaSender` 需要 `tokio::net::UdpSocket` | 多数已实现，选路/降级未接 |
-| `er-media` | 采集与编解码 | `FrameSource`、`MacFfmpegCapture`、`FfmpegEncoder`、`FfmpegDecoder`、`FfmpegAudioEncoder`、`ProbeReport` | **同步阻塞**，必须专用线程 | macOS 采集+编解码已实现 |
-| `er-input` | 注入 | `InputSession`、`PlatformPoster`、`RateLimiter`、`DisplayLayout` | 同步；平台 API 需主线程/特定线程（见 4.3） | macOS 已实现 |
-| `er-files` | 文件 | `FileSender`、`FileReceiver`、`run_sender`、`run_receiver` | 异步（`tokio::fs` + 64 KiB 缓冲流式 SHA-256；哈希在异步任务内计算，未走 `spawn_blocking`） | 已实现 |
-| `er-clipboard` | 剪贴板 | `ClipboardSync`、`ClipboardBackend`、`ClipboardPermission` | 异步外壳 + `spawn_blocking` 包同步后端 | 已实现（仅文本/仅 macOS） |
-| `er-agent` | 编排 | `establish`、`SessionHandle`、`SessionEvent`、`SessionRunner`、`selftest::run` | 一个 tokio 任务 + 若干 mpsc | 会话层已实现 |
-
----
-
-## 4. 平台适配层
-
-### 4.1 条件编译矩阵
-
-| 能力 | macOS | Windows | Linux | Android | iOS | Web |
-|---|---|---|---|---|---|---|
-| 屏幕采集 | `capture/macos_ffmpeg.rs`（avfoundation） | 无（`backends.rs` 只探测 gdigrab） | 无（只探测 x11grab） | 无 | 无 | 无 |
-| 合成源 | `capture/synthetic.rs`（所有平台编译，仅测试） | 同左 | 同左 | 同左 | 同左 | — |
-| 编码 | ffmpeg：`h264_videotoolbox` → `libx264` | ffmpeg 候选：`h264_nvenc/qsv/amf/libx264`（未验证） | ffmpeg 候选：`h264_vaapi/nvenc/libx264` | 无 | 无 | 无 |
-| 解码 | `FfmpegDecoder`（H.264） | 同左 | 同左 | 无 | 无 | 无（计划 WebCodecs） |
-| 输入注入 | `backend/macos.rs`（CGEventPost） | `backend/windows.rs`（SendInput） | `backend/linux.rs`（uinput+evdev） | 无 | 无 | 不可用 |
-| 剪贴板 | `backend.rs`（pbcopy/pbpaste） | `UnsupportedBackend` → `ER-9006` | 同 Windows | 无 | 无 | 受限 |
-| 密钥存储 | 0600 JSON（`secrets.rs`） | 同左 | 同左 | 计划 Keystore | 计划 Keychain | 无 |
-
-`er-input/src/backend/mod.rs` 对不支持的平台直接 `compile_error!`，所以"Android 编译 er-input"会在编译期失败——这是有意的：移动端不通过 `er-input` 注入。
-
-### 4.2 能力探测而非硬编码
-
-`er-media::backends::ProbeReport` 是本项目"不写死平台能力"的落点：
-
-- 运行 `ffmpeg -version` 拿版本，`ffmpeg -encoders`/`-decoders` 拿清单，`-list_devices` 拿采集设备；
-- `SCREEN_INPUT_FORMAT` 按平台常量：macOS `avfoundation`、Windows `gdigrab`、其他 `x11grab`；
-- `H264_CANDIDATES` 按平台给出优先级顺序；
-- `ProbeReport::cached()` 用 `OnceLock` 缓存，避免每次编码都 spawn 进程；
-- `capability::apply_to_capabilities` 把探测结果写进 `Capabilities`，**空列表就表示"这台机器什么都做不了"**，不允许用假值填充。
-
-注册设备时应发送探测后的 `Capabilities`，而不是 `Capabilities::baseline()`——后者只是占位（`os_version` 为空、编码器列表为空），代码注释明确写着"must never be sent as if it were probed"。
-
-### 4.3 平台后端的线程亲和性
-
-| 平台 | 约束 | 代码现状 |
+| crate | 职责 | 状态 |
 |---|---|---|
-| macOS CoreGraphics | `CGEventPost` 可在任意线程调用，但需要辅助功能授权；`has_permission()`/`request_permission()` 暴露给 UI | 已实现 |
-| macOS pbcopy/pbpaste | 每次调用 spawn 一个子进程，阻塞；必须放 `spawn_blocking` | 已实现（`engine.rs` 里就是这么做的） |
-| Windows SendInput | 需要与目标窗口同会话（Session 0 隔离问题）；UIPI 会静默失败 | 代码存在，未验证 |
-| Linux uinput | 需要 `/dev/uinput` 写权限（root 或 uinput 组）；Wayland 需要 portal/libei | 代码存在，未验证 |
-| Android/iOS | 无实现 | — |
+| `er-core` | ID、错误码、配置模型、日志与脱敏 | 主干 |
+| `er-proto` | REST/WS 契约、对等消息、媒体头、文件块、输入事件 | 主干（对等/媒体部分 legacy） |
+| `er-crypto` | 设备身份、密钥存储、AEAD 原语 | 主干（Noise 会话 legacy） |
+| `er-pairing` | GameStream 配对协议（salt+PIN → AES → 挑战 → 证书） | **主路径** |
+| `er-stream` | moonlight-common-c 编译 + 绑定；拉流、输入、统计 | **主路径** |
+| `er-control stream` | MJPEG 验证壳，只用于调试握手/解码/输入链路 | 调试（P8 后标 legacy） |
+| `er-sunshine` | 定位/启动/托管 Sunshine 子进程，注入配置，读本地状态 | **主路径**（待改源码构建） |
+| `er-mesh` | EasyTier 实例管理：配置生成、启动、停止、状态 | **主路径** |
+| `er-files` | 分块传输、断点续传、SHA-256 校验、路径沙箱 | 可用 |
+| `er-clipboard` | 文本同步、去重、回环抑制、权限闸门 | 可用 |
+| `er-input` | HID 映射表、坐标几何、限速 | **映射表复用**；注入后端在 GameStream 路径下由 Sunshine 承担 |
+| `er-media` | ffmpeg 采集/编码/解码 | legacy |
+| `er-net` | STUN、候选、打洞、可靠流、媒体分片 | legacy |
+| `er-agent` | Noise 会话编排、WS 媒体桥 | legacy |
+| `er-daemon` | 双端运行时（采集→编码、解码统计）、节点公共逻辑 | 过渡形态 |
+| `er-hostd` / `er-control` | 命令行主机/控制端 | 过渡形态，功能并入 Flutter 客户端后退役 |
+| `er-cli` | `doctor` / `selftest` 诊断 | 保留 |
 
----
+## 4. Flutter ↔ Rust 分工
 
-## 5. 线程与异步模型
+| 层 | 放什么 | 不放什么 |
+|---|---|---|
+| Dart | 页面、状态管理、动画、本地偏好、错误文案展示 | 协议解析、鉴权、密钥、解码、权限判定 |
+| bridge | 命令（登录、列设备、建会话）、流（连接状态、帧元数据、日志）、裸指针帧 | 业务规则 |
+| Rust | HTTP/WS 客户端、EasyTier 实例、Sunshine 托管、GameStream、解码回调、输入编码、文件/剪贴板、凭据存储 | UI 布局、文案 |
 
-### 5.1 为什么 `er-media` 是同步的
+**理由**：Dart 的字符串与结构比 Rust 好提取（ADR-0012）；协议与判定放 Rust，逆向成本更高。
 
-`er-media` 的每次"取一帧 / 编一帧 / 解一帧"本质是**阻塞管道读写**：
+## 5. 平台适配
 
-- 采集：`ffmpeg -f avfoundation … -pix_fmt bgra -f rawvideo -` 的 stdout；
-- 编码：往 `ffmpeg` stdin 写裸帧，从 stdout 读 Annex-B；
-- 解码：往 `ffmpeg` stdin 写 Annex-B，从 stdout 读裸图。
-
-把它包成 `async` 只会把阻塞调用挪进线程池，还多一层 future 开销。因此 `er-media/src/lib.rs` 明确写了"The crate is intentionally synchronous… Async callers (er-agent) should run a pipeline on a dedicated thread"。
-
-**结论（必须遵守）**：每个采集/编码/解码实例占用**一个专用 OS 线程**（外加 ffmpeg 子进程与其内部线程）。一个典型的被控端会话至少需要：
-
-| 线程/任务 | 归属 | 数量 | 说明 |
+| 能力 | Windows | macOS | Android |
 |---|---|---|---|
-| tokio runtime worker | 进程级 | 默认（≈CPU 核数） | 网络、文件、剪贴板、WS |
-| 采集线程 | `er-media` 调用方 | 1 | 驱动 `FrameSource::next_frame()` |
-| 编码线程 | `er-media` 调用方 | 1 | 驱动 `Encoder::push_frame()` |
-| 编码器读线程 | `FfmpegEncoder::start` 内部 | 1 | `read_nals` 从 stdout 切 NAL |
-| 采集读线程 | `MacFfmpegCapture` 内部 | 1 | 从 stdout 切帧，经 `SyncSender` 交给采集线程 |
-| 解码线程（主控端） | `er-media` 调用方 | 1 | 驱动 `Decoder::push_data()` |
-| 解码器读线程 | `FfmpegDecoder` 内部 | 1 | 从 stdout 读 rawvideo |
-| 会话任务 | `er-agent` | 1 | `SessionRunner::run`（`tokio::spawn`） |
+| 视频表面 | D3D11 shared texture → Flutter GPU surface | Metal / IOSurface → Flutter GPU surface | SurfaceTexture → Flutter Texture |
+| 输入采集 | 原生窗口消息 + 相对鼠标锁定 | NSView 事件 + CGAssociateMouseAndMouseCursorPosition | 触摸手势 + 软键盘 |
+| 托盘 | 系统托盘（tray_manager） | 菜单栏（NSStatusItem） | 前台服务通知 |
+| 自启 | 注册表 Run / 计划任务 | SMAppService | 不做（系统限制） |
+| 权限 | UIPI（同权限级才能注入管理员窗口） | 屏幕录制 + 辅助功能 | 前台服务 + 通知权限 |
+| 打包 | MSIX / Inno + Authenticode | .app + dmg + 公证 | AAB / APK + v2 签名 |
 
-设计约束：**采集/编码线程绝不 await**。它们把 `EncodedFrame` 通过 `tokio::sync::mpsc`（或 `blocking_send`）交给会话任务，会话任务负责分片与加密发送。
+**Sunshine 作为 sidecar**：随安装包分发（从 `third_party/` 源码构建），由客户端拉起与托管；
+用户不需要单独安装 Sunshine，也看不到它的 Web UI（ADR-0009 红线）。
 
-### 5.2 会话任务内部结构（`er-agent/src/session.rs`）
+## 6. 一次连接在客户端内的流程
 
-```
-                       ┌──────────────── SessionRunner::run() ────────────────┐
-  UdpSocket.recv_from ─► on_datagram()                                            │
-        ▲                 ├─ MediaKind::Control → control_in.open → Ack? / ReliableReceiver
-        │                 │                        → FrameReader → SessionEvent::ControlFrame
-        │                 ├─ MediaKind::Video/Audio → MediaReceiver::push → SessionEvent::Video
-        │                 └─ MediaKind::Handshake/Probe/Feedback → 忽略（由别处负责）
-        │                                                                        │
-  control_rx.recv() ─────► Frame::encode() → ReliableSender::enqueue              │
-  video_rx.recv() ───────► MediaSender::send_frame(Video/Audio)                  │
-  feedback_rx.recv() ────► MediaSender::send_feedback()                          │
-  tick(10ms) ────────────► ReliableSender::poll(now) → send_control_body()        │
-                           + 每 20ms 发一次 current_ack()                        │
-                           + MediaReceiver::tick() 过期未完成帧                    │
-                       └──────────────────────────────────────────────────────┘
-```
+### 6.1 启动
 
-关键细节（都能在代码里核对）：
+1. 读本地凭据（设备身份、设备令牌）；
+2. `GET /client/bootstrap` 拿接入点、EasyTier 入网配置、串流参数模板、版本与功能开关；
+3. `er-mesh` 启动 EasyTier 实例（用户无感，无网络设置界面）；
+4. 连 `/api/v1/ws`，上报 presence。
 
-- `tick` 周期 10ms；ACK 至多每 20ms 一次（`last_ack.elapsed() >= 20ms`）。
-- 控制报文用独立 `PacketSender`/`PacketReceiver`，nonce 前缀固定 `[0xC0,0x01,0x00,0x00]`（出）与 `[0xC0,0x01,0x00,0x01]`（入），密钥按方向不同——所以前缀相同也不会 nonce 复用。
-- 视频/音频共享 `media` 密钥，但音频前缀 = 媒体前缀末字节 `^ 0x01`。
-- `session_tag` = `SessionId` 前 4 字节（大端）。
-- 会话任务只接受来自 `self.remote` 的数据报，其他源直接丢弃。
+### 6.2 发起连接
 
-### 5.3 通道容量与背压
+1. 用户在设备列表点"连接"（或输入 9 位设备码）；
+2. `POST /sessions`，按被控端策略走验证码 / 免密 / 等弹窗；
+3. approved 后拿到一次性建连参数（对端虚拟 IP、串流端口、配对 PIN）；
+4. 首次连接：`er-pairing` 用 PIN 完成配对；之后凭证书直连；
+5. `er-stream` 拉流 → 解码回调 → Flutter 纹理上屏；
+6. 输入：Flutter 捕获 → Rust 编码 → moonlight-common-c 发送。
 
-| 通道 | 容量 | 满时行为 | 依据 |
-|---|---|---|---|
-| `SessionHandle.events` | 256 | `send` 会 await（背压到会话任务） | `mpsc::channel(256)` |
-| `control_out` | 256 | 同上 | 同上 |
-| `video_out` | 64 | 同上（≈1 秒 60fps 的缓冲） | `mpsc::channel(64)` |
-| `feedback_out` | 16 | 同上 | `mpsc::channel(16)` |
-| 可靠流 in-flight | 64 段 | `ReliableSender::poll` 停止发新段 | `ReliableConfig::window = 64` |
-| 编码器待确认帧 | 90 | `push_frame` 返回 `ER-5005` | `MAX_PENDING_FRAMES = 90` |
-| 采集帧队列 | `SyncSender`（`MacFfmpegCapture` 内） | 采集线程阻塞（丢帧由 OS/编码器决定） | 见 `macos_ffmpeg.rs` |
+### 6.3 文件与剪贴板（独立通道）
 
-**注意**：`video_out` 满时阻塞的是"生产者"（采集/编码线程），而不是丢帧。若产品要求"宁可丢帧也不阻塞采集"，需要在会话层加"最新帧覆盖"策略（未实现）。
+**现状（2026-11-29）**：服务端部分已落地在 `crates/er-data`：
 
-### 5.4 关闭顺序（必须按此顺序，否则会卡住）
-
-1. 停止采集线程（`FrameSource::close`），避免继续往 `video_out` 写；
-2. `Encoder::flush()` 取回残留 access unit（可选发送）；
-3. 关闭 `SessionHandle` 的发送端（丢弃 handle），`SessionRunner` 的 `control_rx/video_rx` 返回 `None` → 任务返回；
-4. 调用 `InputSession::release_all()`（被控端），避免修饰键卡住；
-5. 落盘文件日志（`FileReceiver` 的 journal），再结束进程；
-6. 通知控制面 `POST /sessions/:id/end`。
-
-第 3 步之前的任何一步如果先 drop `SessionHandle`，`video_out.send` 会立刻返回错误，采集线程会看到一个"会话已关闭"的错误——这是可接受的，但要在 UI 上区分"正常结束"与"异常"。
-
----
-
-## 6. 一次会话在客户端内部的运行形态
-
-### 6.1 被控端（Host）
-
-```
-[控制面 WS] ──IncomingSession/Approve──► 编排层（未实现）
-                                            │ 拿到 ticket + 对端候选
-                                            ▼
-                          candidate::gather + stun::query_any
-                                            │ 提交候选（REST/WS）
-                                            ▼
-                          er_agent::establish(Role::Host, …)
-                              │ Noise 握手（responder）
-                              ▼
-        ┌────────────── SessionHandle ───────────────┐
-        │ events ← 控制帧（Input/Clipboard/End）        │
-        │ video_out → 编码后的 access unit             │
-        └───────┬───────────────────────┬────────────┘
-                │                       │
-     InputSession::apply()      FfmpegEncoder::push_frame()
-     （er-input，同步）           （er-media，同步线程）
-                │                       ▲
-                │                MacFfmpegCapture::next_frame()
-                │                       ▲
-                │                 （采集线程，同步）
-                ▼
-        本机桌面（CGEventPost）
-```
-
-现状：这条链路**每一段都有实现，但没有"编排层"把段连起来**。`selftest::run` 演示了如何用两秒代码把它们串起来（回环、假身份、假票据）。
-
-### 6.2 主控端（Controller）
-
-```
-[控制面 WS] ──SessionState{approved}──► 编排层（未实现）
-                                            │ ticket + 候选
-                                            ▼
-                          er_agent::establish(Role::Controller, …)（initiator）
-                                            ▼
-                    SessionEvent::Video(ReceivedFrame) ──► FfmpegDecoder::push_data
-                                                                   │
-                                                                   ▼
-                                                          DecodedFrame（BGRA/NV12）
-                                                                   │
-                                                                   ▼
-                                                          渲染（未实现）
-        用户输入 ──► InputEvent ──► SessionHandle::send_json(PeerMessage::Input)
-```
-
-现状：解码库可用（`pipeline_e2e` 有真实编解码往返），**渲染与输入捕获（采集本机键鼠）都没有代码**。
-
----
-
-## 7. Web 客户端边界
-
-### 7.1 能做什么 / 不能做什么（与平台能力一致）
-
-| 能力 | Web | 依据 |
+| 能力 | 状态 | 位置 |
 |---|---|---|
-| 登录/注册/刷新令牌 | ✅ 已实现 | `apps/web/src/api/http.ts`、`store/auth.ts` |
-| 设备列表/详情/改名/信任/删除 | ✅ 已实现 | `pages/DevicesPage.tsx`、`DeviceDetailPage.tsx` |
-| 发起/审批/拒绝/结束会话 | ✅ 已实现 | `pages/SessionPage.tsx`、`components/HostApprovalModal.tsx` |
-| WS 信令 + 在线状态 | ✅ 已实现 | `api/ws.ts`（`SignalSocket`、`FrameDecoder`） |
-| 网络诊断（候选/RTT/中继） | ✅ 已实现（展示控制面数据） | `pages/DiagnosticsPage.tsx` |
-| 剪贴板设置页 | ✅ 已实现（配置项，不含实际同步） | `pages/ClipboardPage.tsx` |
-| 文件传输 | ⚠️ UI 在，接口不存在 | `api/transfer.ts` 请求 `/sessions/:id/files`，服务端无此路由 |
-| 观看远端画面 | ❌ 未实现 | 无 `RTCPeerConnection`/`VideoDecoder` |
-| 向本机注入键鼠 | ❌ 不可能 | 浏览器沙箱无 API（见 [platform-capability](../research/platform-capability.md) 第 7 节） |
-| 作为被控端 | ❌ 不做 | 浏览器不能采集别的设备 |
+| 会话级数据令牌（`dt1`） | ✅ | `er-proto::data_token` + `POST /sessions/:id/data-token` |
+| 会话密钥下发（只给被控端） | ✅ | `GET /sessions/:id/data-secret` |
+| 来源网段校验 | ✅ | `DataState::source_allowed`（未配网段只放行回环） |
+| 文件上传/续传/取消 | ✅ | `er-data::files`（沙箱 + `er-files` 引擎校验文件名与摘要） |
+| 剪贴板读写 + 回环抑制 + 默认只读 | ✅ | `er-data` 的 `/v1/clipboard` |
+| 审计（不含内容） | ✅ | `FileAuditEvent` + `with_audit` |
+| 1 GiB 实测 | ⏳ | 已用 2 MiB × 32 片验证链路，1 GiB 待真机 |
 
-### 7.2 前端结构（真实文件）
 
-| 层 | 文件 | 说明 |
+GameStream 协议里没有文件传输与剪贴板，所以这两项走**虚拟网内的独立数据服务**：
+
+- 被控端在虚拟 IP 上开一个仅监听虚拟网的小服务（TCP/HTTP），由会话令牌鉴权；
+- 主控端用同一会话令牌访问；
+- 优点：不依赖 GameStream 扩展，也不经过我方服务器；
+- 现状：`er-files`/`er-clipboard` 仍跑在 legacy 控制流上，接入这条通道是待办（G32）。
+
+### 6.4 断开
+
+任一端结束 / 超时 / 网络中断 → 服务端落审计；客户端释放纹理与解码器，保持 EasyTier 实例。
+
+## 7. 构建产物与打包
+
+| 平台 | 产物 | 附带 |
 |---|---|---|
-| 传输 | `api/http.ts` | `fetch` 封装、`Authorization` 注入、401 自动刷新、`ApiError` |
-| 契约 | `api/types.ts` | 手工对齐 `er-proto` 的 TS 类型（`SessionState`、`SessionPermissions`、`SignalServerToClient`…） |
-| 错误 | `api/errors.ts` | `ER-xxxx` → 用户可读文案；未知码必须原样显示 |
-| 信令 | `api/ws.ts` | `Frame` 编解码（magic `ER`、kind 7、8 字节头）、心跳、重连 |
-| 状态 | `store/{auth,devices,files,health,prefs,toasts,webDevice,ws}.ts` | zustand |
-| 会话状态机 | `lib/sessionMachine.ts` | 前端侧的状态派生（与服务端状态机对齐，不替代它） |
-| 权限 | `lib/permissions.ts` | `SessionPermissions` 位图 ↔ UI 勾选 |
-| 页面 | `pages/*.tsx` | 登录、设备、设备详情、会话、文件、剪贴板、诊断、历史、设置、账户 |
-| 测试 | `tests/*.test.ts`、`playwright.config.ts` | vitest 单测 + Playwright e2e |
+| Windows | MSIX 或 Inno 安装包（Authenticode 签名） | Sunshine 源码构建产物、VC 运行库 |
+| macOS | .app + dmg（Developer ID + 公证） | Sunshine 产物、权限引导页 |
+| Android | AAB（商店）+ APK（侧载），v2 签名 | 无 sidecar |
 
-### 7.3 Web 为什么不能注入输入
+**体积预期**：Flutter 引擎 + Sunshine + 解码库，约 40–60 MB（对比旧 WebView 壳 ~10 MB）。
 
-三条独立原因，任一条都成立：
+## 8. 已知限制
 
-1. 浏览器没有向操作系统注入键鼠的 API（`platform-capability` 第 7.1 节"输入注入到本机：不可用"）。
-2. 即使有，页面也无法获得"目标窗口"概念——它只有一个 canvas。
-3. 安全模型上，任何"网页可控制本机"的能力都会被浏览器厂商视为漏洞。
-
-因此 Web 端的产品定位是**管理 + 只读观看（计划）**，不是"完整客户端"。ADR-0001 也是这么写的。
-
-### 7.4 若要做 Web 观看（未实现，计划）
-
-最小可行路径（按代价排序）：
-
-| 方案 | 延迟 | 复杂度 | 依赖 | 备注 |
-|---|---|---|---|---|
-| WebSocket 传 `FrameKind::Video` → WebCodecs 解码 | 中 | 低（复用现有 WS） | Chromium 系支持好，Safari 需 16.4+ | 需要服务端做"UDP↔WS 桥"或让被控端直连 WS，二者都要新增网关 |
-| WebTransport + WebCodecs | 低 | 高 | HTTP/3、证书、浏览器支持差异 | 与现有 UDP 数据面最接近（datagram 语义） |
-| WebRTC（另起一条媒体通道） | 低-中 | 高 | 需引入 ICE/DTLS/SRTP 栈 | 与自研握手/密钥体系重复 |
-
-无论哪条，都必须：HTTPS、显式用户手势、不可持久授权、接受"解码能力不可控"。
-
----
-
-## 8. 移动端 FFI 计划（未实现）
-
-**状态：零代码。** 下面是设计约束，供后续实现时对齐，不要当成现状。
-
-### 8.1 壳与核的分工
-
-| 层 | 技术 | 负责 |
+| 编号 | 限制 | 计划 |
 |---|---|---|
-| UI | Flutter（Dart） | 页面、导航、权限引导弹窗、设备列表 |
-| 平台通道 | Kotlin/Swift | MediaProjection / VideoToolbox / MediaCodec 的会话对象、生命周期、前台服务、TCC 授权 |
-| 核心 | Rust（`er-agent` + 库） | 协议、加密、网络、文件、剪贴板、状态机 |
-| 解码 | 平台原生 | 移动端不用 ffmpeg 子进程（不允许随包分发可执行文件），由平台通道把 `EncodedFrame` 交给 MediaCodec/VideoToolbox |
+| C1 | 无 Flutter 客户端 | 建 `apps/client` + `er-client-api`（G22） |
+| C2 | 无解码渲染与输入采集 | 三平台纹理插件（G22） |
+| C3 | Sunshine 仍拉外部二进制 | 源码构建（G13） |
+| C4 | 文件/剪贴板未接独立通道 | G32 |
+| C5 | 无自动更新 | 服务端下发 `min_version` + 客户端更新器（F14） |
+| C6 | 移动端只有旧 WebView 壳 | Flutter 同一套代码出 Android 主控（G23） |
+| C7 | 无托盘/自启/连接弹窗 | Flutter 壳能力（G24） |
 
-### 8.2 FFI 草案（C ABI，经 `cdylib`）
+## 9. 附录：legacy 自研会话（已废弃）
 
-```c
-// 生命周期
-ErHandle* er_create(const char* config_json);       // 返回不透明句柄
-void      er_destroy(ErHandle*);
-int32_t   er_poll(ErHandle*, ErEvent* out);         // 非阻塞拉事件，0=无事件
-// 控制
-int32_t   er_login(ErHandle*, const char* email, const char* password);
-int32_t   er_connect(ErHandle*, const char* session_id);
-int32_t   er_send_input(ErHandle*, const uint8_t* ev, size_t len);   // protobuf/JSON
-// 媒体（由壳喂数据）
-int32_t   er_push_video(ErHandle*, const uint8_t* au, size_t len, int64_t pts_us);
-int32_t   er_on_decoded(ErHandle*, int64_t pts_us);                 // 回传渲染完成时间
-```
+2026-11-29 之前客户端是"Rust 核心 + 自研 Noise/UDP 会话 + 网页壳"：
 
-设计要点：
-- **不做回调进 Dart**：统一"拉事件"模型（`er_poll`），避免跨语言回调的线程与生命周期问题。
-- **字符串全 UTF-8**，错误用 `int32_t`（`ErrorCode::number()`），文案由壳侧映射。
-- 句柄内部固定一个 tokio runtime；`er_poll` 从事件队列取，不阻塞。
-- 媒体数据用"借用 + 拷贝一次"（`push_video` 立即拷贝进 Rust，返回后壳可复用 buffer）。
+- `er-agent::session` 做 Noise XX 握手、可靠控制流、媒体通道；
+- `er-net` 做候选收集、打洞、分片、NACK、码率控制；
+- `er-media` 用 ffmpeg 子进程采集与编解码；
+- 主控端界面是浏览器 canvas（WebCodecs），经服务端 WS 媒体桥取流。
 
-### 8.3 移动端硬限制（决定了产品承诺）
-
-| 限制 | 影响 | 来源 |
-|---|---|---|
-| Android 输入注入需 `INJECT_EVENTS`（signature 级） | **Android 被控仅观看** | AOSP AndroidManifest（research 文档 [D04]） |
-| Android MediaProjection 每次会话需用户同意，前台服务类型必须为 `mediaProjection` | 被控必须"用户主动发起" | research [D01][D02] |
-| iOS 后台即挂起、无开机自启 | iOS 只能做前台主控 | research [I07] |
-| iOS 被控需 ReplayKit 广播扩展（iOS 27 弃用） | **iOS 不做被控** | research [I01][I02] |
-
----
-
-## 9. 构建产物与打包
-
-### 9.1 workspace 现状
-
-| 项 | 值 | 来源 |
-|---|---|---|
-| workspace 版本 | `0.1.0` | `Cargo.toml` `[workspace.package]` |
-| edition / MSRV | `2021` / `1.82` | 同上 |
-| resolver | `2` | 同上 |
-| 工具链 | `stable` + rustfmt + clippy | `rust-toolchain.toml` |
-| CI 工具链 | `1.95`（`dtolnay/rust-toolchain`） | `.github/workflows/ci.yml` |
-| dev profile | `debug=0`、`incremental=false`、依赖 `opt-level=1` | `Cargo.toml` |
-| release profile | `opt-level=3`、`lto="thin"`、`codegen-units=1`、`strip=true` | 同上 |
-
-### 9.2 可执行目标
-
-| 目标 | 包 | 当前行为 | 说明 |
-|---|---|---|---|
-| `er-server` | `crates/er-server`（`main.rs`） | 完整控制面 | `--config <path>` 或 `-c`；`--help` |
-| `er-cli` | `crates/er-cli`（`main.rs`） | 打印 `easyremote <version>` | 依赖已包含 `er-agent`/`er-net`/`er-files`，等待接线 |
-
-`er-server` 是唯一"能真正运行"的二进制。客户端**没有可运行的二进制**，这是客户端交付的最大缺口。
-
-### 9.3 外部依赖
-
-| 依赖 | 用途 | 分发影响 |
-|---|---|---|
-| `pbcopy`/`pbpaste` | macOS 剪贴板 | 系统自带 |
-| SQLite（bundled） | 仅服务端 | `rusqlite` 的 `bundled` 特性，静态编译 |
-| opus（libopus） | CI 里安装 `libopus-dev`/`brew opus` | 通过 ffmpeg 使用 `libopus`，若系统 ffmpeg 不带则回退 AAC |
-
-### 9.4 打包（全部未实现）
-
-| 平台 | 计划形态 | 关键前置 |
-|---|---|---|
-| macOS | `.app` + Developer ID 签名 + 公证；`SMAppService` 登录项 | 需 Xcode 与开发者账号；TCC 引导页 |
-| Windows | MSI/MSIX + 代码签名；服务+用户态两段式 | 需证书；Session 0 拆分 |
-| Linux | `.deb`/`.rpm`/AppImage + systemd user unit | Flatpak 需额外 socket/device 权限 |
-| Android | AAB（Play）+ APK（国内商店） | 前台服务类型声明、隐私政策 |
-| iOS | IPA（App Store） | App Review 2.5.x、无后台常驻 |
-| Web | 静态资源 + HTTPS | 无原生依赖 |
-
----
-
-## 10. 已知限制
-
-| 编号 | 限制 | 影响 | 计划 |
-|---|---|---|---|
-| C1 | 无应用入口（无 agent 守护进程） | 客户端不可用 | 先做"单文件 agent"：读 `ClientConfig` → 登录 → WS → 会话 |
-| C2 | 无渲染/输入捕获 | 主控端无法真正"用" | 桌面壳（macOS 先做：Metal/NSView + CGEventTap） |
-| C3 | 采集/编码只支持 macOS | 其他平台不能当被控 | Windows DXGI+MF、Linux XShm/portal+VAAPI |
-| C4 | 剪贴板仅文本、仅 macOS | 跨平台承诺打折 | Win32 Clipboard / X11 selection |
-| C5 | `er-media` 只有 H.264 | 高分辨率高帧率下码率效率不足 | HEVC/AV1（编码器探测已按平台列候选，只需放开能力上报） |
-| C6 | 无自更新 | 版本碎片 | 发布清单 + 差分更新（服务端 `/version` 已能返回版本） |
-| C7 | Web 无观看 | Web 只能管理 | 见 7.4 |
-| C8 | 移动端零代码 | 六平台承诺未兑现 | 见第 8 节 |
-
----
-
-## 附：客户端关键常量速查
-
-| 常量 | 值 | 位置 |
-|---|---|---|
-| `PROTOCOL_VERSION` | 1 | `er-core/src/version.rs` |
-| `MAX_FRAME_LEN` | 8 MiB | `er-proto/src/framing.rs` |
-| `RELIABLE_MAX_PAYLOAD` | 1100 | `er-net/src/reliable.rs` |
-| `ReliableConfig::window` | 64 | 同上 |
-| `ReliableConfig::rto` | 180 ms | 同上 |
-| `ReliableConfig::max_retries` | 12 | 同上 |
-| `MEDIA_HEADER_LEN` | 20 | `er-proto/src/media.rs` |
-| `MAX_DATAGRAM` | 1200 | 同上 |
-| `MAX_FRAGMENTS` | 4096 | 同上 |
-| `REASSEMBLY_TIMEOUT_MS` | 250 | 同上 |
-| `REPLAY_WINDOW_BITS` | 1024 | `er-crypto/src/record.rs` |
-| `MAX_PENDING_FRAMES` | 90 | `er-media/src/encode.rs` |
-| `MAX_TEXT_BYTES`（剪贴板） | 512 KiB | `er-proto/src/clipboard.rs` |
-| `DEFAULT_CHUNK_SIZE`（文件） | 256 KiB | `er-files/src/receiver.rs` |
-| `DEFAULT_MAX_FILE_SIZE` | 16 GiB | 同上 |
-| 输入限速 | 1000 eps / burst 250 | `er-input/src/rate.rs` |
-| 剪贴板轮询 | 500 ms（库）/ 400 ms（`ClientConfig` 默认） | `er-clipboard/src/config.rs`、`er-core/src/config.rs` |
-| 握手超时 | 5 s，最多 12 次 | `er-agent/src/session.rs` |
+这套东西有测试、能跑，但**不是产品形态**：没有硬解直通、没有托盘、没有移动端。
+保留原因：`er-files`/`er-clipboard` 仍复用它的一部分；`er-cli selftest` 用它做回环自检。
+**不再扩展、不再作为验收依据。**

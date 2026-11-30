@@ -1,6 +1,8 @@
 import { NavLink, Outlet, useLocation, useNavigate } from "react-router-dom";
 import { useEffect, useState } from "react";
 import { Icon, type IconName } from "./Icon";
+import { useT } from "../i18n";
+import type { MessageKey } from "../i18n/zh-CN";
 import { ServiceBanner } from "./ServiceBanner";
 import { Toaster } from "./Toaster";
 import { HostApprovalModal } from "./HostApprovalModal";
@@ -14,18 +16,19 @@ import { cx } from "./ui";
 
 interface NavItem {
   to: string;
-  label: string;
+  /** 文案键（G33）：导航项的文字走 i18n，不写死中文。 */
+  labelKey: MessageKey;
   icon: IconName;
   end?: boolean;
 }
 
 const NAV: NavItem[] = [
-  { to: "/", label: "设备", icon: "devices", end: true },
-  { to: "/history", label: "连接历史", icon: "history" },
-  { to: "/diagnostics", label: "网络诊断", icon: "activity" },
-  { to: "/clipboard", label: "剪贴板", icon: "clipboard" },
-  { to: "/settings", label: "设置", icon: "settings" },
-  { to: "/account", label: "用户中心", icon: "user" },
+  { to: "/", labelKey: "nav.devices", icon: "devices", end: true },
+  { to: "/history", labelKey: "nav.history", icon: "history" },
+  { to: "/diagnostics", labelKey: "nav.diagnostics", icon: "activity" },
+  { to: "/clipboard", labelKey: "nav.clipboard", icon: "clipboard" },
+  { to: "/settings", labelKey: "nav.settings", icon: "settings" },
+  { to: "/account", labelKey: "nav.account", icon: "user" },
 ];
 
 function pageTitle(pathname: string): string {
@@ -79,6 +82,7 @@ function SignalPill(): JSX.Element {
 }
 
 export function Shell(): JSX.Element {
+  const { t } = useT();
   const user = useAuthStore((state) => state.user);
   const theme = usePrefsStore((state) => state.prefs.theme);
   const toggleTheme = usePrefsStore((state) => state.toggleTheme);
@@ -118,7 +122,7 @@ export function Shell(): JSX.Element {
               className={({ isActive }) => cx("nav__item", isActive && "is-active")}
             >
               <Icon name={item.icon} size={18} />
-              <span>{item.label}</span>
+              <span>{t(item.labelKey)}</span>
             </NavLink>
           ))}
         </nav>

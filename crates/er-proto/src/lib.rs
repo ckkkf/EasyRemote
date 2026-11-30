@@ -20,12 +20,16 @@ pub mod api;
 pub mod capability;
 pub mod clipboard;
 pub mod control;
+pub mod data_token;
 pub mod file;
 pub mod framing;
 pub mod input;
 pub mod media;
 pub mod media_ws;
 pub mod peer;
+pub mod reaper;
+pub mod signature;
+pub mod update;
 
 pub use er_core::error::{EasyRemoteError, ErrorCode};
 pub use framing::{Frame, FrameKind, MAX_FRAME_LEN};

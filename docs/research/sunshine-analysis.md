@@ -1,5 +1,10 @@
 # Sunshine 主机端深度分析（EasyRemote 技术调研）
 
+> 📌 **调研快照（2026-11-28）**：针对上游源码与竞品的分析，供二开参考，**不是需求依据**。
+> 需求见 [requirements.md](../product/requirements.md)；上游使用方式见
+> [ADR-0009](../architecture/decisions/0009-fork-upstream-stack.md)；源码版本以 `third_party/VERSIONS.md` 为准。
+> 文中"V1.0 承诺 / EasyRemote V1.0"均指旧基线，已作废。
+
 > 分析快照：commit `738edb646494753fed1a4e4155389ae8e6e11fba`（2026-11-28，`git log -1` 取得）
 > 最近一次 GitHub Release：`v2026.914.233613`（GitHub API `releases/latest` 取得，见来源）
 > 读者：EasyRemote 主机端架构/产品决策
@@ -624,8 +629,8 @@ server.map("PLAY", &cmd_play);
 | 属性 | 含义 |
 |---|---|
 | `a=x-ss-general.featureFlags` | 主机平台能力位图（`platf::get_capabilities()`） |
-| `a=x-ss-general.encryptionSupported` | `SS_ENC_CONTROL_V2 | SS_ENC_AUDIO`，WAN 或强制加密时再加 `SS_ENC_VIDEO`（`rtsp.cpp:900-911`） |
-| `a=x-ss-general.encryptionRequested` | 默认为 `SS_ENC_CONTROL_V2`；`ENCRYPTION_MODE_MANDATORY` 时加 `SS_ENC_VIDEO | SS_ENC_AUDIO` |
+| `a=x-ss-general.encryptionSupported` | `SS_ENC_CONTROL_V2 \| SS_ENC_AUDIO`，WAN 或强制加密时再加 `SS_ENC_VIDEO`（`rtsp.cpp:900-911`） |
+| `a=x-ss-general.encryptionRequested` | 默认为 `SS_ENC_CONTROL_V2`；`ENCRYPTION_MODE_MANDATORY` 时加 `SS_ENC_VIDEO \| SS_ENC_AUDIO` |
 | `a=x-nv-video[0].refPicInvalidation:1` | 编码器探测到支持参考帧失效（RFI）时出现 |
 | `a=fmtp:97 surround-params=...` | Opus 多流布局（按 2/5.1/7.1 逐一列出，含 `streams`/`coupledStreams`/`mapping`） |
 | 视频 codec 描述 | `describe_video_codecs()`：HEVC 给 `sprop-parameter-sets=AAAAAU`；AV1 给 `a=rtpmap:98 AV1/90000`；MPEG-2/H.263+ 走 98 端口（Sunshine 扩展） |

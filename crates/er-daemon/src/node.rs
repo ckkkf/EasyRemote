@@ -12,9 +12,9 @@
 
 use er_agent::control::ControlClient;
 use er_core::error::{EasyRemoteError, ErrorCode, Result};
-use er_sidecar::SidecarConfig;
 use er_core::ids::DeviceId;
 use er_crypto::identity::{encode_public_key, DeviceIdentity};
+use er_mesh::MeshConfig;
 use er_proto::api::{CandidateDto, DeviceDto};
 use er_proto::capability::{Capabilities, Platform};
 use serde::{Deserialize, Serialize};
@@ -93,16 +93,18 @@ pub struct NodeConfig {
     /// it approves. A browser needs a few seconds to load the console and open
     /// the media bridge, so 10 s was far too short; the default is 60 s.
     pub browser_join_timeout_secs: u64,
-    /// Start the bundled EasyTier sidecar so peers on different NATs can reach
-    /// this node without the user configuring any network.
-    pub sidecar_enabled: bool,
-    /// Sidecar settings (network name/secret, rendezvous peers, listeners).
-    pub sidecar: SidecarConfig,
+    /// Join the account's EasyTier network in-process so peers on different NATs
+    /// can reach this node without the user configuring any network.
+    pub mesh_enabled: bool,
+    /// Mesh settings (network identity, rendezvous peers, listeners).
+    pub mesh: MeshConfig,
 }
 
 impl Default for NodeConfig {
     fn default() -> Self {
-        let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."));
+        let home = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("."));
         Self {
             server_url: "http://127.0.0.1:8080".to_string(),
             email: String::new(),
@@ -132,8 +134,8 @@ impl Default for NodeConfig {
             sunshine_base_port: 57_989,
             sunshine_encoder: String::new(),
             browser_join_timeout_secs: 60,
-            sidecar_enabled: false,
-            sidecar: SidecarConfig::default(),
+            mesh_enabled: false,
+            mesh: MeshConfig::default(),
         }
     }
 }
@@ -173,10 +175,16 @@ impl NodeConfig {
                 "device_name must not be empty",
             ));
         }
+        if self.mesh_enabled {
+            self.mesh.validate().map_err(|err| {
+                EasyRemoteError::new(ErrorCode::ConfigInvalid, "mesh configuration is invalid")
+                    .with_detail(err.to_string())
+            })?;
+        }
         if self.capture_width == 0
             || self.capture_height == 0
-            || self.capture_width % 2 != 0
-            || self.capture_height % 2 != 0
+            || !self.capture_width.is_multiple_of(2)
+            || !self.capture_height.is_multiple_of(2)
         {
             return Err(EasyRemoteError::new(
                 ErrorCode::ConfigInvalid,
@@ -271,6 +279,19 @@ pub struct StoredDevice {
     pub device_id: String,
     pub device_name: String,
     pub device_token: String,
+    /// 请求签名密钥（P2-T6）。**只在注册响应里出现一次**，丢了得重新注册设备。
+    ///
+    /// `#[serde(default)]`：老版本写下的 `device.json` 里没有这个字段，
+    /// 读的时候给 `None` 而不是报错——升级不该让已注册的机器失效。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signing_key: Option<String>,
+    /// 设备指纹（P2-T7）：注册响应里 `device.fingerprint` 那一项。
+    ///
+    /// 服务端开了 `require_fingerprint` 时，每个设备令牌请求都要带它，
+    /// 否则 403（令牌换了机器就失效）。同样 `#[serde(default)]`：
+    /// 老 `device.json` 没有这一项。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fingerprint: Option<String>,
 }
 
 impl StoredDevice {
@@ -365,6 +386,10 @@ pub async fn ensure_device(
         device_id: registered.device.id.to_string(),
         device_name: registered.device.name.clone(),
         device_token: registered.device_token,
+        // 签名密钥只有这一次机会：存下来，之后每个设备令牌请求都要用它。
+        // 服务端总是下发非空值；空串当作「没有」处理，免得存一个用不了的密钥。
+        signing_key: Some(registered.signing_key).filter(|key| !key.is_empty()),
+        fingerprint: Some(registered.device.fingerprint.clone()).filter(|value| !value.is_empty()),
     };
     stored.save(&config.data_dir)?;
     Ok(stored)
@@ -375,9 +400,7 @@ pub async fn ensure_device(
 /// The default is the wildcard address; a configured [NodeConfig::bind_addr]
 /// pins the socket to one local IP so two nodes on the same machine cannot
 /// accidentally share (or steal) each other's traffic.
-pub async fn bind_media_socket(
-    bind_addr: Option<IpAddr>,
-) -> Result<tokio::net::UdpSocket> {
+pub async fn bind_media_socket(bind_addr: Option<IpAddr>) -> Result<tokio::net::UdpSocket> {
     let addr = SocketAddr::new(bind_addr.unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED)), 0);
     tokio::net::UdpSocket::bind(addr)
         .await
@@ -423,7 +446,6 @@ pub fn dial_candidates(socket_addr: SocketAddr) -> Vec<CandidateDto> {
     candidates
 }
 
-
 /// Candidates published for a bound media socket: host candidates plus the STUN
 /// server-reflexive mapping learned over that same socket.
 ///
@@ -453,7 +475,10 @@ pub async fn session_candidates(
                     continue;
                 }
                 let address = candidate.address.to_string();
-                if candidates.iter().any(|existing| existing.address == address) {
+                if candidates
+                    .iter()
+                    .any(|existing| existing.address == address)
+                {
                     continue;
                 }
                 candidates.push(candidate.to_dto());
@@ -542,7 +567,11 @@ mod tests {
 
         let pinned: SocketAddr = "127.0.0.2:40000".parse().expect("pinned");
         let list = dial_candidates(pinned);
-        assert_eq!(list.len(), 1, "a pinned socket advertises only itself: {list:?}");
+        assert_eq!(
+            list.len(),
+            1,
+            "a pinned socket advertises only itself: {list:?}"
+        );
         assert_eq!(list[0].address, "127.0.0.2:40000");
     }
 
@@ -570,14 +599,20 @@ mod tests {
         assert_ne!(local.port(), 0, "an ephemeral port is always assigned");
 
         let wildcard = bind_media_socket(None).await.expect("bind wildcard");
-        assert!(wildcard.local_addr().expect("wildcard addr").ip().is_unspecified());
+        assert!(wildcard
+            .local_addr()
+            .expect("wildcard addr")
+            .ip()
+            .is_unspecified());
     }
 
     #[test]
     fn media_bridge_url_mirrors_the_ws_scheme() {
         let session = er_core::ids::SessionId::generate();
-        let mut config = NodeConfig::default();
-        config.server_url = "http://127.0.0.1:8080".into();
+        let mut config = NodeConfig {
+            server_url: "http://127.0.0.1:8080".into(),
+            ..NodeConfig::default()
+        };
         assert_eq!(
             config.media_bridge_url(session),
             format!("ws://127.0.0.1:8080/api/v1/sessions/{session}/media")
@@ -596,8 +631,11 @@ mod tests {
         let path = dir.join("web.json");
         std::fs::write(&path, r#"{"email":"a@b.c","password":"p"}"#).expect("write");
         assert!(NodeConfig::load(&path).expect("defaults").web_media);
-        std::fs::write(&path, r#"{"email":"a@b.c","password":"p","web_media":false}"#)
-            .expect("write");
+        std::fs::write(
+            &path,
+            r#"{"email":"a@b.c","password":"p","web_media":false}"#,
+        )
+        .expect("write");
         assert!(!NodeConfig::load(&path).expect("explicit off").web_media);
         std::fs::remove_dir_all(&dir).ok();
     }
@@ -609,8 +647,11 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("er-node-bind-{}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("temp dir");
         let path = dir.join("bind.json");
-        std::fs::write(&path, r#"{"email":"a@b.c","password":"p","bind_addr":"127.0.0.1"}"#)
-            .expect("write");
+        std::fs::write(
+            &path,
+            r#"{"email":"a@b.c","password":"p","bind_addr":"127.0.0.1"}"#,
+        )
+        .expect("write");
         let config = NodeConfig::load(&path).expect("config with bind_addr");
         assert_eq!(config.bind_addr, Some(IpAddr::V4(Ipv4Addr::LOCALHOST)));
 
@@ -619,8 +660,11 @@ mod tests {
         assert_eq!(NodeConfig::load(&absent).expect("defaults").bind_addr, None);
 
         let broken = dir.join("broken.json");
-        std::fs::write(&broken, r#"{"email":"a@b.c","password":"p","bind_addr":"nope"}"#)
-            .expect("write");
+        std::fs::write(
+            &broken,
+            r#"{"email":"a@b.c","password":"p","bind_addr":"nope"}"#,
+        )
+        .expect("write");
         assert_eq!(
             NodeConfig::load(&broken).expect_err("bad ip").code,
             ErrorCode::ConfigInvalid

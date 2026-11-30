@@ -1,3 +1,7 @@
+//! **legacy（P0-T6）**：本模块只服务 legacy 自研会话（`st1.*` 票据 / `rly1.*` 中继令牌）。
+//! 新模型下「一次性建连参数」由 `service` 直接下发，不再经过这里；等 legacy 会话在 P12
+//! 退役时整模块删除。它仍被 `er-server` 的集成测试引用，因此暂不删除导出。
+//!
 //! Session tickets and relay credentials.
 //!
 //! A session ticket binds the peer handshake to the control plane decision:
@@ -189,16 +193,21 @@ pub fn verify_relay_token(
 ) -> Result<()> {
     let mut parts = token.split('.');
     // version.tag.expires.signature
-    let (version, token_tag, expires, signature_b64) =
-        match (parts.next(), parts.next(), parts.next(), parts.next(), parts.next()) {
-            (Some(v), Some(t), Some(e), Some(s), None) => (v, t, e, s),
-            _ => {
-                return Err(EasyRemoteError::new(
-                    ErrorCode::NetRelayRejected,
-                    "relay token must have four segments",
-                ))
-            }
-        };
+    let (version, token_tag, expires, signature_b64) = match (
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+    ) {
+        (Some(v), Some(t), Some(e), Some(s), None) => (v, t, e, s),
+        _ => {
+            return Err(EasyRemoteError::new(
+                ErrorCode::NetRelayRejected,
+                "relay token must have four segments",
+            ))
+        }
+    };
     if version != RELAY_TOKEN_PREFIX {
         return Err(EasyRemoteError::new(
             ErrorCode::NetRelayRejected,
@@ -293,6 +302,34 @@ mod tests {
             ErrorCode::SessionTicketInvalid
         );
         assert!(verify_ticket(SECRET, "garbage", now).is_err());
+    }
+
+    /// 改载荷里的权限位、留原签名 → 必须失败。
+    /// 这是最值得防的一种篡改：主控端把「只看」改成「可控制」。
+    #[test]
+    fn a_ticket_cannot_be_upgraded_by_editing_the_payload() {
+        let now = now_ms();
+        let mut ticket = sample_ticket(now);
+        ticket.permissions = SessionPermissions::view_only();
+        let token = sign_ticket(SECRET, &ticket).unwrap();
+
+        let parts: Vec<&str> = token.split('.').collect();
+        let payload = b64url_decode(parts[1]).expect("payload");
+        let mut value: serde_json::Value = serde_json::from_slice(&payload).expect("json");
+        // 把权限位换成「完整控制」。
+        value["permissions"] = serde_json::Value::from(SessionPermissions::control().to_bits());
+        let tampered_payload = serde_json::to_vec(&value).expect("json");
+        let tampered = format!(
+            "{}.{}.{}",
+            parts[0],
+            b64url_encode(&tampered_payload),
+            parts[2]
+        );
+        assert_eq!(
+            verify_ticket(SECRET, &tampered, now).unwrap_err().code,
+            ErrorCode::SessionTicketInvalid,
+            "editing permissions must invalidate the ticket"
+        );
     }
 
     #[test]

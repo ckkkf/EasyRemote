@@ -149,7 +149,7 @@ export function FilesPage(): JSX.Element {
 
       <div className="grid grid--two">
         <Card>
-          <SectionHeader title="上传到主机" level={3} description="TODO(api)：POST /sessions/{id}/files，服务端尚未实现时返回 ER-9006。" />
+          <SectionHeader title="上传到主机" level={3} description="TODO(G4)：控制面没有 /sessions/{id}/files，文件走数据面 er-data（G32）" />
           <input
             ref={fileInput}
             type="file"
@@ -269,7 +269,7 @@ export function FilesPage(): JSX.Element {
       </Card>
 
       <InlineNote tone="info">
-        TODO(api)：crates/er-proto/src/api.rs 尚未定义文件端点，当前控制台按会话作用域猜测路由
+        TODO(G4)：控制面没有文件端点（文件走数据面 er-data，见 G32），控制台按会话作用域猜路由
         （POST/GET /sessions/&lt;id&gt;/files…）。服务端补齐后无需改动 UI；在此之前所有请求都会以真实错误落盘到队列。
       </InlineNote>
     </div>

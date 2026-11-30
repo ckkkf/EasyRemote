@@ -9,10 +9,11 @@ use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
 fn fast_config() -> SyncConfig {
-    let mut config = SyncConfig::default();
-    config.poll_interval = Duration::from_millis(10);
-    config.max_backoff = Duration::from_millis(200);
-    config
+    SyncConfig {
+        poll_interval: Duration::from_millis(10),
+        max_backoff: Duration::from_millis(200),
+        ..SyncConfig::default()
+    }
 }
 
 async fn wait_for<F: Fn() -> bool>(condition: F, timeout: Duration) -> bool {

@@ -27,6 +27,7 @@ import {
   cx,
 } from "../components/ui";
 import { formatCountdown, formatFingerprint, formatRelative, formatTimestamp } from "../lib/format";
+import { devicePolicyLabel, devicePolicyTone } from "../lib/device";
 import { defaultPermissions } from "../lib/permissions";
 import { useNow } from "../hooks/useNow";
 import { useDevicesStore } from "../store/devices";
@@ -238,6 +239,7 @@ export function DeviceDetailPage(): JSX.Element {
         actions={
           <>
             <StatusDot online={device.online} />
+            <Badge tone={devicePolicyTone(device.policy)}>{devicePolicyLabel(device.policy)}</Badge>
             {device.trusted ? <Badge tone="success">已信任</Badge> : <Badge tone="warning">未信任</Badge>}
           </>
         }
@@ -256,6 +258,12 @@ export function DeviceDetailPage(): JSX.Element {
           <dl className="kv-list">
             <KeyValue label="设备 ID">
               <span className="mono">{device.id}</span>
+            </KeyValue>
+            <KeyValue label="设备码">
+              <span className="mono">{device.device_code}</span>
+            </KeyValue>
+            <KeyValue label="虚拟 IP">
+              <span className="mono">{device.virtual_ip || "—"}</span>
             </KeyValue>
             <KeyValue label="平台">{PLATFORM_LABEL[device.platform]}</KeyValue>
             <KeyValue label="应用版本">v{device.app_version}</KeyValue>

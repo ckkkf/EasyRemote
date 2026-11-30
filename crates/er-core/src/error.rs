@@ -33,6 +33,14 @@ pub enum ErrorCode {
     AuthRateLimited,
     AuthPasswordPolicy,
     AuthEmailTaken,
+    /// 用户名已被占用（与邮箱占用区分，便于客户端给出正确提示）。
+    AuthUsernameTaken,
+    /// 图形验证码错误或已过期。
+    AuthCaptchaInvalid,
+    /// 请求签名缺失、过期或校验失败（含 nonce 重放）。
+    AuthSignatureInvalid,
+    /// 客户端版本低于服务端要求的最低版本。
+    ClientVersionTooOld,
     AuthForbidden,
 
     // 2xxx device
@@ -41,17 +49,26 @@ pub enum ErrorCode {
     DeviceRevoked,
     DeviceKeyMismatch,
     DeviceAlreadyBound,
+    /// 账号下设备数已达上限（虚拟网地址耗尽）。
+    DeviceQuotaExceeded,
+    /// 该设备当前没有可用的连接 PIN（没开 PIN 策略，或已被取用/过期）。
+    DevicePinMissing,
     PairingCodeInvalid,
     PairingExpired,
     PairingDenied,
     PairingTooManyAttempts,
+    /// 服务端关闭了无人值守模式（运营一键全关）。
+    UnattendedDisabled,
 
     // 3xxx network
     NetNoCandidatePair,
     NetStunTimeout,
+    /// 打洞失败。**由网格运行时（EasyTier）判定**，控制面目前不直接返回；
+    /// 保留它是因为客户端要能按「换个路径重试」处理，且重试间隔已按此码配置。
     NetHolePunchFailed,
     NetRelayUnavailable,
     NetRelayRejected,
+    /// 两端地址族不匹配（IPv4 vs IPv6）。同样由网格层判定，控制面不直接返回。
     NetUnsupportedAddressFamily,
     NetSessionMismatch,
     NetPacketAuthFailed,
@@ -108,9 +125,13 @@ pub enum ErrorCode {
     InternalStorage,
     ConfigInvalid,
     ConfigMissing,
-    VersionUnsupported,
     NotImplemented,
     Cancelled,
+    /// Malformed or semantically invalid client payload (HTTP 400).
+    /// Added so 400 responses stop borrowing the wire-contract mismatch code.
+    RequestInvalid,
+    /// 请求的路径没有对应的端点（不是资源不存在，是这个 API 不存在）。
+    RouteNotFound,
 }
 
 impl ErrorCode {
@@ -126,16 +147,23 @@ impl ErrorCode {
             AuthPasswordPolicy => 1006,
             AuthEmailTaken => 1007,
             AuthForbidden => 1008,
+            AuthUsernameTaken => 1009,
+            AuthCaptchaInvalid => 1010,
+            AuthSignatureInvalid => 1011,
+            ClientVersionTooOld => 1012,
 
             DeviceNotFound => 2001,
             DeviceOffline => 2002,
             DeviceRevoked => 2003,
             DeviceKeyMismatch => 2004,
             DeviceAlreadyBound => 2005,
+            DeviceQuotaExceeded => 2011,
+            DevicePinMissing => 2012,
             PairingCodeInvalid => 2006,
             PairingExpired => 2007,
             PairingDenied => 2008,
             PairingTooManyAttempts => 2009,
+            UnattendedDisabled => 2010,
 
             NetNoCandidatePair => 3001,
             NetStunTimeout => 3002,
@@ -192,9 +220,10 @@ impl ErrorCode {
             InternalStorage => 9002,
             ConfigInvalid => 9003,
             ConfigMissing => 9004,
-            VersionUnsupported => 9005,
             NotImplemented => 9006,
             Cancelled => 9007,
+            RequestInvalid => 9008,
+            RouteNotFound => 9009,
         }
     }
 
@@ -241,18 +270,27 @@ impl ErrorCode {
     pub const fn http_status(self) -> u16 {
         use ErrorCode::*;
         match self {
-            AuthInvalidCredentials | AuthTokenExpired | AuthTokenInvalid | AuthRefreshReuse => 401,
+            AuthInvalidCredentials
+            | AuthTokenExpired
+            | AuthTokenInvalid
+            | AuthRefreshReuse
+            | AuthSignatureInvalid => 401,
             AuthForbidden
             | SessionPermissionDenied
             | FileAccessDenied
             | ClipboardPermissionDenied
-            | DeviceRevoked => 403,
-            DeviceNotFound | SessionNotFound | FileNotFound => 404,
+            | DeviceRevoked
+            | UnattendedDisabled => 403,
+            DeviceNotFound | SessionNotFound | FileNotFound | DevicePinMissing => 404,
             DeviceOffline | SessionAlreadyActive => 409,
-            AuthEmailTaken | DeviceAlreadyBound | FileAlreadyExists => 409,
+            AuthEmailTaken | AuthUsernameTaken | DeviceAlreadyBound | FileAlreadyExists => 409,
             AuthRateLimited | PairingTooManyAttempts | InputRateLimited => 429,
+            DeviceQuotaExceeded => 409,
             FileTooLarge | ClipboardPayloadTooLarge => 413,
+            ClientVersionTooOld => 426,
             NotImplemented => 501,
+            RequestInvalid => 400,
+            RouteNotFound => 404,
             _ if self.number() >= 9000 => 500,
             _ => 400,
         }
@@ -270,7 +308,12 @@ impl ErrorCode {
             AuthPasswordPolicy => "auth.password_policy",
             AuthEmailTaken => "auth.email_taken",
             AuthForbidden => "auth.forbidden",
+            AuthUsernameTaken => "auth.username_taken",
+            AuthCaptchaInvalid => "auth.captcha_invalid",
+            AuthSignatureInvalid => "auth.signature_invalid",
+            ClientVersionTooOld => "client.version_too_old",
             DeviceNotFound => "device.not_found",
+            DevicePinMissing => "device.pin_missing",
             DeviceOffline => "device.offline",
             DeviceRevoked => "device.revoked",
             DeviceKeyMismatch => "device.key_mismatch",
@@ -279,6 +322,8 @@ impl ErrorCode {
             PairingExpired => "pairing.expired",
             PairingDenied => "pairing.denied",
             PairingTooManyAttempts => "pairing.too_many_attempts",
+            DeviceQuotaExceeded => "device.quota_exceeded",
+            UnattendedDisabled => "device.unattended_disabled",
             NetNoCandidatePair => "net.no_candidate_pair",
             NetStunTimeout => "net.stun_timeout",
             NetHolePunchFailed => "net.hole_punch_failed",
@@ -328,9 +373,10 @@ impl ErrorCode {
             InternalStorage => "internal.storage",
             ConfigInvalid => "config.invalid",
             ConfigMissing => "config.missing",
-            VersionUnsupported => "version.unsupported",
             NotImplemented => "internal.not_implemented",
             Cancelled => "internal.cancelled",
+            RequestInvalid => "request.invalid",
+            RouteNotFound => "route.not_found",
         }
     }
 }
@@ -354,7 +400,11 @@ pub struct EasyRemoteError {
 
 impl EasyRemoteError {
     pub fn new(code: ErrorCode, message: impl Into<String>) -> Self {
-        Self { code, message: message.into(), detail: None }
+        Self {
+            code,
+            message: message.into(),
+            detail: None,
+        }
     }
 
     pub fn with_detail(mut self, detail: impl Into<String>) -> Self {
@@ -373,7 +423,13 @@ impl EasyRemoteError {
 
 impl fmt::Display for EasyRemoteError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{} ({}): {}", self.code.token(), self.code.slug(), self.message)
+        write!(
+            f,
+            "{} ({}): {}",
+            self.code.token(),
+            self.code.slug(),
+            self.message
+        )
     }
 }
 
@@ -412,6 +468,18 @@ pub type Result<T, E = EasyRemoteError> = std::result::Result<T, E>;
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn device_quota_exceeded_maps_to_409() {
+        // 账号设备数到上限是「资源冲突」，不是服务故障：必须是 4xx，
+        // 否则监控会把它当 5xx 报警，运营也查不出是配额问题。
+        use super::ErrorCode;
+        assert_eq!(ErrorCode::DeviceQuotaExceeded.http_status(), 409);
+        assert_eq!(ErrorCode::DeviceQuotaExceeded.number(), 2011);
+        assert_eq!(
+            ErrorCode::DeviceQuotaExceeded.slug(),
+            "device.quota_exceeded"
+        );
+    }
     use super::*;
 
     #[test]
@@ -426,6 +494,9 @@ mod tests {
             ErrorCode::AuthRateLimited,
             ErrorCode::AuthPasswordPolicy,
             ErrorCode::AuthEmailTaken,
+            ErrorCode::AuthUsernameTaken,
+            ErrorCode::AuthCaptchaInvalid,
+            ErrorCode::AuthSignatureInvalid,
             ErrorCode::AuthForbidden,
             ErrorCode::DeviceNotFound,
             ErrorCode::DeviceOffline,
@@ -485,9 +556,10 @@ mod tests {
             ErrorCode::InternalStorage,
             ErrorCode::ConfigInvalid,
             ErrorCode::ConfigMissing,
-            ErrorCode::VersionUnsupported,
             ErrorCode::NotImplemented,
             ErrorCode::Cancelled,
+            ErrorCode::RequestInvalid,
+            ErrorCode::RouteNotFound,
         ];
         let mut seen = std::collections::HashSet::new();
         for code in all {
@@ -506,6 +578,17 @@ mod tests {
         let back: EasyRemoteError = serde_json::from_str(&json).unwrap();
         assert_eq!(err, back);
         assert!(back.retryable());
+    }
+
+    /// 「没有可用 PIN」必须是**独立的码**：客户端据此决定是走免密还是提示重输。
+    /// 以前它复用了 `PairingCodeInvalid`，把两种语义混在一起。
+    #[test]
+    fn device_pin_missing_is_a_distinct_code() {
+        assert_eq!(ErrorCode::DevicePinMissing.number(), 2012);
+        assert_eq!(ErrorCode::DevicePinMissing.token(), "ER-2012");
+        assert_eq!(ErrorCode::DevicePinMissing.http_status(), 404);
+        assert_eq!(ErrorCode::DevicePinMissing.slug(), "device.pin_missing");
+        assert_ne!(ErrorCode::DevicePinMissing, ErrorCode::PairingCodeInvalid);
     }
 
     #[test]

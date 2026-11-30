@@ -13,7 +13,6 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::UdpSocket;
-use tokio::sync::mpsc;
 
 fn ticket_for(session: SessionId, host: DeviceId, controller: DeviceId) -> String {
     sign_ticket(

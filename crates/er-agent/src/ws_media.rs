@@ -21,9 +21,7 @@ use bytes::Bytes;
 use er_core::error::{EasyRemoteError, ErrorCode, Result};
 use er_core::ids::{DeviceId, SessionId};
 use er_proto::framing::{Frame, FrameKind};
-use er_proto::media_ws::{
-    MediaBridgeMessage, MediaRole, WsVideoCodec, WsVideoHeader, HEADER_LEN,
-};
+use er_proto::media_ws::{MediaBridgeMessage, MediaRole, WsVideoCodec, WsVideoHeader, HEADER_LEN};
 use er_proto::peer::PeerMessage;
 use futures_util::stream::SplitSink;
 use futures_util::{SinkExt, StreamExt};
@@ -46,7 +44,6 @@ use tokio_tungstenite::{connect_async, MaybeTlsStream, WebSocketStream};
 pub const DEFAULT_MAX_INFLIGHT_BYTES: usize = 2 * 1024 * 1024;
 
 const BRIDGE_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
-const BRIDGE_JOIN_TIMEOUT: Duration = Duration::from_secs(10);
 const BRIDGE_CHANNEL_CAPACITY: usize = 64;
 
 /// Whether the session uses the WebSocket media fallback.
@@ -60,17 +57,26 @@ pub struct WsMediaConfig {
 
 impl Default for WsMediaConfig {
     fn default() -> Self {
-        Self { enabled: false, max_inflight_bytes: DEFAULT_MAX_INFLIGHT_BYTES }
+        Self {
+            enabled: false,
+            max_inflight_bytes: DEFAULT_MAX_INFLIGHT_BYTES,
+        }
     }
 }
 
 impl WsMediaConfig {
     pub fn enabled() -> Self {
-        Self { enabled: true, ..Self::default() }
+        Self {
+            enabled: true,
+            ..Self::default()
+        }
     }
 
     pub fn with_limit(max_inflight_bytes: usize) -> Self {
-        Self { enabled: true, max_inflight_bytes: max_inflight_bytes.max(HEADER_LEN) }
+        Self {
+            enabled: true,
+            max_inflight_bytes: max_inflight_bytes.max(HEADER_LEN),
+        }
     }
 }
 
@@ -103,7 +109,10 @@ pub enum WsMediaSendOutcome {
 /// returning it again would suggest it is still the caller's to reuse.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WsMediaSend {
-    Queued { frame_id: u32, accounted_bytes: usize },
+    Queued {
+        frame_id: u32,
+        accounted_bytes: usize,
+    },
     Backpressure,
     Disabled,
 }
@@ -205,7 +214,8 @@ impl WsMediaChannel {
         }
         let frame_id = self.next_frame_id.fetch_add(1, Ordering::Relaxed);
         self.frames_queued.fetch_add(1, Ordering::Relaxed);
-        self.bytes_queued.fetch_add(accounted as u64, Ordering::Relaxed);
+        self.bytes_queued
+            .fetch_add(accounted as u64, Ordering::Relaxed);
         if keyframe {
             self.keyframes_queued.fetch_add(1, Ordering::Relaxed);
         }
@@ -224,7 +234,8 @@ impl WsMediaChannel {
             previous >= accounted_bytes,
             "released more ws-media bytes than were reserved"
         );
-        self.bytes_released.fetch_add(accounted_bytes as u64, Ordering::Relaxed);
+        self.bytes_released
+            .fetch_add(accounted_bytes as u64, Ordering::Relaxed);
     }
 
     pub fn stats(&self) -> WsMediaStats {
@@ -256,15 +267,24 @@ impl SessionHandle {
         timestamp_us: u64,
         codec: WsVideoCodec,
     ) -> Result<WsMediaSend> {
-        match self.ws_media.try_encode(data, keyframe, timestamp_us, codec) {
+        match self
+            .ws_media
+            .try_encode(data, keyframe, timestamp_us, codec)
+        {
             WsMediaSendOutcome::Queued(video) => {
                 let frame_id = video.frame_id;
                 let accounted = video.accounted_bytes;
                 match self.control_out.send(video.into_frame()).await {
-                    Ok(()) => Ok(WsMediaSend::Queued { frame_id, accounted_bytes: accounted }),
+                    Ok(()) => Ok(WsMediaSend::Queued {
+                        frame_id,
+                        accounted_bytes: accounted,
+                    }),
                     Err(_) => {
                         self.ws_media.release(accounted);
-                        Err(EasyRemoteError::new(ErrorCode::SessionExpired, "session closed"))
+                        Err(EasyRemoteError::new(
+                            ErrorCode::SessionExpired,
+                            "session closed",
+                        ))
                     }
                 }
             }
@@ -275,6 +295,10 @@ impl SessionHandle {
 }
 
 /// Message the host receives from the server media bridge.
+///
+/// TODO(N5)：Message 变体较大（PeerMessage 约 300 字节）；改成 Box 需要同步改
+/// er-hostd 与 duplex 的匹配点，留到 P12 随 WS 媒体桥一起收敛。
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone)]
 pub enum MediaBridgeEvent {
     /// The bridge accepted this socket.
@@ -329,7 +353,13 @@ impl MediaBridgeHost {
         let (out, out_rx) = mpsc::channel(BRIDGE_CHANNEL_CAPACITY);
         let pump_channel = Arc::clone(&channel);
         let task = tokio::spawn(run_bridge_pump(socket, event_tx, out_rx, pump_channel));
-        Ok(Self { events, out, channel, task: None }.with_task(task))
+        Ok(Self {
+            events,
+            out,
+            channel,
+            task: None,
+        }
+        .with_task(task))
     }
 
     fn with_task(mut self, task: JoinHandle<()>) -> Self {
@@ -357,10 +387,16 @@ impl MediaBridgeHost {
                     .send(BridgeCommand::Frame { payload, accounted })
                     .await
                 {
-                    Ok(()) => Ok(WsMediaSend::Queued { frame_id, accounted_bytes: accounted }),
+                    Ok(()) => Ok(WsMediaSend::Queued {
+                        frame_id,
+                        accounted_bytes: accounted,
+                    }),
                     Err(_) => {
                         self.channel.release(accounted);
-                        Err(EasyRemoteError::new(ErrorCode::SessionExpired, "bridge closed"))
+                        Err(EasyRemoteError::new(
+                            ErrorCode::SessionExpired,
+                            "bridge closed",
+                        ))
                     }
                 }
             }
@@ -402,14 +438,20 @@ async fn dial_bridge(
     request.headers_mut().insert(
         "authorization",
         header.parse().map_err(|_| {
-            EasyRemoteError::new(ErrorCode::AuthTokenInvalid, "device token is not a valid header")
+            EasyRemoteError::new(
+                ErrorCode::AuthTokenInvalid,
+                "device token is not a valid header",
+            )
         })?,
     );
     let (mut socket, _response) =
         tokio::time::timeout(BRIDGE_CONNECT_TIMEOUT, connect_async(request))
             .await
             .map_err(|_| {
-                EasyRemoteError::new(ErrorCode::NetNoCandidatePair, "media bridge connect timed out")
+                EasyRemoteError::new(
+                    ErrorCode::NetNoCandidatePair,
+                    "media bridge connect timed out",
+                )
             })?
             .map_err(map_ws_error)?;
     let join = MediaBridgeMessage::Join {
@@ -490,11 +532,13 @@ async fn run_bridge_pump(
             _ = heartbeat.tick() => {
                 // The bridge socket is idle between frames when the capture is
                 // paused; a Ping keeps NAT and proxy timeouts from closing it.
-                if last_activity.elapsed() > Duration::from_secs(30) {
-                    if sink.send(Message::Ping(Vec::new())).await.is_err() {
-                        let _ = event_tx.send(MediaBridgeEvent::Closed("bridge ping failed".into())).await;
-                        return;
-                    }
+                if last_activity.elapsed() > Duration::from_secs(30)
+                    && sink.send(Message::Ping(Vec::new())).await.is_err()
+                {
+                    let _ = event_tx
+                        .send(MediaBridgeEvent::Closed("bridge ping failed".into()))
+                        .await;
+                    return;
                 }
             }
             incoming = stream.next() => {
@@ -541,13 +585,24 @@ async fn handle_bridge_payload(bytes: &[u8], event_tx: &mpsc::Sender<MediaBridge
             Err(err) => tracing::debug!(error = %err.message, "dropped a malformed peer message"),
         },
         FrameKind::Signal => match MediaBridgeMessage::decode(bytes) {
-            Ok(MediaBridgeMessage::Joined { role, peer_present, .. }) => {
-                let _ = event_tx.send(MediaBridgeEvent::Joined { role, peer_present }).await;
+            Ok(MediaBridgeMessage::Joined {
+                role, peer_present, ..
+            }) => {
+                let _ = event_tx
+                    .send(MediaBridgeEvent::Joined { role, peer_present })
+                    .await;
             }
-            Ok(MediaBridgeMessage::Error { code, message, fatal }) => {
+            Ok(MediaBridgeMessage::Error {
+                code,
+                message,
+                fatal,
+            }) => {
                 if fatal {
                     let _ = event_tx
-                        .send(MediaBridgeEvent::Closed(format!("bridge: {} {message}", code.token())))
+                        .send(MediaBridgeEvent::Closed(format!(
+                            "bridge: {} {message}",
+                            code.token()
+                        )))
                         .await;
                 } else {
                     tracing::warn!(code = %code.token(), message, "bridge reported a problem");
@@ -591,10 +646,15 @@ fn map_ws_error(err: tokio_tungstenite::tungstenite::Error) -> EasyRemoteError {
                 format!("media bridge upgrade was rejected with HTTP {status}"),
             )
         }
-        WsError::Url(error) => EasyRemoteError::new(ErrorCode::ConfigInvalid, "media bridge URL is invalid")
-            .with_detail(error.to_string()),
-        other => EasyRemoteError::new(ErrorCode::NetNoCandidatePair, "media bridge transport failure")
-            .with_detail(other.to_string()),
+        WsError::Url(error) => {
+            EasyRemoteError::new(ErrorCode::ConfigInvalid, "media bridge URL is invalid")
+                .with_detail(error.to_string())
+        }
+        other => EasyRemoteError::new(
+            ErrorCode::NetNoCandidatePair,
+            "media bridge transport failure",
+        )
+        .with_detail(other.to_string()),
     }
 }
 
@@ -666,7 +726,10 @@ mod tests {
             WsMediaSendOutcome::Queued(_)
         ));
         let stats = channel.stats();
-        assert_eq!(stats.inflight_bytes as usize, 2 * (HEADER_LEN + payload.len()));
+        assert_eq!(
+            stats.inflight_bytes as usize,
+            2 * (HEADER_LEN + payload.len())
+        );
 
         match channel.try_encode(&payload, false, 2, WsVideoCodec::AvcAnnexB) {
             WsMediaSendOutcome::Backpressure => {}
@@ -682,7 +745,10 @@ mod tests {
             channel.try_encode(&payload, false, 3, WsVideoCodec::AvcAnnexB),
             WsMediaSendOutcome::Queued(_)
         ));
-        assert_eq!(channel.stats().bytes_released as usize, HEADER_LEN + payload.len());
+        assert_eq!(
+            channel.stats().bytes_released as usize,
+            HEADER_LEN + payload.len()
+        );
     }
 
     #[test]
@@ -693,7 +759,11 @@ mod tests {
             channel.try_encode(&huge, true, 0, WsVideoCodec::AvcAnnexB),
             WsMediaSendOutcome::Backpressure
         ));
-        assert_eq!(channel.stats().inflight_bytes, 0, "a refused frame reserves nothing");
+        assert_eq!(
+            channel.stats().inflight_bytes,
+            0,
+            "a refused frame reserves nothing"
+        );
     }
 
     #[test]

@@ -1,5 +1,7 @@
+import { LANGUAGES, useT } from '../i18n';
+import type { Language } from '../i18n';
 import { useEffect, useState } from "react";
-import { systemApi } from "../api/client";
+import { networksApi, systemApi } from "../api/client";
 import { ApiError, toApiError } from "../api/errors";
 import type { RuntimeConfigDto, VersionDto } from "../api/types";
 import {
@@ -13,6 +15,7 @@ import {
   TextField,
 } from "../components/ui";
 import { DASH, formatBytes } from "../lib/format";
+import { networkRotateWarning } from "../lib/sessionMachine";
 import {
   BITRATE_MAX,
   BITRATE_MIN,
@@ -29,6 +32,7 @@ const QUALITY_LABEL: Record<QualityPreset, string> = {
 };
 
 export function SettingsPage(): JSX.Element {
+  const { language, setLanguage, t } = useT();
   const prefs = usePrefsStore((state) => state.prefs);
   const setPrefs = usePrefsStore((state) => state.set);
   const setQuality = usePrefsStore((state) => state.setQuality);
@@ -36,9 +40,28 @@ export function SettingsPage(): JSX.Element {
   const push = useToastStore((state) => state.push);
 
   const [config, setConfig] = useState<RuntimeConfigDto | null>(null);
+  const [rotating, setRotating] = useState(false);
+  const [rotateError, setRotateError] = useState<ApiError | null>(null);
   const [version, setVersion] = useState<VersionDto | null>(null);
   const [configError, setConfigError] = useState<ApiError | null>(null);
   const [bitrateDraft, setBitrateDraft] = useState(String(prefs.bitrateKbps));
+
+  const rotateNetwork = async () => {
+    setRotating(true);
+    setRotateError(null);
+    try {
+      const rotated = await networksApi.rotate();
+      useToastStore.getState().push({
+        tone: "info",
+        title: "网络密钥已轮换",
+        description: `现在是第 ${rotated.version} 版；设备需要重新入网`,
+      });
+    } catch (err) {
+      setRotateError(toApiError(err));
+    } finally {
+      setRotating(false);
+    }
+  };
 
   useEffect(() => {
     setBitrateDraft(String(prefs.bitrateKbps));
@@ -179,14 +202,11 @@ export function SettingsPage(): JSX.Element {
             </label>
           </fieldset>
           <SelectField
-            label="界面语言"
-            value="zh-CN"
-            options={[
-              { value: "zh-CN", label: "简体中文" },
-              { value: "en-US", label: "English（尚未提供）", disabled: true },
-            ]}
-            onChange={() => undefined}
-            hint="英文文案尚未翻译，暂不在界面中提供切换（TODO(i18n)）。"
+            label={t('settings.language')}
+            value={language}
+            options={LANGUAGES}
+            onChange={(event) => setLanguage(event.target.value as Language)}
+            hint={t('settings.language.hint')}
           />
         </Card>
 
@@ -205,6 +225,35 @@ export function SettingsPage(): JSX.Element {
           </div>
         </Card>
       </div>
+
+      <Card>
+        <SectionHeader
+          title="网络安全"
+          level={3}
+          description="轮换账号的入网密钥。旧密钥会立刻失效。"
+        />
+        <p className="muted">
+          密钥泄露、或想把某台设备彻底挡在网络外时用。**代价**：该账号下所有设备都要重新入网，
+          正在跑的会话会断开——这也是为什么它没做成一个「随手点」的按钮。
+        </p>
+        <Button
+          variant="danger"
+          loading={rotating}
+          onClick={() => {
+            const count = 0; // 这台浏览器不知道账号下有多少设备；文案按「所有设备」说
+            if (window.confirm(networkRotateWarning(count))) {
+              void rotateNetwork();
+            }
+          }}
+        >
+          轮换网络密钥
+        </Button>
+        {rotateError ? (
+          <InlineNote tone="warning">
+            轮换失败：{rotateError.userMessage}（{rotateError.displayCode}）
+          </InlineNote>
+        ) : null}
+      </Card>
 
       <Card>
         <SectionHeader

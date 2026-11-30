@@ -80,7 +80,7 @@ export function SectionHeader({ title, description, actions, id, level = 2 }: Se
   );
 }
 
-type BadgeTone = "neutral" | "accent" | "success" | "warning" | "danger";
+export type BadgeTone = "neutral" | "accent" | "success" | "warning" | "danger";
 
 export function Badge({ tone = "neutral", children }: { tone?: BadgeTone; children: ReactNode }): JSX.Element {
   return <span className={cx("badge", `badge--${tone}`)}>{children}</span>;

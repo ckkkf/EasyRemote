@@ -247,12 +247,13 @@ pub fn offer_for(
 }
 
 pub fn sender_config() -> SenderConfig {
-    let mut config = SenderConfig::default();
-    config.chunk_size = 64 * 1024;
-    config.progress_interval = 256 * 1024;
-    config.ack_timeout = Duration::from_secs(10);
-    config.send_timeout = Duration::from_secs(10);
-    config
+    SenderConfig {
+        chunk_size: 64 * 1024,
+        progress_interval: 256 * 1024,
+        ack_timeout: Duration::from_secs(10),
+        send_timeout: Duration::from_secs(10),
+        ..SenderConfig::default()
+    }
 }
 
 pub fn receiver_config(root: &Path) -> ReceiverConfig {

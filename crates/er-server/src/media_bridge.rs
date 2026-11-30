@@ -31,7 +31,7 @@ use er_core::ids::SessionId;
 use er_proto::framing::{Frame, FrameKind};
 use er_proto::media_ws::{MediaBridgeMessage, MediaRole, WsVideoHeader};
 use er_proto::peer::PeerMessage;
-use futures_util::stream::SplitSink;
+use futures_util::stream::{SplitSink, SplitStream};
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -116,7 +116,10 @@ impl MediaBridge {
     ) -> Result<(MediaBridgeLease, bool), EasyRemoteError> {
         let now = now_ms();
         let mut rooms = self.rooms.lock().map_err(|_| {
-            EasyRemoteError::new(ErrorCode::InternalError, "media bridge registry is poisoned")
+            EasyRemoteError::new(
+                ErrorCode::InternalError,
+                "media bridge registry is poisoned",
+            )
         })?;
         rooms.retain(|_, room| {
             (room.host.is_some() || room.controller.is_some())
@@ -154,7 +157,11 @@ impl MediaBridge {
         };
         room.last_activity_ms = now;
         Ok((
-            MediaBridgeLease { bridge: Arc::clone(self), session_id, role },
+            MediaBridgeLease {
+                bridge: Arc::clone(self),
+                session_id,
+                role,
+            },
             peer_present,
         ))
     }
@@ -176,7 +183,9 @@ impl MediaBridge {
                 let keyframe = Frame::decode(Bytes::copy_from_slice(&payload))
                     .ok()
                     .and_then(|frame| {
-                        WsVideoHeader::decode(&frame.payload).ok().map(|(header, _)| header)
+                        WsVideoHeader::decode(&frame.payload)
+                            .ok()
+                            .map(|(header, _)| header)
                     })
                     .map(|header| header.keyframe)
                     .unwrap_or(false);
@@ -296,6 +305,12 @@ pub async fn handler(
     ws.on_upgrade(move |socket| serve(state, session_id, authenticated, socket))
 }
 
+/// 发一条致命错误并关闭 socket（之前这段在本文件里重复了 6 次）。
+async fn fail(sink: &mut SplitSink<WebSocket, Message>, code: ErrorCode, message: &str) {
+    send_error(sink, code, message, true).await;
+    let _ = sink.close().await;
+}
+
 async fn serve(
     state: AppState,
     session_id: SessionId,
@@ -303,100 +318,151 @@ async fn serve(
     socket: WebSocket,
 ) {
     let (mut sink, mut stream) = socket.split();
-    let join = match tokio::time::timeout(JOIN_TIMEOUT, read_join(&mut stream)).await {
+
+    let Some((device, role)) = read_and_admit(
+        &state,
+        session_id,
+        authenticated.as_ref(),
+        &mut sink,
+        &mut stream,
+    )
+    .await
+    else {
+        return;
+    };
+
+    let Some((lease, peer_present, mut rx)) = enter_room(&state, session_id, role, &mut sink).await
+    else {
+        return;
+    };
+
+    if !announce_joined(&state, session_id, role, &device, peer_present, &mut sink).await {
+        return;
+    }
+
+    pump(&state, session_id, role, &mut sink, &mut stream, &mut rx).await;
+    drop(lease);
+    let _ = sink.close().await;
+}
+
+/// 读第一条 Join 并完成鉴权 + 会话授权。返回 None 表示 socket 已关闭。
+///
+/// 三步顺序固定：先确认「第一条消息必须是 Join」，再验设备令牌，最后确认
+/// 这台设备确实是该会话的参与方——**少任何一步都会让浏览器绕过设备鉴权**。
+async fn read_and_admit(
+    state: &AppState,
+    session_id: SessionId,
+    authenticated: Option<&DeviceRecord>,
+    sink: &mut SplitSink<WebSocket, Message>,
+    stream: &mut SplitStream<WebSocket>,
+) -> Option<(DeviceRecord, MediaRole)> {
+    let join = match tokio::time::timeout(JOIN_TIMEOUT, read_join(stream)).await {
         Ok(Ok(join)) => join,
         Ok(Err(err)) => {
-            send_error(&mut sink, err.code, &err.message, true).await;
-            let _ = sink.close().await;
-            return;
+            fail(sink, err.code, &err.message).await;
+            return None;
         }
         Err(_) => {
-            send_error(
-                &mut sink,
+            fail(
+                sink,
                 ErrorCode::AuthTokenInvalid,
                 "the media bridge join timed out",
-                true,
             )
             .await;
-            let _ = sink.close().await;
-            return;
+            return None;
         }
     };
 
     let (device_id, device_token, role) = match join {
-        MediaBridgeMessage::Join { device_id, device_token, role, .. } => {
-            (device_id, device_token, role)
-        }
+        MediaBridgeMessage::Join {
+            device_id,
+            device_token,
+            role,
+            ..
+        } => (device_id, device_token, role),
         _ => {
-            send_error(
-                &mut sink,
+            fail(
+                sink,
                 ErrorCode::SessionVersionMismatch,
                 "the first media bridge message must be a join",
-                true,
             )
             .await;
-            let _ = sink.close().await;
-            return;
+            return None;
         }
     };
 
-    if let Some(expected) = authenticated.as_ref() {
+    if let Some(expected) = authenticated {
         if expected.id != device_id {
-            send_error(
-                &mut sink,
+            fail(
+                sink,
                 ErrorCode::AuthTokenInvalid,
                 "join device does not match the authenticated device",
-                true,
             )
             .await;
-            let _ = sink.close().await;
-            return;
+            return None;
         }
     }
-    // The Join token is the credential for browser sockets; verifying it in both
-    // cases keeps one code path and re-checks the credential even behind a proxy.
-    let device = match auth::verify_device_token(&state, device_id, &device_token).await {
+    // Join 里的令牌是浏览器 socket 的凭证：两条路径都验一次，
+    // 这样代理后面也照样重新校验过凭证。
+    let device = match auth::verify_device_token(state, device_id, &device_token).await {
         Ok(device) => device,
         Err(err) => {
-            send_error(&mut sink, err.code, &err.message, true).await;
-            let _ = sink.close().await;
-            return;
+            fail(sink, err.code, &err.message).await;
+            return None;
         }
     };
+    if let Err(err) = authorize_session(state, session_id, &device, role).await {
+        state.media.record_rejected(session_id);
+        fail(sink, err.code, &err.message).await;
+        return None;
+    }
+    Some((device, role))
+}
 
-    match authorize_session(&state, session_id, &device, role).await {
-        Ok(()) => {}
+/// 进房间拿租约与出站队列。
+async fn enter_room(
+    state: &AppState,
+    session_id: SessionId,
+    role: MediaRole,
+    sink: &mut SplitSink<WebSocket, Message>,
+) -> Option<(MediaBridgeLease, bool, mpsc::UnboundedReceiver<Vec<u8>>)> {
+    let (tx, rx) = mpsc::unbounded_channel::<Vec<u8>>();
+    match state.media.join(session_id, role, tx) {
+        Ok((lease, peer_present)) => Some((lease, peer_present, rx)),
         Err(err) => {
-            state.media.record_rejected(session_id);
-            send_error(&mut sink, err.code, &err.message, true).await;
-            let _ = sink.close().await;
-            return;
+            fail(sink, err.code, &err.message).await;
+            None
         }
     }
+}
 
-    let (tx, mut rx) = mpsc::unbounded_channel::<Vec<u8>>();
-    let (lease, peer_present) = match state.media.join(session_id, role, tx) {
-        Ok(value) => value,
-        Err(err) => {
-            send_error(&mut sink, err.code, &err.message, true).await;
-            let _ = sink.close().await;
-            return;
-        }
+/// 告诉客户端「进房成功」并写审计。返回 false 表示 socket 已不可写。
+async fn announce_joined(
+    state: &AppState,
+    session_id: SessionId,
+    role: MediaRole,
+    device: &DeviceRecord,
+    peer_present: bool,
+    sink: &mut SplitSink<WebSocket, Message>,
+) -> bool {
+    let joined = MediaBridgeMessage::Joined {
+        session_id,
+        role,
+        peer_present,
     };
-    let joined = MediaBridgeMessage::Joined { session_id, role, peer_present };
     match joined.encode() {
         Ok(payload) => {
             if sink.send(Message::Binary(payload)).await.is_err() {
-                return;
+                return false;
             }
         }
         Err(err) => {
             tracing::warn!(error = %err.message, "cannot encode the bridge joined message");
-            return;
+            return false;
         }
     }
     crate::service::record_audit(
-        &state,
+        state,
         match role {
             MediaRole::Host => "media.host.join",
             MediaRole::Controller => "media.controller.join",
@@ -408,7 +474,18 @@ async fn serve(
         None,
     )
     .await;
+    true
+}
 
+/// 出站/入站泵循环，任一路结束就退出。
+async fn pump(
+    state: &AppState,
+    session_id: SessionId,
+    role: MediaRole,
+    sink: &mut SplitSink<WebSocket, Message>,
+    stream: &mut SplitStream<WebSocket>,
+    rx: &mut mpsc::UnboundedReceiver<Vec<u8>>,
+) {
     loop {
         tokio::select! {
             outgoing = rx.recv() => {
@@ -424,14 +501,13 @@ async fn serve(
             incoming = stream.next() => {
                 match incoming {
                     Some(Ok(Message::Binary(bytes))) => {
-                        if handle_inbound(&state, session_id, role, &bytes, &mut sink).await {
+                        if handle_inbound(state, session_id, role, &bytes, sink).await {
                             continue;
                         }
                         break;
                     }
                     Some(Ok(Message::Text(text))) => {
-                        // Text is only used for the bridge handshake; anything
-                        // else is a protocol error on a binary channel.
+                        // 文本帧只用于握手；二进制通道上的其它文本是协议错误。
                         if let Ok(MediaBridgeMessage::Bye { reason }) =
                             serde_json::from_str::<MediaBridgeMessage>(&text)
                         {
@@ -449,8 +525,6 @@ async fn serve(
             }
         }
     }
-    drop(lease);
-    let _ = sink.close().await;
 }
 
 /// Returns false when the socket must close.
@@ -483,13 +557,15 @@ async fn handle_inbound(
             true
         }
         FrameKind::Video | FrameKind::Control => {
-            state.media.forward(session_id, role, bytes.to_vec(), frame.kind);
+            state
+                .media
+                .forward(session_id, role, bytes.to_vec(), frame.kind);
             true
         }
-        FrameKind::Signal => match serde_json::from_slice::<MediaBridgeMessage>(&frame.payload) {
-            Ok(MediaBridgeMessage::Bye { .. }) => false,
-            _ => true,
-        },
+        FrameKind::Signal => !matches!(
+            serde_json::from_slice::<MediaBridgeMessage>(&frame.payload),
+            Ok(MediaBridgeMessage::Bye { .. })
+        ),
         _ => true,
     }
 }
@@ -503,17 +579,18 @@ async fn read_join(
                 Ok(message) => return Ok(message),
                 Err(err) => return Err(err),
             },
-            Some(Ok(Message::Text(text))) => match serde_json::from_str::<MediaBridgeMessage>(&text)
-            {
-                Ok(message) => return Ok(message),
-                Err(err) => {
-                    return Err(EasyRemoteError::new(
-                        ErrorCode::SessionVersionMismatch,
-                        "malformed media bridge join",
-                    )
-                    .with_detail(err.to_string()))
+            Some(Ok(Message::Text(text))) => {
+                match serde_json::from_str::<MediaBridgeMessage>(&text) {
+                    Ok(message) => return Ok(message),
+                    Err(err) => {
+                        return Err(EasyRemoteError::new(
+                            ErrorCode::SessionVersionMismatch,
+                            "malformed media bridge join",
+                        )
+                        .with_detail(err.to_string()))
+                    }
                 }
-            },
+            }
             Some(Ok(Message::Ping(_))) | Some(Ok(Message::Pong(_))) => continue,
             Some(Ok(Message::Close(_))) | None => {
                 return Err(EasyRemoteError::new(
@@ -538,12 +615,13 @@ async fn authorize_session(
     device: &DeviceRecord,
     role: MediaRole,
 ) -> Result<(), EasyRemoteError> {
-    let record = state
-        .db
-        .call_domain(move |conn| Ok(db::find_session(conn, session_id)?))
+    let record = db::find_session(state.db.pool(), session_id)
         .await?
         .ok_or_else(|| {
-            EasyRemoteError::new(ErrorCode::SessionNotFound, "unknown session for the media bridge")
+            EasyRemoteError::new(
+                ErrorCode::SessionNotFound,
+                "unknown session for the media bridge",
+            )
         })?;
     match role {
         MediaRole::Host if record.host_device_id != device.id => {
@@ -593,15 +671,18 @@ pub async fn stats_handler(
     Path(raw_session): Path<String>,
     headers: HeaderMap,
 ) -> Result<Json<MediaBridgeStatsDto>, ApiError> {
-    let session_id = parse_session_id(&raw_session)?;
+    // 先鉴权：否则未认证调用方能靠 400（id 格式错）与 404（会话不存在）
+    // 的差异探测会话是否存在。
     let ctx = auth::authenticate(&state, &headers).await?;
     let device = ctx.require_device()?.clone();
-    let record = state
-        .db
-        .call_domain(move |conn| Ok(db::find_session(conn, session_id)?))
+    let session_id = parse_session_id(&raw_session)?;
+    let record = db::find_session(state.db.pool(), session_id)
         .await?
         .ok_or_else(|| {
-            ApiError::new(ErrorCode::SessionNotFound, "unknown session for the media bridge")
+            ApiError::new(
+                ErrorCode::SessionNotFound,
+                "unknown session for the media bridge",
+            )
         })?;
     if record.host_device_id != device.id && record.controller_device_id != device.id {
         return Err(ApiError::new(
@@ -626,8 +707,16 @@ mod tests {
     }
 
     fn video_payload(frame_id: u32, keyframe: bool) -> Vec<u8> {
-        let header = WsVideoHeader::new(frame_id, keyframe, 0, er_proto::media_ws::WsVideoCodec::AvcAnnexB);
-        Frame::new(FrameKind::Video, header.encode(b"data")).encode().unwrap().to_vec()
+        let header = WsVideoHeader::new(
+            frame_id,
+            keyframe,
+            0,
+            er_proto::media_ws::WsVideoCodec::AvcAnnexB,
+        );
+        Frame::new(FrameKind::Video, header.encode(b"data"))
+            .encode()
+            .unwrap()
+            .to_vec()
     }
 
     #[test]
@@ -636,16 +725,22 @@ mod tests {
         let session = SessionId::generate();
         let (host_tx, mut host_rx) = mpsc::unbounded_channel();
         let (controller_tx, mut controller_rx) = mpsc::unbounded_channel();
-        let (_host, host_peer) =
-            bridge.join(session, MediaRole::Host, host_tx).unwrap();
+        let (_host, host_peer) = bridge.join(session, MediaRole::Host, host_tx).unwrap();
         assert!(!host_peer, "the controller has not joined yet");
         let (_controller, controller_peer) = bridge
             .join(session, MediaRole::Controller, controller_tx)
             .unwrap();
         assert!(controller_peer, "the host was already present");
 
-        bridge.forward(session, MediaRole::Host, video_payload(1, true), FrameKind::Video);
-        let delivered = controller_rx.try_recv().expect("controller receives the frame");
+        bridge.forward(
+            session,
+            MediaRole::Host,
+            video_payload(1, true),
+            FrameKind::Video,
+        );
+        let delivered = controller_rx
+            .try_recv()
+            .expect("controller receives the frame");
         let frame = Frame::decode(Bytes::from(delivered)).expect("frame");
         let (header, data) = WsVideoHeader::decode(&frame.payload).expect("header");
         assert_eq!(header.frame_id, 1);
@@ -658,7 +753,10 @@ mod tests {
         assert_eq!(stats.host_joined, 1);
         assert_eq!(stats.controller_joined, 1);
         assert_eq!(stats.dropped_no_peer, 0);
-        assert!(host_rx.try_recv().is_err(), "the host does not receive its own frames");
+        assert!(
+            host_rx.try_recv().is_err(),
+            "the host does not receive its own frames"
+        );
     }
 
     #[test]
@@ -684,7 +782,10 @@ mod tests {
             .unwrap()
             .to_vec();
         bridge.forward(session, MediaRole::Controller, payload, FrameKind::Control);
-        assert!(host_rx.try_recv().is_ok(), "the host receives the input event");
+        assert!(
+            host_rx.try_recv().is_ok(),
+            "the host receives the input event"
+        );
         assert_eq!(bridge.stats(session).input_events, 1);
         assert_eq!(bridge.stats(session).control_messages, 1);
     }
@@ -694,8 +795,7 @@ mod tests {
         let bridge = bridge();
         let session = SessionId::generate();
         let (first, _rx) = mpsc::unbounded_channel();
-        let (_lease, _) =
-            bridge.join(session, MediaRole::Host, first).unwrap();
+        let (_lease, _) = bridge.join(session, MediaRole::Host, first).unwrap();
         let (second, _rx2) = mpsc::unbounded_channel();
         let err = match bridge.join(session, MediaRole::Host, second) {
             Ok(_) => panic!("the host slot is taken"),
@@ -712,7 +812,12 @@ mod tests {
         let (tx, _rx) = mpsc::unbounded_channel();
         let (lease, _) = bridge.join(session, MediaRole::Host, tx).unwrap();
         assert!(bridge.has_host(session));
-        bridge.forward(session, MediaRole::Host, video_payload(1, false), FrameKind::Video);
+        bridge.forward(
+            session,
+            MediaRole::Host,
+            video_payload(1, false),
+            FrameKind::Video,
+        );
         drop(lease);
         assert!(!bridge.has_host(session));
         assert_eq!(
@@ -730,9 +835,17 @@ mod tests {
         let session = SessionId::generate();
         let (tx, _rx) = mpsc::unbounded_channel();
         let (_lease, _) = bridge.join(session, MediaRole::Host, tx).unwrap();
-        bridge.forward(session, MediaRole::Host, video_payload(1, true), FrameKind::Video);
+        bridge.forward(
+            session,
+            MediaRole::Host,
+            video_payload(1, true),
+            FrameKind::Video,
+        );
         let stats = bridge.stats(session);
         assert_eq!(stats.dropped_no_peer, 1);
-        assert_eq!(stats.video_frames, 1, "the frame was still observed by the bridge");
+        assert_eq!(
+            stats.video_frames, 1,
+            "the frame was still observed by the bridge"
+        );
     }
 }

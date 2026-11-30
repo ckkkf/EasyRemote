@@ -15,8 +15,8 @@ pub mod network;
 pub mod node;
 pub mod web_host;
 
-use er_core::error::{EasyRemoteError, ErrorCode, Result};
 use er_agent::session::{SessionEvent, SessionHandle};
+use er_core::error::{EasyRemoteError, ErrorCode, Result};
 use er_media::capture::FrameSource;
 use er_media::decode::{DecodedFrame, Decoder};
 use er_media::encode::Encoder;
@@ -127,15 +127,18 @@ pub fn run_host_media_to(
                 break;
             }
         }
-        let frame = source.next_frame().map_err(|e| {
-            EasyRemoteError::new(ErrorCode::MediaCaptureUnavailable, e.to_string())
-        })?;
+        let frame = source
+            .next_frame()
+            .map_err(|e| EasyRemoteError::new(ErrorCode::MediaCaptureUnavailable, e.to_string()))?;
         stats.frames_captured += 1;
         let t0 = Instant::now();
         let units = encoder.push_frame(&frame)?;
         encode_total += t0.elapsed();
         for unit in units {
-            if video_out.blocking_send((unit.data.clone(), unit.keyframe)).is_err() {
+            if video_out
+                .blocking_send((unit.data.clone(), unit.keyframe))
+                .is_err()
+            {
                 return Err(EasyRemoteError::new(
                     ErrorCode::SessionExpired,
                     "session closed while sending video",
@@ -149,7 +152,10 @@ pub fn run_host_media_to(
         }
     }
     for unit in encoder.flush()? {
-        if video_out.blocking_send((unit.data.clone(), unit.keyframe)).is_ok() {
+        if video_out
+            .blocking_send((unit.data.clone(), unit.keyframe))
+            .is_ok()
+        {
             stats.frames_sent += 1;
             stats.bytes_sent += unit.data.len() as u64;
             if unit.keyframe {
@@ -159,8 +165,8 @@ pub fn run_host_media_to(
     }
     stats.elapsed_ms = started.elapsed().as_millis() as u64;
     if stats.frames_sent > 0 {
-        stats.avg_encode_ms = (encode_total.as_secs_f64() * 1000.0
-            / stats.frames_captured.max(1) as f64) as f32;
+        stats.avg_encode_ms =
+            (encode_total.as_secs_f64() * 1000.0 / stats.frames_captured.max(1) as f64) as f32;
     }
     Ok(stats)
 }

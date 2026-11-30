@@ -7,19 +7,15 @@ use er_core::error::{EasyRemoteError, ErrorCode, Result};
 use hmac::{Hmac, Mac};
 use rand::RngCore;
 use sha2::{Digest, Sha256};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 type HmacSha256 = Hmac<Sha256>;
 
 /// Current wall-clock time in Unix milliseconds.
 ///
-/// A clock before the epoch is impossible on supported platforms; clamping to
-/// zero keeps the server alive instead of panicking in that edge case.
+/// 唯一实现在 [`er_core::time::now_ms`]；这里只做转发，避免各 crate 各写一遍
+/// 系统时钟（R6）。
 pub fn now_ms() -> i64 {
-    match SystemTime::now().duration_since(UNIX_EPOCH) {
-        Ok(delta) => i64::try_from(delta.as_millis()).unwrap_or(i64::MAX),
-        Err(_) => 0,
-    }
+    er_core::time::now_ms()
 }
 
 /// Convert seconds to milliseconds without overflowing.
@@ -48,15 +44,10 @@ pub fn hmac_verify(secret: &[u8], message: &[u8], tag: &[u8]) -> bool {
 }
 
 /// Constant-time byte comparison.
+///
+/// 唯一实现在 [`er_core::util::constant_time_eq`]（R6）。
 pub fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
-    if left.len() != right.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (a, b) in left.iter().zip(right.iter()) {
-        diff |= a ^ b;
-    }
-    diff == 0
+    er_core::util::constant_time_eq(left, right)
 }
 
 /// Cryptographically random bytes from the operating system.
@@ -100,7 +91,8 @@ pub fn decode_base64_any(input: &str) -> std::result::Result<Vec<u8>, base64::De
             Err(err) => last = Some(err),
         }
     }
-    Err(last.expect("at least one engine was tried"))
+    // 引擎列表为空是编程错误，但不能 panic 在请求路径上：返回一个明确的解码失败。
+    Err(last.unwrap_or(base64::DecodeError::InvalidLength(0)))
 }
 
 /// Decode a device public key upload; exactly 32 raw bytes are expected.
@@ -137,6 +129,67 @@ pub fn random_pairing_code() -> String {
             return format!("{:06}", value % 1_000_000);
         }
     }
+}
+
+/// 解析 `x.y.z`（允许缺省位，如 `1.2`），返回可比较的三元组。
+pub fn parse_version(raw: &str) -> Option<(u64, u64, u64)> {
+    let mut parts = raw.trim().trim_start_matches('v').split('.');
+    let major = parts.next()?.parse().ok()?;
+    let minor = parts.next().unwrap_or("0").parse().ok()?;
+    let patch = parts.next().unwrap_or("0").parse().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((major, minor, patch))
+}
+
+/// `candidate` 是否低于 `minimum`；任一方解析失败都按「不拦」处理。
+pub fn version_is_older(candidate: &str, minimum: &str) -> bool {
+    match (parse_version(candidate), parse_version(minimum)) {
+        (Some(candidate), Some(minimum)) => candidate < minimum,
+        _ => false,
+    }
+}
+
+/// 版本号比较：`current < minimum` 时返回 true（用于强制更新判定）。
+///
+/// 只比较数字段；预发布后缀（`-beta`）按「小于同号正式版」处理。
+pub fn version_lt(current: &str, minimum: &str) -> bool {
+    match (parse_version(current), parse_version(minimum)) {
+        (Some(left), Some(right)) => left < right,
+        // 解析不了就当作需要更新：宁可多提示一次，也别让老版本漏过去。
+        _ => true,
+    }
+}
+
+/// 把文本里出现的 URL 口令抹掉（`scheme://user:pass@host` → `scheme://user@host`）。
+///
+/// 为什么要这一层：`sqlx::Error` 与 `redis::RedisError` 的 Display 都会把连接串
+/// 原样带出来，直接 `error = %err` 就等于把口令写进日志（违反 R5）。
+pub fn redact_url_credentials(message: &str) -> String {
+    let mut out = String::with_capacity(message.len());
+    let mut rest = message;
+    while let Some(idx) = rest.find("://") {
+        let (head, tail) = rest.split_at(idx + 3);
+        out.push_str(head);
+        match tail.find('@') {
+            Some(at) => {
+                let (credentials, after) = tail.split_at(at);
+                if credentials.contains(':') {
+                    out.push_str(credentials.split(':').next().unwrap_or(""));
+                } else {
+                    out.push_str(credentials);
+                }
+                rest = after;
+            }
+            None => {
+                out.push_str(tail);
+                rest = "";
+            }
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 #[cfg(test)]

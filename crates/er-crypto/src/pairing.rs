@@ -103,7 +103,11 @@ mod tests {
         for _ in 0..100 {
             seen.insert(generate_code());
         }
-        assert!(seen.len() > 90, "codes are not random enough: {}", seen.len());
+        assert!(
+            seen.len() > 90,
+            "codes are not random enough: {}",
+            seen.len()
+        );
     }
 
     #[test]
@@ -128,11 +132,17 @@ mod tests {
     fn wrong_code_consumes_attempts() {
         let mut verifier = PairingVerifier::new(b"salt", "123456");
         for i in 1..=MAX_ATTEMPTS {
-            assert!(matches!(verifier.verify("000000"), Err(CryptoError::PairingMismatch)));
+            assert!(matches!(
+                verifier.verify("000000"),
+                Err(CryptoError::PairingMismatch)
+            ));
             assert_eq!(verifier.attempts_left(), MAX_ATTEMPTS - i);
         }
         assert!(verifier.is_burned());
-        assert!(matches!(verifier.verify("123456"), Err(CryptoError::TooManyAttempts)));
+        assert!(matches!(
+            verifier.verify("123456"),
+            Err(CryptoError::TooManyAttempts)
+        ));
     }
 
     #[test]

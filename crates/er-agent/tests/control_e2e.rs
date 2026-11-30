@@ -35,9 +35,10 @@ struct TestServer {
 async fn start_server() -> TestServer {
     let config = ServerConfig {
         bind: "127.0.0.1:0".into(),
-        db_path: ":memory:".into(),
         jwt_secret: "er-agent-e2e-jwt-secret-0123456789".into(),
         ticket_secret: "er-agent-e2e-ticket-secret-0123456789".into(),
+        redis_url: std::env::var("ER_TEST_REDIS_URL")
+            .unwrap_or_else(|_| "redis://127.0.0.1:56379".to_string()),
         relay_bind: "127.0.0.1:0".into(),
         relay_enabled: false,
         session_ttl: 600,
@@ -46,6 +47,10 @@ async fn start_server() -> TestServer {
         refresh_token_ttl: 3_600,
         pairing_ttl: 300,
         require_approval: true,
+        captcha_required: false,
+        captcha_rate_limit: 10_000,
+        login_rate_limit: 10_000,
+        login_rate_window_secs: 60,
         relay_allocation_ttl: 60,
         relay_max_kbps: 8_000,
         heartbeat_ms: HEARTBEAT_MS,
@@ -53,7 +58,8 @@ async fn start_server() -> TestServer {
         log_json: false,
         ..ServerConfig::default()
     };
-    let state = AppState::new(config).await.expect("server state");
+    let db = er_server::db::Db::for_test().await.expect("test database");
+    let state = AppState::with_db(config, db).await.expect("server state");
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
         .expect("bind control-plane listener");
@@ -281,7 +287,7 @@ async fn device_registration_listing_patch_and_delete() {
         Some(controller_device.device_token.as_str())
     );
 
-    let devices = user.list_devices().await.expect("list devices");
+    let devices = user.list_devices().await.expect("list devices").items;
     assert_eq!(devices.len(), 2);
     let ids: Vec<DeviceId> = devices.iter().map(|device| device.id).collect();
     assert!(ids.contains(&host_device.device.id));
@@ -303,7 +309,7 @@ async fn device_registration_listing_patch_and_delete() {
     user.delete_device(controller_device.device.id)
         .await
         .expect("delete device");
-    let devices = user.list_devices().await.expect("list after delete");
+    let devices = user.list_devices().await.expect("list after delete").items;
     assert_eq!(devices.len(), 1);
     assert_eq!(devices[0].id, host_device.device.id);
 
@@ -354,11 +360,12 @@ async fn session_create_approve_candidates_relay_and_end() {
     assert_eq!(approved.state, SessionState::Approved);
     assert!(approved.ticket.is_some());
 
-    let error = host
+    // 重复批准是幂等的（P4-T9）：返回当前状态而不是报错。
+    let again = host
         .approve_session(session.id, None)
         .await
-        .expect_err("double approval must conflict");
-    assert_eq!(error.code, ErrorCode::SessionAlreadyActive);
+        .expect("double approval must be idempotent");
+    assert_eq!(again.state, SessionState::Approved);
 
     let host_list = host
         .submit_candidates(session.id, vec![candidate("host", "192.168.0.5:5000")])
@@ -501,13 +508,8 @@ async fn refresh_reuse_fails_fast_with_er_1004() {
 async fn expired_refresh_token_maps_to_er_1002() {
     let server = start_server().await;
     let (mut client, _pair) = new_user(&server, "expired@example.com").await;
-    server
-        .state
-        .db
-        .call_domain(|conn| {
-            conn.execute("UPDATE refresh_tokens SET expires_at = 1", [])?;
-            Ok(())
-        })
+    sqlx::query("UPDATE refresh_tokens SET expires_at = 1")
+        .execute(server.state.db.pool())
         .await
         .expect("rewrite refresh expiry");
     let error = client.refresh().await.expect_err("expired refresh token");
@@ -573,7 +575,7 @@ async fn candidate_exchange_deduplicates_and_orders() {
         .submit_candidates(session.id, Vec::new())
         .await
         .expect_err("an empty candidate list is rejected");
-    assert_eq!(error.code, ErrorCode::SessionVersionMismatch);
+    assert_eq!(error.code, ErrorCode::RequestInvalid);
 }
 
 #[tokio::test]

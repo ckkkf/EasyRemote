@@ -15,8 +15,7 @@ use tokio::sync::broadcast;
 pub type Frame = Arc<Vec<u8>>;
 
 /// Spawns ffmpeg and returns a sender for access units plus a frame receiver.
-pub fn spawn_decoder(
-) -> Result<(tokio::process::ChildStdin, broadcast::Receiver<Frame>)> {
+pub fn spawn_decoder() -> Result<(tokio::process::ChildStdin, broadcast::Receiver<Frame>)> {
     let mut child = tokio::process::Command::new("ffmpeg")
         .args([
             "-hide_banner",
@@ -44,14 +43,23 @@ pub fn spawn_decoder(
         .stderr(Stdio::null())
         .spawn()
         .map_err(|e| {
-            EasyRemoteError::new(ErrorCode::MediaEncoderUnavailable, format!("cannot start ffmpeg: {e}"))
+            EasyRemoteError::new(
+                ErrorCode::MediaEncoderUnavailable,
+                format!("cannot start ffmpeg: {e}"),
+            )
         })?;
 
     let stdin = child.stdin.take().ok_or_else(|| {
-        EasyRemoteError::new(ErrorCode::MediaEncoderUnavailable, "ffmpeg stdin unavailable")
+        EasyRemoteError::new(
+            ErrorCode::MediaEncoderUnavailable,
+            "ffmpeg stdin unavailable",
+        )
     })?;
     let mut stdout = child.stdout.take().ok_or_else(|| {
-        EasyRemoteError::new(ErrorCode::MediaEncoderUnavailable, "ffmpeg stdout unavailable")
+        EasyRemoteError::new(
+            ErrorCode::MediaEncoderUnavailable,
+            "ffmpeg stdout unavailable",
+        )
     })?;
 
     let (tx, rx) = broadcast::channel::<Frame>(8);
@@ -65,9 +73,10 @@ pub fn spawn_decoder(
             };
             buffer.extend_from_slice(&chunk[..read]);
             // Split on JPEG SOI/EOI markers.
-            loop {
-                let Some(start) = find_marker(&buffer, &[0xFF, 0xD8]) else { break };
-                let Some(rel_end) = find_marker(&buffer[start..], &[0xFF, 0xD9]) else { break };
+            while let Some(start) = find_marker(&buffer, &[0xFF, 0xD8]) {
+                let Some(rel_end) = find_marker(&buffer[start..], &[0xFF, 0xD9]) else {
+                    break;
+                };
                 let end = start + rel_end + 2;
                 let frame: Frame = Arc::new(buffer[start..end].to_vec());
                 let _ = tx.send(frame);
@@ -97,7 +106,10 @@ pub async fn serve(port: u16, mut frames: broadcast::Receiver<Frame>) -> Result<
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", port))
         .await
         .map_err(|e| {
-            EasyRemoteError::new(ErrorCode::NetNoCandidatePair, format!("cannot bind {port}: {e}"))
+            EasyRemoteError::new(
+                ErrorCode::NetNoCandidatePair,
+                format!("cannot bind {port}: {e}"),
+            )
         })?;
     tracing::info!(port, "MJPEG view at http://127.0.0.1:{port}/");
 
@@ -110,7 +122,9 @@ pub async fn serve(port: u16, mut frames: broadcast::Receiver<Frame>) -> Result<
     });
 
     loop {
-        let Ok((mut socket, _)) = listener.accept().await else { continue };
+        let Ok((mut socket, _)) = listener.accept().await else {
+            continue;
+        };
         let latest = latest.clone();
         tokio::spawn(async move {
             let _ = socket

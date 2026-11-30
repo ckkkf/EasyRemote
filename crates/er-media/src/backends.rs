@@ -546,7 +546,10 @@ mod tests {
         assert!(formats.contains(&"3dostr".to_string()));
         // Mux-only rows and the legend must not leak into the list.
         assert!(!formats.contains(&"mov".to_string()));
-        assert!(!formats.iter().any(|name| name == "="), "legend leaked: {formats:?}");
+        assert!(
+            !formats.iter().any(|name| name == "="),
+            "legend leaked: {formats:?}"
+        );
         assert!(parse_input_formats("").is_empty());
     }
 

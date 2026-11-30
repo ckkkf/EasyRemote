@@ -479,7 +479,9 @@ async fn browser_origin_upgrade_authenticates_from_hello_only() {
     )
     .await;
     match next_signal(&mut socket).await {
-        SignalServerToClient::Pong { nonce, sent_at_ms, .. } => {
+        SignalServerToClient::Pong {
+            nonce, sent_at_ms, ..
+        } => {
             assert_eq!(nonce, 7);
             assert_eq!(sent_at_ms, 99);
         }
@@ -511,7 +513,6 @@ async fn browser_upgrade_from_a_foreign_origin_is_rejected() {
     }
 }
 
-
 #[tokio::test]
 async fn auto_approved_session_still_reaches_the_host() {
     // Regression: with require_approval = false the server approved the session
@@ -519,7 +520,8 @@ async fn auto_approved_session_still_reaches_the_host() {
     // candidates and the controller timed out with ER-3001.
     let mut cfg = support::config();
     cfg.require_approval = false;
-    let state = er_server::AppState::new(cfg).await.expect("state");
+    let db = er_server::db::Db::for_test().await.expect("test database");
+    let state = er_server::AppState::with_db(cfg, db).await.expect("state");
     let api = support::router(&state);
     let addr = start_server(&state).await;
 
@@ -538,6 +540,19 @@ async fn auto_approved_session_still_reaches_the_host() {
         er_proto::capability::Platform::Windows,
     )
     .await;
+
+    // P4-T1 之后自动放行只属于 unattended 策略。
+    let (status, _) = support::call(
+        &api,
+        support::request(
+            "PATCH",
+            &format!("/api/v1/devices/{}/policy", host.device.id),
+            Some(&pair.access_token),
+            Some(serde_json::json!({ "policy": "unattended", "confirmed_at": er_server::util::now_ms() })),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
 
     let mut host_socket = connect(addr, &host.device_token).await;
     send_signal(&mut host_socket, &hello(host.device.id, &host.device_token)).await;
@@ -582,3 +597,62 @@ async fn auto_approved_session_still_reaches_the_host() {
     );
 }
 
+#[tokio::test]
+async fn revoking_a_connected_device_kicks_the_socket() {
+    let state = support::state().await;
+    let api = support::router(&state);
+    let addr = start_server(&state).await;
+    let pair = support::register_user(&api, "kick@example.com").await;
+    let device = support::register_device(
+        &api,
+        &pair.access_token,
+        "Kickable",
+        er_proto::capability::Platform::Macos,
+    )
+    .await;
+
+    let mut ws = connect(addr, &device.device_token).await;
+    send_signal(&mut ws, &hello(device.device.id, &device.device_token)).await;
+    loop {
+        if matches!(
+            next_signal(&mut ws).await,
+            SignalServerToClient::Welcome { .. }
+        ) {
+            break;
+        }
+    }
+
+    let (status, _) = support::call(
+        &api,
+        support::request(
+            "POST",
+            &format!("/api/v1/devices/{}/revoke", device.device.id),
+            Some(&pair.access_token),
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    // 撤销联动：socket 收到 Kicked，而不是等心跳超时。
+    let mut kicked = false;
+    for _ in 0..10 {
+        if let SignalServerToClient::Kicked { reason } = next_signal(&mut ws).await {
+            assert!(reason.contains("revoked"), "reason: {reason}");
+            kicked = true;
+            break;
+        }
+    }
+    assert!(kicked, "the revoked device must be kicked immediately");
+
+    // 同时标记了「待移出网络」，供 P5 消费。
+    let pending = state
+        .redis
+        .smembers(&er_server::redis_keys::network_pending_removal())
+        .await
+        .expect("pending set");
+    assert!(
+        pending.contains(&device.device.id.to_string()),
+        "pending: {pending:?}"
+    );
+}

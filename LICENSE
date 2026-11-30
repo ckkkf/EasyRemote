@@ -1,0 +1,32 @@
+EasyRemote — 许可证说明
+========================
+
+本仓库根目录的**许可证声明**如下。完整的许可证全文与第三方清单是
+**发布包的一部分**（见 docs/legal/distribution.md §2），由打包流水线嵌入，
+不在本文件里重复粘贴。
+
+## 我们自己的代码
+
+crates/ 与 apps/ 下的原创代码（除下面列出的第三方组件）：
+
+    SPDX-License-Identifier: Apache-2.0
+
+## 客户端二进制的实际许可
+
+客户端二进制**静态链接**了 moonlight-common-c（GPLv3），因此
+**包含 er-stream 的客户端产物必须整体按 GPLv3 分发并提供对应源码**。
+
+这是硬约束，不是选项——详见 docs/legal/distribution.md §0 与 §2。
+
+| 产物 | 许可证 |
+|---|---|
+| 服务端（er-server 及其依赖） | Apache-2.0（可闭源分发） |
+| 客户端（含 er-stream） | GPLv3（必须提供源码） |
+
+## 第三方组件
+
+版本与许可证清单见 third_party/VERSIONS.md；
+每个组件各自的许可证全文在发布包中随附。
+
+TODO(G21)：打包流水线需把 GPLv3、Apache-2.0 全文与第三方清单一起放进安装包旁，
+并在 CI 里校验（scripts/check-distribution.sh 已检查这些文件存在）。

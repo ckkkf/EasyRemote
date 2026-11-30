@@ -1,6 +1,7 @@
 # ADR-0002：自建会话数据面（Noise + 可靠 UDP + 媒体分片）
 
-* 状态：已接受
+* 状态：**已作废（2026-11-29）** —— 数据面改由 EasyTier + GameStream 承担，见 [ADR-0009](0009-fork-upstream-stack.md)；
+  本文仅作 legacy 实现说明保留
 * 日期：2026-11-28
 
 ## 背景

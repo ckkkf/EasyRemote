@@ -62,8 +62,7 @@ fn default_data_dir() -> PathBuf {
     #[cfg(target_os = "macos")]
     {
         if let Some(home) = std::env::var_os("HOME") {
-            return PathBuf::from(home)
-                .join("Library/Application Support/EasyRemote");
+            return PathBuf::from(home).join("Library/Application Support/EasyRemote");
         }
     }
     #[cfg(target_os = "windows")]
@@ -131,7 +130,13 @@ pub struct CaptureConfig {
 
 impl Default for CaptureConfig {
     fn default() -> Self {
-        Self { backend: "auto".to_string(), fps: 60, display: -1, cursor: true, scale: 1.0 }
+        Self {
+            backend: "auto".to_string(),
+            fps: 60,
+            display: -1,
+            cursor: true,
+            scale: 1.0,
+        }
     }
 }
 
@@ -307,7 +312,11 @@ pub struct LogConfig {
 
 impl Default for LogConfig {
     fn default() -> Self {
-        Self { level: "info".to_string(), json: false, redact: vec![] }
+        Self {
+            level: "info".to_string(),
+            json: false,
+            redact: vec![],
+        }
     }
 }
 
@@ -448,7 +457,10 @@ impl ClientConfig {
                 "stream.bitrate_kbps must be at least 100",
             ));
         }
-        if !matches!(self.files.conflict_policy.as_str(), "rename" | "overwrite" | "skip" | "ask") {
+        if !matches!(
+            self.files.conflict_policy.as_str(),
+            "rename" | "overwrite" | "skip" | "ask"
+        ) {
             return Err(EasyRemoteError::new(
                 ErrorCode::ConfigInvalid,
                 "files.conflict_policy must be rename|overwrite|skip|ask",
@@ -466,7 +478,10 @@ impl ClientConfig {
                 "clipboard.image_enabled requires text_enabled",
             ));
         }
-        if !matches!(self.network.address_family.as_str(), "auto" | "ipv4" | "ipv6") {
+        if !matches!(
+            self.network.address_family.as_str(),
+            "auto" | "ipv4" | "ipv6"
+        ) {
             return Err(EasyRemoteError::new(
                 ErrorCode::ConfigInvalid,
                 "network.address_family must be auto|ipv4|ipv6",
@@ -527,8 +542,10 @@ mod tests {
         cfg.files.conflict_policy = "destroy".into();
         assert!(cfg.validate().is_err());
 
-        let mut cfg = ClientConfig::default();
-        cfg.server_url = "ftp://example.com".into();
+        let cfg = ClientConfig {
+            server_url: "ftp://example.com".into(),
+            ..ClientConfig::default()
+        };
         assert!(cfg.validate().is_err());
     }
 
@@ -546,6 +563,9 @@ mod tests {
         std::fs::write(&path, r#"{"stream": {"fps": 45}}"#).unwrap();
         let cfg = ClientConfig::load(&path).unwrap();
         assert_eq!(cfg.stream.fps, 45);
-        assert_eq!(cfg.stream.bitrate_kbps, StreamConfig::default().bitrate_kbps);
+        assert_eq!(
+            cfg.stream.bitrate_kbps,
+            StreamConfig::default().bitrate_kbps
+        );
     }
 }

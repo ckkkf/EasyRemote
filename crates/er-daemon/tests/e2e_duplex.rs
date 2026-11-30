@@ -18,7 +18,7 @@
 use er_agent::control::{ControlClient, SignalClient};
 use er_agent::session::{establish_controller, establish_host, Role, SessionConfig};
 use er_clipboard::{ClipboardSync, MemoryBackend, SyncConfig};
-use er_core::ids::{SessionId, Id128};
+use er_core::ids::{Id128, SessionId};
 use er_crypto::identity::{encode_public_key, DeviceIdentity};
 use er_daemon::duplex::{
     single_display_layout, CaptureSourceKind, ControllerRuntime, ControllerRuntimeConfig,
@@ -35,8 +35,8 @@ use er_proto::api::{
 };
 use er_proto::capability::{Capabilities, Platform, SessionPermissions};
 use er_proto::control::SignalServerToClient;
-use er_proto::peer::PeerMessage;
 use er_proto::input::{InputEvent, KeyCode};
+use er_proto::peer::PeerMessage;
 use er_server::relay::RelayService;
 use er_server::{app, AppState, ServerConfig};
 use std::net::SocketAddr;
@@ -80,9 +80,10 @@ async fn start_server() -> TestServer {
 async fn start_server_with_relay(relay_enabled: bool) -> TestServer {
     let config = ServerConfig {
         bind: "127.0.0.1:0".into(),
-        db_path: ":memory:".into(),
         jwt_secret: "er-daemon-duplex-jwt-secret-0123456789".into(),
         ticket_secret: "er-daemon-duplex-ticket-secret-0123456789".into(),
+        redis_url: std::env::var("ER_TEST_REDIS_URL")
+            .unwrap_or_else(|_| "redis://127.0.0.1:56379".to_string()),
         relay_bind: "127.0.0.1:0".into(),
         relay_enabled,
         session_ttl: 600,
@@ -91,6 +92,10 @@ async fn start_server_with_relay(relay_enabled: bool) -> TestServer {
         refresh_token_ttl: 3_600,
         pairing_ttl: 300,
         require_approval: true,
+        captcha_required: false,
+        captcha_rate_limit: 10_000,
+        login_rate_limit: 10_000,
+        login_rate_window_secs: 60,
         relay_allocation_ttl: 60,
         relay_max_kbps: 8_000,
         heartbeat_ms: HEARTBEAT_MS,
@@ -98,7 +103,8 @@ async fn start_server_with_relay(relay_enabled: bool) -> TestServer {
         log_json: false,
         ..ServerConfig::default()
     };
-    let state = AppState::new(config).await.expect("server state");
+    let db = er_server::db::Db::for_test().await.expect("test database");
+    let state = AppState::with_db(config, db).await.expect("server state");
     let relay = state.relay.clone();
     let cleanup = if let Some(relay) = &relay {
         tokio::spawn(Arc::clone(relay).run());
@@ -106,7 +112,9 @@ async fn start_server_with_relay(relay_enabled: bool) -> TestServer {
     } else {
         None
     };
-    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind listener");
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind listener");
     let addr = listener.local_addr().expect("listener address");
     let router = app(state);
     let task = tokio::spawn(async move {
@@ -140,13 +148,14 @@ impl EventPoster for RecordingPoster {
 }
 
 /// Read signalling messages until the host is asked to approve a session.
-async fn wait_for_incoming_session(
-    client: &mut SignalClient,
-) -> er_proto::api::SessionDto {
+async fn wait_for_incoming_session(client: &mut SignalClient) -> er_proto::api::SessionDto {
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
-        assert!(!remaining.is_zero(), "timed out waiting for IncomingSession");
+        assert!(
+            !remaining.is_zero(),
+            "timed out waiting for IncomingSession"
+        );
         match tokio::time::timeout(remaining, client.recv()).await {
             Ok(Some(SignalServerToClient::IncomingSession { session })) => return session,
             Ok(Some(_)) => continue,
@@ -215,7 +224,10 @@ async fn real_server_drives_a_duplex_session() {
 
     // --- accounts and devices through the real REST API ---------------------
     let mut owner = ControlClient::new(&server.http).expect("control client");
-    let pair: TokenPair = owner.register(&email, PASSWORD, "Duplex Owner").await.expect("register");
+    let pair: TokenPair = owner
+        .register(&email, PASSWORD, "Duplex Owner")
+        .await
+        .expect("register");
 
     let host_identity = DeviceIdentity::generate();
     let controller_identity = DeviceIdentity::generate();
@@ -243,13 +255,10 @@ async fn real_server_drives_a_duplex_session() {
         .expect("register controller");
 
     // --- signalling socket for the host ------------------------------------
-    let mut host_signal = SignalClient::connect(
-        &server.ws,
-        host_device.device.id,
-        &host_device.device_token,
-    )
-    .await
-    .expect("host signalling");
+    let mut host_signal =
+        SignalClient::connect(&server.ws, host_device.device.id, &host_device.device_token)
+            .await
+            .expect("host signalling");
 
     // --- controller creates the session ------------------------------------
     let mut controller = ControlClient::new(&server.http).expect("controller");
@@ -278,11 +287,18 @@ async fn real_server_drives_a_duplex_session() {
         .await
         .expect("approve session");
     assert_eq!(approved.state, SessionState::Approved);
-    let ticket = approved.ticket.clone().expect("approved session has a ticket");
+    let ticket = approved
+        .ticket
+        .clone()
+        .expect("approved session has a ticket");
 
     // --- candidate exchange through the control plane ----------------------
     let host_socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.expect("host udp"));
-    let controller_socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.expect("controller udp"));
+    let controller_socket = Arc::new(
+        UdpSocket::bind("127.0.0.1:0")
+            .await
+            .expect("controller udp"),
+    );
     let host_addr = host_socket.local_addr().expect("host addr");
     let controller_addr = controller_socket.local_addr().expect("controller addr");
 
@@ -382,12 +398,18 @@ async fn real_server_drives_a_duplex_session() {
     host_config.permissions = full_permissions();
     host_config.clipboard_poll = Duration::from_millis(20);
 
-    let mut sync_config = SyncConfig::default();
-    sync_config.poll_interval = Duration::from_millis(20);
+    let sync_config = SyncConfig {
+        poll_interval: Duration::from_millis(20),
+        ..SyncConfig::default()
+    };
     let host_clipboard = Arc::new(
-        ClipboardSync::new(MemoryBackend::new(), host_device.device.id, sync_config.clone())
-            .expect("host clipboard")
-            .with_permission(true),
+        ClipboardSync::new(
+            MemoryBackend::new(),
+            host_device.device.id,
+            sync_config.clone(),
+        )
+        .expect("host clipboard")
+        .with_permission(true),
     );
     host_clipboard
         .write_local("from-host-clipboard")
@@ -404,19 +426,18 @@ async fn real_server_drives_a_duplex_session() {
     );
 
     let (host_shutdown_tx, host_shutdown_rx) = oneshot::channel();
-    let host_runtime = HostRuntime::new(
-        session_id,
-        host_config,
-        Some(host_clipboard),
-        Some(input),
-    );
+    let host_runtime = HostRuntime::new(session_id, host_config, Some(host_clipboard), Some(input));
     let host_task = tokio::spawn(host_runtime.run(host_session, host_shutdown_rx));
 
     // --- controller runtime -------------------------------------------------
     let controller_clipboard = Arc::new(
-        ClipboardSync::new(MemoryBackend::new(), controller_device.device.id, sync_config)
-            .expect("controller clipboard")
-            .with_permission(true),
+        ClipboardSync::new(
+            MemoryBackend::new(),
+            controller_device.device.id,
+            sync_config,
+        )
+        .expect("controller clipboard")
+        .with_permission(true),
     );
     let controller_runtime = ControllerRuntime {
         session_id,
@@ -435,8 +456,9 @@ async fn real_server_drives_a_duplex_session() {
         .expect("controller runtime");
 
     // Video: at least ten real decoded pictures.
+    // 60s：整套测试并发跑时 ffmpeg 编解码会排队，30s 会偶发超时（P1 记录的真实抖动）。
     let stats = controller_session
-        .wait_for_decoded_frames(10, Duration::from_secs(30))
+        .wait_for_decoded_frames(10, Duration::from_secs(60))
         .await
         .expect("decode");
     assert!(
@@ -524,7 +546,11 @@ async fn real_server_drives_a_duplex_session() {
         .expect("hash source");
     assert_eq!(expected_bytes, payload.len() as u64);
     let outcome = controller_session
-        .send_file(&source, er_files::SenderConfig::default(), Duration::from_secs(60))
+        .send_file(
+            &source,
+            er_files::SenderConfig::default(),
+            Duration::from_secs(60),
+        )
         .await
         .expect("file transfer");
     assert_eq!(outcome.sha256, expected_sha, "sender digest mismatch");
@@ -534,7 +560,10 @@ async fn real_server_drives_a_duplex_session() {
         .finish(Duration::from_secs(10))
         .await
         .expect("controller report");
-    assert!(controller_report.hello_acked, "controller never saw the HelloAck");
+    assert!(
+        controller_report.hello_acked,
+        "controller never saw the HelloAck"
+    );
     assert!(
         controller_report.stats.frames_decoded >= 10,
         "controller decoded only {} frames",
@@ -567,7 +596,10 @@ async fn real_server_drives_a_duplex_session() {
         host_report.input_injected
     );
     assert!(
-        matches!(recorded.lock().unwrap().first(), Some(PlatformEvent::Key { pressed: true, .. })),
+        matches!(
+            recorded.lock().unwrap().first(),
+            Some(PlatformEvent::Key { pressed: true, .. })
+        ),
         "the first injected event was not a key press: {:?}",
         recorded.lock().unwrap()
     );
@@ -610,7 +642,11 @@ async fn real_server_drives_a_duplex_session() {
     // The session must have closed through the peer End message, not a timeout.
     assert_eq!(controller_report.closed, None);
     assert!(
-        host_report.closed.as_deref().map(|reason| reason.contains("controller-finished")).unwrap_or(false),
+        host_report
+            .closed
+            .as_deref()
+            .map(|reason| reason.contains("controller-finished"))
+            .unwrap_or(false),
         "host closed for an unexpected reason: {:?}",
         host_report.closed
     );
@@ -646,7 +682,10 @@ async fn host_bounds_the_session_when_the_controller_goes_silent() {
     let email = format!("idle-{}@example.com", Id128::generate().encode());
 
     let mut owner = ControlClient::new(&server.http).expect("control client");
-    let pair: TokenPair = owner.register(&email, PASSWORD, "Idle Owner").await.expect("register");
+    let pair: TokenPair = owner
+        .register(&email, PASSWORD, "Idle Owner")
+        .await
+        .expect("register");
 
     let host_identity = DeviceIdentity::generate();
     let controller_identity = DeviceIdentity::generate();
@@ -673,13 +712,10 @@ async fn host_bounds_the_session_when_the_controller_goes_silent() {
         .await
         .expect("register controller");
 
-    let mut host_signal = SignalClient::connect(
-        &server.ws,
-        host_device.device.id,
-        &host_device.device_token,
-    )
-    .await
-    .expect("host signalling");
+    let mut host_signal =
+        SignalClient::connect(&server.ws, host_device.device.id, &host_device.device_token)
+            .await
+            .expect("host signalling");
 
     let mut controller = ControlClient::new(&server.http).expect("controller");
     controller.set_access_token(pair.access_token.clone());
@@ -703,10 +739,17 @@ async fn host_bounds_the_session_when_the_controller_goes_silent() {
         .approve_session(session_id, None)
         .await
         .expect("approve session");
-    let ticket = approved.ticket.clone().expect("approved session has a ticket");
+    let ticket = approved
+        .ticket
+        .clone()
+        .expect("approved session has a ticket");
 
     let host_socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.expect("host udp"));
-    let controller_socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.expect("controller udp"));
+    let controller_socket = Arc::new(
+        UdpSocket::bind("127.0.0.1:0")
+            .await
+            .expect("controller udp"),
+    );
     let host_addr = host_socket.local_addr().expect("host addr");
     let controller_addr = controller_socket.local_addr().expect("controller addr");
     host_device_client
@@ -793,12 +836,8 @@ async fn host_bounds_the_session_when_the_controller_goes_silent() {
     host_config.idle_timeout = Some(Duration::from_millis(600));
 
     let (host_shutdown_tx, host_shutdown_rx) = oneshot::channel();
-    let host_runtime = HostRuntime::<MemoryBackend, RecordingPoster>::new(
-        session_id,
-        host_config,
-        None,
-        None,
-    );
+    let host_runtime =
+        HostRuntime::<MemoryBackend, RecordingPoster>::new(session_id, host_config, None, None);
     let started = Instant::now();
     let task = tokio::spawn(host_runtime.run(host_session, host_shutdown_rx));
 
@@ -849,7 +888,10 @@ async fn forced_relay_carries_video_and_control() {
     let email = format!("relay-{}@example.com", Id128::generate().encode());
 
     let mut owner = ControlClient::new(&server.http).expect("control client");
-    let pair: TokenPair = owner.register(&email, PASSWORD, "Relay Owner").await.expect("register");
+    let pair: TokenPair = owner
+        .register(&email, PASSWORD, "Relay Owner")
+        .await
+        .expect("register");
 
     let host_identity = DeviceIdentity::generate();
     let controller_identity = DeviceIdentity::generate();
@@ -876,13 +918,10 @@ async fn forced_relay_carries_video_and_control() {
         .await
         .expect("register controller");
 
-    let mut host_signal = SignalClient::connect(
-        &server.ws,
-        host_device.device.id,
-        &host_device.device_token,
-    )
-    .await
-    .expect("host signalling");
+    let mut host_signal =
+        SignalClient::connect(&server.ws, host_device.device.id, &host_device.device_token)
+            .await
+            .expect("host signalling");
 
     let mut controller = ControlClient::new(&server.http).expect("controller");
     controller.set_access_token(pair.access_token.clone());
@@ -906,7 +945,10 @@ async fn forced_relay_carries_video_and_control() {
         .approve_session(session_id, None)
         .await
         .expect("approve session");
-    let ticket = approved.ticket.clone().expect("approved session has a ticket");
+    let ticket = approved
+        .ticket
+        .clone()
+        .expect("approved session has a ticket");
 
     // Deliberately no candidate submission: a direct path must not exist.
     let listed = controller
@@ -928,7 +970,11 @@ async fn forced_relay_carries_video_and_control() {
     assert_ne!(relay_tag, 0, "relay tag must be a real allocation");
 
     let host_socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.expect("host udp"));
-    let controller_socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.expect("controller udp"));
+    let controller_socket = Arc::new(
+        UdpSocket::bind("127.0.0.1:0")
+            .await
+            .expect("controller udp"),
+    );
     let host_addr = host_socket.local_addr().expect("host addr");
     let controller_addr = controller_socket.local_addr().expect("controller addr");
 
@@ -1006,12 +1052,8 @@ async fn forced_relay_carries_video_and_control() {
     host_config.permissions = full_permissions();
 
     let (host_shutdown_tx, host_shutdown_rx) = oneshot::channel();
-    let host_runtime = HostRuntime::<MemoryBackend, RecordingPoster>::new(
-        session_id,
-        host_config,
-        None,
-        None,
-    );
+    let host_runtime =
+        HostRuntime::<MemoryBackend, RecordingPoster>::new(session_id, host_config, None, None);
     let host_task = tokio::spawn(host_runtime.run(host_peer, host_shutdown_rx));
 
     let controller_runtime = ControllerRuntime::<MemoryBackend> {
@@ -1068,7 +1110,10 @@ async fn forced_relay_carries_video_and_control() {
         .expect("host report");
     let _ = host_shutdown_tx.send(());
 
-    assert!(controller_report.hello_acked, "controller never saw the HelloAck");
+    assert!(
+        controller_report.hello_acked,
+        "controller never saw the HelloAck"
+    );
     assert!(
         host_report.input_events >= 1,
         "the relayed key press never reached the host: {:?}",
@@ -1097,4 +1142,3 @@ async fn forced_relay_carries_video_and_control() {
 
     std::fs::remove_dir_all(&receive_dir).ok();
 }
-

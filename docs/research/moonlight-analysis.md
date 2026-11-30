@@ -1,5 +1,10 @@
 # Moonlight 客户端深度分析（EasyRemote 技术调研）
 
+> 📌 **调研快照（2026-11-28）**：针对上游源码与竞品的分析，供二开参考，**不是需求依据**。
+> 需求见 [requirements.md](../product/requirements.md)；上游使用方式见
+> [ADR-0009](../architecture/decisions/0009-fork-upstream-stack.md)；源码版本以 `third_party/VERSIONS.md` 为准。
+> 文中"V1.0 承诺 / EasyRemote V1.0"均指旧基线，已作废。
+
 > 对象：
 > - `moonlight-stream/moonlight-qt`（C++/Qt/SDL，客户端应用）
 > - `moonlight-stream/moonlight-common-c`（C，协议/解码调度/输入引擎，被 qt 以子模块引入）
@@ -23,7 +28,7 @@
 4. **没有“服务端码率自适应”**：客户端只在 ANNOUNCE 里声明码率；运行期不回传“请降码率”。`BandwidthTracker` 只做统计展示。真正的弱网策略是 FEC + RFI + 丢帧 + 用户手动降码率。
 5. **帧节奏由 `Pacer` 控制**：以 `AVFrame` 的 `presentationTimeUs` 为时间基准，配合 vsync 源（DXGI waitable object / Wayland presentation feedback / 通用定时器）决定“何时 renderFrame”。这是低延迟与不撕裂的关键。
 6. **音频是自由运行的**：Opus 解码后直接塞 SDL 音频设备，队列 >30ms 就丢帧（`sdlaud.cpp:103`），没有与视频共享时钟。**A/V 同步靠“都很低延迟”而不是算法**（详见 §8.3）。
-8. **Sunshine↔Moonlight 协议兼容性核对表见 §10**（通道、编码、控制消息、认证）。
+7. **Sunshine↔Moonlight 协议兼容性核对表见 §10**（通道、编码、控制消息、认证）。
 
 ---
 
@@ -979,3 +984,9 @@ rm -rf /tmp/research/moonlight-qt /tmp/research/moonlight-common-c
 ## 14. 一句话总结
 
 ---
+
+## 落地位置
+
+- 阶段 → 错误码映射：[docs/reports/p7-connect-errors.md](../reports/p7-connect-errors.md)（实现在 `er-stream::connect_error_code`）；
+- 帧契约：[`er-stream::frame`](../../crates/er-stream/src/frame.rs)；
+- H.264 解析与 AVCC 转换：[`er-stream::h264`](../../crates/er-stream/src/h264.rs)。

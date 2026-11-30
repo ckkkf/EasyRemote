@@ -105,7 +105,7 @@ mod tests {
             ErrorCode::FileAlreadyExists
         );
 
-        let weird = std::io::Error::new(std::io::ErrorKind::Other, "odd");
+        let weird = std::io::Error::other("odd");
         assert_eq!(io_error("stat", weird).code, ErrorCode::InternalStorage);
     }
 

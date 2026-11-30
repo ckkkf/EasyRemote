@@ -32,12 +32,19 @@ const ENTRIES: Entry[] = [
   ["AUTH_PASSWORD_POLICY", 1006, "密码强度不足：至少 10 位，并同时包含字母与数字"],
   ["AUTH_EMAIL_TAKEN", 1007, "该邮箱已被注册"],
   ["AUTH_FORBIDDEN", 1008, "没有执行该操作的权限"],
+  ["AUTH_USERNAME_TAKEN", 1009, "这个用户名已被占用"],
+  ["AUTH_CAPTCHA_INVALID", 1010, "验证码错误或已过期，请换一张"],
+  ["AUTH_SIGNATURE_INVALID", 1011, "请求签名校验失败，请重新登录"],
+  ["CLIENT_VERSION_TOO_OLD", 1012, "客户端版本过旧，请升级后使用"],
   // 2xxx device
   ["DEVICE_NOT_FOUND", 2001, "设备不存在或已解绑"],
   ["DEVICE_OFFLINE", 2002, "目标设备当前离线"],
   ["DEVICE_REVOKED", 2003, "设备凭证已被吊销，请重新注册"],
   ["DEVICE_KEY_MISMATCH", 2004, "设备公钥不匹配"],
   ["DEVICE_ALREADY_BOUND", 2005, "该设备已绑定到其他账号"],
+  ["UNATTENDED_DISABLED", 2010, "服务端已关闭无人值守模式"],
+  ["DEVICE_QUOTA_EXCEEDED", 2011, "该账号下的设备数已达上限，请先移除不用的设备"],
+  ["DEVICE_PIN_MISSING", 2012, "被控端当前没有连接码（免密模式）"],
   ["PAIRING_CODE_INVALID", 2006, "配对码不正确"],
   ["PAIRING_EXPIRED", 2007, "配对已过期，请重新生成"],
   ["PAIRING_DENIED", 2008, "对方拒绝了配对请求"],
@@ -98,9 +105,10 @@ const ENTRIES: Entry[] = [
   ["INTERNAL_STORAGE", 9002, "存储层错误"],
   ["CONFIG_INVALID", 9003, "配置不合法"],
   ["CONFIG_MISSING", 9004, "缺少配置项"],
-  ["VERSION_UNSUPPORTED", 9005, "版本不受支持"],
   ["NOT_IMPLEMENTED", 9006, "服务端尚未实现该功能"],
   ["CANCELLED", 9007, "操作已取消"],
+  ["REQUEST_INVALID", 9008, "请求参数不合法"],
+  ["ROUTE_NOT_FOUND", 9009, "这个接口不存在（可能是版本不匹配）"],
 ];
 
 export const ERROR_CODES: ErrorCodeEntry[] = ENTRIES.map(([token, number, zh]) => ({
@@ -200,9 +208,28 @@ export class ApiError extends Error {
     this.path = init.path;
   }
 
+  /**
+   * 服务端建议等多久再试（秒），来自 `detail` 里的 `retry_after=<秒>`。
+   *
+   * 服务端从 2026-11-30 起**对所有可重试的码**都会带这个值（以前只有限流带），
+   * 所以这里不能只对 1005 解析。文案只在限流时改写——「设备离线」后面跟一句
+   * 「请 1 秒后再试」很怪，但 UI 仍然可以拿这个数做倒计时。
+   */
+  get retryAfterSeconds(): number | null {
+    const match = /retry_after=(\d+)/.exec(this.detail ?? "");
+    if (!match) return null;
+    const seconds = Number(match[1]);
+    return Number.isFinite(seconds) && seconds > 0 ? seconds : null;
+  }
+
   /** Localised sentence: ER-registry text, falling back to the server message. */
   get userMessage(): string {
     const entry = lookupByToken(this.token) ?? lookupByEr(this.erCode);
+    const wait = this.retryAfterSeconds;
+    // 限流是唯一「把秒数写进句子」的场景：其余码的文案里没有「稍后」。
+    if (entry && wait !== null && entry.number === 1005) {
+      return `操作太频繁，请 ${wait} 秒后再试`;
+    }
     if (entry) return entry.zh;
     if (this.serverMessage) return this.serverMessage;
     if (this.kind === "http") return `请求失败（HTTP ${this.status ?? 0}）`;

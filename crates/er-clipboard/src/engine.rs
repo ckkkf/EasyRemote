@@ -141,7 +141,6 @@ struct ExpectedChange {
     /// that appends a newline (pbcopy, PowerShell) still matches.
     text: String,
     origin: DeviceId,
-    registered_ms: u64,
     expires_ms: u64,
 }
 
@@ -444,7 +443,6 @@ impl<B: ClipboardBackend> ClipboardSync<B> {
                         digest,
                         text: text.clone(),
                         origin: change.origin,
-                        registered_ms: now_ms,
                         expires_ms: change.expires_ms,
                     });
                 }
@@ -524,7 +522,6 @@ impl<B: ClipboardBackend> ClipboardSync<B> {
                 digest,
                 text: text.clone(),
                 origin: update.origin,
-                registered_ms: now_ms,
                 expires_ms: now_ms.saturating_add(window_ms),
             });
             state.stats.expected_registered += 1;
@@ -626,9 +623,11 @@ mod tests {
         if let Some(text) = seed {
             backend.seed(text);
         }
-        let mut config = SyncConfig::default();
-        config.poll_interval = Duration::from_millis(10);
-        config.max_backoff = Duration::from_millis(500);
+        let config = SyncConfig {
+            poll_interval: Duration::from_millis(10),
+            max_backoff: Duration::from_millis(500),
+            ..SyncConfig::default()
+        };
         ClipboardSync::new(backend, DeviceId::generate(), config).expect("sync")
     }
 
@@ -785,10 +784,12 @@ mod tests {
     async fn oversize_content_is_rejected_in_both_directions() {
         let backend = MemoryBackend::new();
         backend.seed(&"x".repeat(128));
-        let mut config = SyncConfig::default();
-        config.poll_interval = Duration::from_millis(10);
-        config.max_text_bytes = 16;
-        config.max_backoff = Duration::from_millis(200);
+        let config = SyncConfig {
+            poll_interval: Duration::from_millis(10),
+            max_text_bytes: 16,
+            max_backoff: Duration::from_millis(200),
+            ..SyncConfig::default()
+        };
         let sync = ClipboardSync::new(backend, DeviceId::generate(), config).expect("sync");
 
         let err = sync.poll_once().await.expect_err("too large");
@@ -1038,8 +1039,10 @@ mod tests {
         let backend = Arc::new(HookedBackend::new());
         backend.hook(entered_tx, proceed_rx);
 
-        let mut config = SyncConfig::default();
-        config.poll_interval = Duration::from_millis(10);
+        let config = SyncConfig {
+            poll_interval: Duration::from_millis(10),
+            ..SyncConfig::default()
+        };
         let sync = Arc::new(
             ClipboardSync::new(
                 HookedBackendProbe(Arc::clone(&backend)),

@@ -75,7 +75,11 @@ impl PeerHandshake {
             builder.build_responder()
         }
         .map_err(|e| CryptoError::Handshake(e.to_string()))?;
-        Ok(Self { state: Some(state), expected_remote: remote_static, initiator })
+        Ok(Self {
+            state: Some(state),
+            expected_remote: remote_static,
+            initiator,
+        })
     }
 
     /// Controller side.
@@ -161,19 +165,15 @@ impl PeerHandshake {
         let handshake_hash: [u8; 32] = hash
             .try_into()
             .map_err(|_| CryptoError::Handshake("handshake hash has wrong length".into()))?;
-        Ok(Established { handshake_hash, remote_static })
+        Ok(Established {
+            handshake_hash,
+            remote_static,
+        })
     }
 }
 
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (x, y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
-    }
-    diff == 0
+    er_core::util::constant_time_eq(a, b)
 }
 
 #[cfg(test)]
@@ -213,8 +213,14 @@ mod tests {
     fn full_handshake_agrees() {
         let i_sk = keypair(1);
         let r_sk = keypair(2);
-        let (i, r) = handshake_pair(i_sk, r_sk, b"ticket", Some(public_of(&i_sk)), Some(public_of(&r_sk)))
-            .unwrap();
+        let (i, r) = handshake_pair(
+            i_sk,
+            r_sk,
+            b"ticket",
+            Some(public_of(&i_sk)),
+            Some(public_of(&r_sk)),
+        )
+        .unwrap();
         assert_eq!(i.handshake_hash, r.handshake_hash);
         assert_eq!(i.remote_static, public_of(&r_sk));
         assert_eq!(r.remote_static, public_of(&i_sk));
@@ -250,7 +256,10 @@ mod tests {
         let r_sk = keypair(8);
         let wrong = public_of(&keypair(9));
         let err = handshake_pair(i_sk, r_sk, b"p", None, Some(wrong)).unwrap_err();
-        assert!(matches!(err, CryptoError::Handshake(_) | CryptoError::PeerKeyMismatch));
+        assert!(matches!(
+            err,
+            CryptoError::Handshake(_) | CryptoError::PeerKeyMismatch
+        ));
     }
 
     #[test]

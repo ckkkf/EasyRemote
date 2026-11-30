@@ -5,6 +5,7 @@ import { ProtectedRoute } from "./components/ProtectedRoute";
 import { LoginPage } from "./pages/LoginPage";
 import { DevicesPage } from "./pages/DevicesPage";
 import { DeviceDetailPage } from "./pages/DeviceDetailPage";
+import { AdminPage } from "./pages/AdminPage";
 import { SessionPage } from "./pages/SessionPage";
 import { FilesPage } from "./pages/FilesPage";
 import { HistoryPage } from "./pages/HistoryPage";
@@ -52,6 +53,8 @@ export default function App(): JSX.Element {
   return (
     <Routes>
       <Route path="/login" element={<LoginPage />} />
+      {/* 运营后台独立路由：自己的登录态，不经过用户控制台的 ProtectedRoute。 */}
+      <Route path="/admin" element={<AdminPage />} />
       <Route
         element={
           <ProtectedRoute>

@@ -113,10 +113,16 @@ impl MediaHeader {
 
     pub fn decode(mut buf: Bytes) -> Result<(Self, Bytes)> {
         if buf.len() < MEDIA_HEADER_LEN {
-            return Err(EasyRemoteError::new(ErrorCode::NetPacketAuthFailed, "datagram truncated"));
+            return Err(EasyRemoteError::new(
+                ErrorCode::NetPacketAuthFailed,
+                "datagram truncated",
+            ));
         }
         if buf[0..2] != MEDIA_MAGIC {
-            return Err(EasyRemoteError::new(ErrorCode::NetPacketAuthFailed, "bad datagram magic"));
+            return Err(EasyRemoteError::new(
+                ErrorCode::NetPacketAuthFailed,
+                "bad datagram magic",
+            ));
         }
         if buf[2] != MEDIA_VERSION {
             return Err(EasyRemoteError::new(
@@ -138,14 +144,27 @@ impl MediaHeader {
             ));
         }
         if fragment_count > MAX_FRAGMENTS {
-            return Err(EasyRemoteError::new(ErrorCode::NetMtuExceeded, "too many fragments"));
+            return Err(EasyRemoteError::new(
+                ErrorCode::NetMtuExceeded,
+                "too many fragments",
+            ));
         }
-        Ok((Self { kind, session_tag, seq, frame_id, fragment_index, fragment_count }, buf))
+        Ok((
+            Self {
+                kind,
+                session_tag,
+                seq,
+                frame_id,
+                fragment_index,
+                fragment_count,
+            },
+            buf,
+        ))
     }
 }
 
 /// Receiver feedback carried in periodic Feedback datagrams (JSON, small).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct Feedback {
     /// Highest contiguous sequence number received per kind.
     pub highest_seq: u32,
@@ -165,22 +184,6 @@ pub struct Feedback {
     pub nack: Vec<u32>,
     /// True when the receiver's decoder needs a fresh keyframe.
     pub request_keyframe: bool,
-}
-
-impl Default for Feedback {
-    fn default() -> Self {
-        Self {
-            highest_seq: 0,
-            received_bitmap: 0,
-            loss_permille: 0,
-            jitter_us: 0,
-            rtt_us: 0,
-            queue_delay_ms: 0,
-            target_bitrate_kbps: 0,
-            nack: Vec::new(),
-            request_keyframe: false,
-        }
-    }
 }
 
 /// Reassembles fragments of a single access unit.
@@ -224,14 +227,17 @@ impl FrameAssembler {
         now_ms: u64,
         keyframe: bool,
     ) -> Option<AssembledFrame> {
-        let entry = self.frames.entry(header.frame_id).or_insert_with(|| PartialFrame {
-            expected: header.fragment_count,
-            received: 0,
-            payload: Vec::new(),
-            offsets: vec![None; header.fragment_count as usize],
-            first_seen_ms: now_ms,
-            keyframe,
-        });
+        let entry = self
+            .frames
+            .entry(header.frame_id)
+            .or_insert_with(|| PartialFrame {
+                expected: header.fragment_count,
+                received: 0,
+                payload: Vec::new(),
+                offsets: vec![None; header.fragment_count as usize],
+                first_seen_ms: now_ms,
+                keyframe,
+            });
         if entry.expected != header.fragment_count {
             self.frames.remove(&header.frame_id);
             self.dropped += 1;
@@ -244,7 +250,9 @@ impl FrameAssembler {
             entry.received += 1;
         }
         if entry.received == entry.expected {
-            let frame = self.frames.remove(&header.frame_id).expect("entry exists");
+            // 上面刚按 frame_id 拿到过 entry，这里 remove 必然成功；
+            // 用 ? 处理 None，避免请求路径上出现 expect。
+            let frame = self.frames.remove(&header.frame_id)?;
             let mut out = Vec::with_capacity(frame.payload.len());
             for (start, len) in frame.offsets.iter().flatten() {
                 out.extend_from_slice(&frame.payload[*start..*start + *len]);
@@ -296,7 +304,10 @@ pub fn fragment_frame(
 ) -> Vec<(MediaHeader, Bytes)> {
     assert!(max_payload > 0);
     let count = data.len().div_ceil(max_payload).max(1);
-    assert!(count <= MAX_FRAGMENTS as usize, "access unit exceeds MAX_FRAGMENTS");
+    assert!(
+        count <= MAX_FRAGMENTS as usize,
+        "access unit exceeds MAX_FRAGMENTS"
+    );
     let mut out = Vec::with_capacity(count);
     for (i, chunk) in data.chunks(max_payload).enumerate() {
         let header = MediaHeader {
@@ -352,7 +363,11 @@ mod tests {
 
     #[test]
     fn header_rejects_bad_fragment_count() {
-        let h = MediaHeader { fragment_index: 2, fragment_count: 2, ..header(1, 0, 2) };
+        let h = MediaHeader {
+            fragment_index: 2,
+            fragment_count: 2,
+            ..header(1, 0, 2)
+        };
         let bytes = h.encode_vec().freeze();
         let err = MediaHeader::decode(bytes).unwrap_err();
         assert_eq!(err.code, ErrorCode::NetPacketAuthFailed);
@@ -391,7 +406,7 @@ mod tests {
     #[test]
     fn incomplete_frames_expire() {
         let mut assembler = FrameAssembler::new();
-        let fragments = fragment_frame(9, &vec![1u8; 100], 50, 0, 1, MediaKind::Video);
+        let fragments = fragment_frame(9, &[1u8; 100], 50, 0, 1, MediaKind::Video);
         let (h, p) = &fragments[0];
         assert!(assembler.push(h, p, 10, false).is_none());
         assert_eq!(assembler.expire(10 + REASSEMBLY_TIMEOUT_MS + 1), 1);
@@ -408,7 +423,9 @@ mod tests {
         assert_eq!(fragments.len(), 60);
         let mut assembler = FrameAssembler::new();
         let (first_header, first_payload) = &fragments[0];
-        assert!(assembler.push(first_header, first_payload, 0, true).is_none());
+        assert!(assembler
+            .push(first_header, first_payload, 0, true)
+            .is_none());
 
         // 300 ms: past the flat floor, inside the per-fragment budget.
         assert_eq!(assembler.expire(300), 0);
@@ -431,7 +448,10 @@ mod tests {
         let (header, payload) = &fragments[0];
         assembler.push(header, payload, 0, true);
         let budget = reassembly_budget_ms(fragments.len() as u16);
-        assert_eq!(budget, (fragments.len() as u64) * REASSEMBLY_PER_FRAGMENT_MS);
+        assert_eq!(
+            budget,
+            (fragments.len() as u64) * REASSEMBLY_PER_FRAGMENT_MS
+        );
         assert_eq!(assembler.expire(budget + 1), 1);
     }
 

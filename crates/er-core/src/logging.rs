@@ -20,7 +20,11 @@ pub fn init(level: &str, json: bool) -> Result<()> {
             .unwrap_or_else(|_| EnvFilter::new("info"));
         let builder = tracing_subscriber::fmt().with_env_filter(filter);
         let result = if json {
-            builder.json().with_current_span(false).with_span_list(false).try_init()
+            builder
+                .json()
+                .with_current_span(false)
+                .with_span_list(false)
+                .try_init()
         } else {
             builder.try_init()
         };
@@ -29,8 +33,11 @@ pub fn init(level: &str, json: bool) -> Result<()> {
         }
     });
     match failed {
-        Some(detail) => Err(EasyRemoteError::new(ErrorCode::InternalError, "logging already initialised")
-            .with_detail(detail)),
+        Some(detail) => Err(EasyRemoteError::new(
+            ErrorCode::InternalError,
+            "logging already initialised",
+        )
+        .with_detail(detail)),
         None => Ok(()),
     }
 }

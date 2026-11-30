@@ -63,7 +63,9 @@ fn deterministic_bytes(len: usize, seed: u64) -> Vec<u8> {
     let mut out = Vec::with_capacity(len);
     let mut state = seed;
     for _ in 0..len {
-        state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
         out.push((state >> 33) as u8);
     }
     out
@@ -143,7 +145,11 @@ pub async fn run(size_kb: usize) -> Result<SelftestReport> {
     let started = Instant::now();
     controller
         .send_json(&PeerMessage::Input {
-            event: InputEvent::Key { code: KeyCode::new(0x04), pressed: true, modifiers: 0 },
+            event: InputEvent::Key {
+                code: KeyCode::new(0x04),
+                pressed: true,
+                modifiers: 0,
+            },
         })
         .await?;
     let frame = next_control(&mut host).await?;
@@ -236,8 +242,13 @@ pub async fn run(size_kb: usize) -> Result<SelftestReport> {
         loop {
             tokio::select! {
                 event = host_events.recv() => match event {
-                    Some(SessionEvent::ControlFrame(frame)) if frame.kind == FrameKind::File => {
-                        if to_receiver_tx.send(frame).await.is_err() { break; }
+                    Some(SessionEvent::ControlFrame(frame)) => {
+                        if frame.kind != FrameKind::File {
+                            continue;
+                        }
+                        if to_receiver_tx.send(frame).await.is_err() {
+                            break;
+                        }
                     }
                     Some(SessionEvent::Closed(_)) | None => break,
                     _ => {}
@@ -254,8 +265,13 @@ pub async fn run(size_kb: usize) -> Result<SelftestReport> {
         loop {
             tokio::select! {
                 event = controller_events.recv() => match event {
-                    Some(SessionEvent::ControlFrame(frame)) if frame.kind == FrameKind::File => {
-                        if to_sender_tx.send(frame).await.is_err() { break; }
+                    Some(SessionEvent::ControlFrame(frame)) => {
+                        if frame.kind != FrameKind::File {
+                            continue;
+                        }
+                        if to_sender_tx.send(frame).await.is_err() {
+                            break;
+                        }
                     }
                     Some(SessionEvent::Closed(_)) | None => break,
                     _ => {}
@@ -271,7 +287,13 @@ pub async fn run(size_kb: usize) -> Result<SelftestReport> {
     let receiver = FileReceiver::new(ReceiverConfig::new(&receive_root)).await?;
     let (receiver_events_tx, mut receiver_events_rx) = mpsc::channel::<TransferEvent>(64);
     let receiver_task = tokio::spawn(async move {
-        run_receiver(receiver, to_receiver_rx, from_receiver_tx, receiver_events_tx).await
+        run_receiver(
+            receiver,
+            to_receiver_rx,
+            from_receiver_tx,
+            receiver_events_tx,
+        )
+        .await
     });
     let sender = FileSender::open(&source, SenderConfig::default()).await?;
     let (sender_events_tx, mut sender_events_rx) = mpsc::channel::<TransferEvent>(64);
@@ -280,16 +302,12 @@ pub async fn run(size_kb: usize) -> Result<SelftestReport> {
     });
 
     let file_started = Instant::now();
-    let mut received_path = None;
-    loop {
+    let received_path = loop {
         let event = tokio::time::timeout(Duration::from_secs(60), receiver_events_rx.recv())
             .await
             .map_err(|_| timeout_err("file transfer"))?;
         match event {
-            Some(TransferEvent::Completed { path, .. }) => {
-                received_path = path;
-                break;
-            }
+            Some(TransferEvent::Completed { path, .. }) => break path,
             Some(TransferEvent::Failed { code, message, .. }) => {
                 return Err(EasyRemoteError::new(code, message))
             }
@@ -301,7 +319,7 @@ pub async fn run(size_kb: usize) -> Result<SelftestReport> {
                 ))
             }
         }
-    }
+    };
     report.file_ms = file_started.elapsed().as_millis() as u64;
     let received = received_path.ok_or_else(|| {
         EasyRemoteError::new(ErrorCode::FileNotFound, "self-test file was not published")

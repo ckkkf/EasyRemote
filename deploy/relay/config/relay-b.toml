@@ -1,0 +1,21 @@
+# b 节点（P5-T6）。网络名与密钥由服务端签发，部署时用环境变量替换。
+instance_name = "er-relay-b"
+hostname = "relay-b"
+
+# 服务端签发的网络身份（P5-T1）；不要提交真实值。
+network_name = "${ER_NETWORK_NAME}"
+network_secret = "${ER_NETWORK_SECRET}"
+
+# 中继节点不建 TUN，只转发。
+no_tun = true
+
+listeners = [
+    "tcp://0.0.0.0:11010",
+    "udp://0.0.0.0:11010",
+    "wg://0.0.0.0:11011",
+]
+
+# 对端：另一个地域的 relay（部署时替换为真实地址）。
+peers = [
+    "${ER_PEER_RELAY}",
+]

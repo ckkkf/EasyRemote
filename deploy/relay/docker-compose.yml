@@ -1,0 +1,38 @@
+# EasyTier relay / rendezvous 节点（P5-T6）
+#
+# 两地域各一个节点：relay 负责在对称 NAT 下转发，rendezvous 负责打洞协调。
+# 网络名与密钥不写在这里：由服务端签发（P5-T1），通过环境变量注入。
+#
+#   ER_NETWORK_NAME=er-xxxx ER_NETWORK_SECRET=xxxx docker compose up -d
+version: "3.9"
+
+services:
+  relay-a:
+    image: easytier/easytier:latest
+    restart: unless-stopped
+    network_mode: host
+    environment:
+      RUST_LOG: info
+    command: ["-c", "/etc/easytier/config.toml"]
+    volumes:
+      - ./config/relay-a.toml:/etc/easytier/config.toml:ro
+    healthcheck:
+      test: ["CMD-SHELL", "ss -lun | grep -q 11010 || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+
+  relay-b:
+    image: easytier/easytier:latest
+    restart: unless-stopped
+    network_mode: host
+    environment:
+      RUST_LOG: info
+    command: ["-c", "/etc/easytier/config.toml"]
+    volumes:
+      - ./config/relay-b.toml:/etc/easytier/config.toml:ro
+    healthcheck:
+      test: ["CMD-SHELL", "ss -lun | grep -q 11010 || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3

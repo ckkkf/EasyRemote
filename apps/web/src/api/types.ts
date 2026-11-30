@@ -5,6 +5,13 @@
 /** Unix timestamp in milliseconds (UTC). */
 export type TimestampMs = number;
 
+/** Cursor-paginated list (mirrors er_proto::api::Page). */
+export interface Page<T> {
+  items: T[];
+  next_cursor?: string | null;
+  has_more: boolean;
+}
+
 /** 128-bit identifier rendered as 26 Crockford base32 characters. */
 export type Id = string;
 
@@ -74,15 +81,45 @@ export interface UserDto {
   created_at: TimestampMs;
 }
 
+export interface DevicePinDto {
+  pin: string;
+  expires_in: number;
+}
+
+export interface ConnectParamsDto {
+  host_virtual_ip?: string | null;
+  gamestream_port: number;
+  requires_pin: boolean;
+  expires_at: TimestampMs;
+}
+
+// `ClientBootstrapDto` 与 `BootstrapFeatures` 已经删掉（2026-11-30）：
+// 那是 `/api/v1/client/bootstrap` 的响应类型，**网页端从来不调这个接口**——
+// 它只给客户端应用用。留在这里等于第二份定义，`er-proto/src/api.rs` 改了它不会跟着改。
+// 需要看这个响应的形状，去看 `crates/er-proto/src/api.rs` 的 `ClientBootstrapDto`。
+
+export interface CaptchaDto {
+  captcha_id: string;
+  /** base64 PNG；渲染用 data:image/png;base64,<...>。 */
+  png_base64: string;
+  expires_in: number;
+}
+
 export interface RegisterRequest {
   email: string;
+  username?: string;
   password: string;
   display_name: string;
+  captcha_id?: string;
+  captcha_code?: string;
 }
 
 export interface LoginRequest {
-  email: string;
+  /** 邮箱或用户名。 */
+  identifier: string;
   password: string;
+  captcha_id?: string;
+  captcha_code?: string;
   device_hint?: string | null;
 }
 
@@ -118,6 +155,14 @@ export interface DeviceDto {
   trusted: boolean;
   fingerprint: string;
   capabilities: Capabilities;
+  /** 9 位设备码（账号内唯一）。 */
+  device_code: string;
+  /** 账号网段内的固定虚拟 IP。 */
+  virtual_ip?: string | null;
+  /** 连接策略：approval / password / unattended。 */
+  policy: string;
+  unattended: boolean;
+  can_host: boolean;
 }
 
 export interface DeviceRegisterResponse {
@@ -157,6 +202,13 @@ export interface SessionDto {
   created_at: TimestampMs;
   expires_at: TimestampMs;
   relay?: RelayAllocation | null;
+  /**
+   * 两端激活后上报的连接路径：`p2p`（直连）/ `relay`（中继）。
+   *
+   * 激活前为 null——这跟 `pathHintLabel` 的「候选提示」不是一回事：
+   * 那个是交换候选时猜的，这个是真正连上之后两端确认的。
+   */
+  path_kind?: "p2p" | "relay" | null;
 }
 
 export interface SessionApproveRequest {
@@ -394,7 +446,7 @@ export type SignalServerToClient =
 // ---------------------------------------------------------------------------
 
 /**
- * Change-password payload. TODO(api): crates/er-proto/src/api.rs does not define
+ * Change-password payload. TODO(G34): crates/er-proto/src/api.rs does not define
  * a password-change request yet; the shape below is the console's proposal and
  * is marked "未接入" until the contract grows the corresponding DTO.
  */
@@ -403,7 +455,7 @@ export interface ChangePasswordRequest {
   new_password: string;
 }
 
-/** File transfer handle. TODO(api): no file DTO exists in the control-plane contract. */
+/** File transfer handle. TODO(G4): no file DTO exists in the control-plane contract. */
 export interface FileTransferDto {
   id: Id;
   session_id: Id;
@@ -435,3 +487,11 @@ export const SESSION_MODE_LABEL: Record<SessionMode, string> = {
   view: "仅观看",
   files: "文件传输",
 };
+
+/** 轮换网络密钥后的结果（见 POST /api/v1/networks/rotate）。 */
+export interface NetworkRotateDto {
+  network_name: string;
+  version: number;
+  /** 轮换时间；客户端据此判断自己是不是还拿着旧密钥。 */
+  rotated_at: TimestampMs;
+}

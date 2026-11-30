@@ -65,6 +65,20 @@ describe("format helpers", () => {
     expect(formatRelative(null, now)).toBe(DASH);
   });
 
+  it("超过 30 天改用绝对日期，不写「365 天前」", () => {
+    const now = Date.UTC(2026, 10, 30, 12, 0, 0);
+    const old = now - 365 * 24 * 3_600_000;
+    const label = formatRelative(old, now);
+    expect(label).not.toContain("天前");
+    expect(label).toMatch(/\d{4}/);
+  });
+
+  it("时间在未来时退回绝对时间，不说「-5 分钟前」", () => {
+    const now = Date.UTC(2026, 10, 30, 12, 0, 0);
+    const future = now + 5 * 60_000;
+    expect(formatRelative(future, now)).toBe(formatTimestamp(future));
+  });
+
   it("formats fingerprints and identifiers readably", () => {
     expect(formatFingerprint("a1b2c3d4e5f60718")).toBe("A1B2 C3D4 E5F6 0718");
     expect(formatFingerprint("")).toBe(DASH);

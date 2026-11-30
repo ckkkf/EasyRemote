@@ -601,7 +601,10 @@ mod tests {
         let backend = WindowsClipboardBackend::new();
         let payload = "easyremote-windows-clipboard-测试";
         backend.write_text(payload).expect("write");
-        assert_eq!(backend.read_text().expect("read"), Some(payload.to_string()));
+        assert_eq!(
+            backend.read_text().expect("read"),
+            Some(payload.to_string())
+        );
         backend.write_text("").expect("clear");
         assert_eq!(backend.name(), "windows-powershell");
     }

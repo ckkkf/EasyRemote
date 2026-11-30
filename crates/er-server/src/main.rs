@@ -2,7 +2,7 @@
 
 use er_core::error::{EasyRemoteError, ErrorCode};
 use er_server::config::ServerConfig;
-use er_server::{app, db, service, util, AppState};
+use er_server::{app, db, redis_keys, service, util, AppState};
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
@@ -66,22 +66,36 @@ fn spawn_maintenance(state: AppState) {
         ticker.tick().await;
         loop {
             ticker.tick().await;
+            // 选主（ADR-0011）：锁 TTL 短于扫描周期，保证每个周期只有拿到锁的副本执行，
+            // 且下一周期锁已过期，其他副本有机会接手。
+            let leader = match state
+                .redis
+                .acquire_lock(
+                    redis_keys::LOCK_MAINTENANCE,
+                    redis_keys::TTL_MAINTENANCE_LOCK,
+                )
+                .await
+            {
+                Ok(acquired) => acquired,
+                Err(err) => {
+                    tracing::warn!(error = %err.message, "maintenance lock unavailable");
+                    false
+                }
+            };
+            if !leader {
+                continue;
+            }
             let now = util::now_ms();
             match service::expire_sessions(&state, now).await {
                 Ok(0) => {}
                 Ok(count) => tracing::info!(count, "sessions expired"),
                 Err(err) => tracing::error!(error = %err, "session expiry sweep failed"),
             }
-            let pruned = state
-                .db
-                .call_domain(move |conn| {
-                    db::prune_refresh_tokens(conn, now)?;
-                    db::prune_pairings(conn, now)?;
-                    Ok(())
-                })
-                .await;
-            if let Err(err) = pruned {
-                tracing::warn!(error = %err, "pruning sweep failed");
+            if let Err(err) = db::prune_refresh_tokens(state.db.pool(), now).await {
+                tracing::warn!(error = %err, "pruning refresh tokens failed");
+            }
+            if let Err(err) = db::prune_pairings(state.db.pool(), now).await {
+                tracing::warn!(error = %err, "pruning pairings failed");
             }
         }
     });
@@ -93,6 +107,12 @@ async fn run() -> Result<(), EasyRemoteError> {
     er_core::logging::init(&config.log_level, config.log_json)?;
     let bind = config.bind_addr()?;
     let state = AppState::new(config).await?;
+    if state.relay.is_some() {
+        tracing::warn!(
+            "built-in UDP relay is ENABLED (legacy): the product path is the EasyTier relay; \
+             set relay_enabled=false unless you are running local self-tests"
+        );
+    }
     if let Some(relay) = state.relay.clone() {
         tokio::spawn(Arc::clone(&relay).run());
         let _cleanup = relay.spawn_cleanup();

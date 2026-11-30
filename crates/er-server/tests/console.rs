@@ -9,7 +9,7 @@ mod support;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use er_server::{app, AppState};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use tower::ServiceExt;
 
 fn console_dir() -> PathBuf {
@@ -28,10 +28,11 @@ fn console_dir() -> PathBuf {
     dir
 }
 
-async fn state_with_console(dir: &PathBuf) -> AppState {
+async fn state_with_console(dir: &Path) -> AppState {
     let mut cfg = support::config();
-    cfg.web_dir = Some(dir.clone());
-    AppState::new(cfg).await.expect("state")
+    cfg.web_dir = Some(dir.to_path_buf());
+    let db = er_server::db::Db::for_test().await.expect("test database");
+    AppState::with_db(cfg, db).await.expect("state")
 }
 
 async fn get(state: &AppState, uri: &str) -> (StatusCode, String, String) {
@@ -46,8 +47,14 @@ async fn get(state: &AppState, uri: &str) -> (StatusCode, String, String) {
         .and_then(|v| v.to_str().ok())
         .unwrap_or("")
         .to_string();
-    let bytes = axum::body::to_bytes(response.into_body(), 1 << 20).await.unwrap();
-    (status, content_type, String::from_utf8_lossy(&bytes).to_string())
+    let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+        .await
+        .unwrap();
+    (
+        status,
+        content_type,
+        String::from_utf8_lossy(&bytes).to_string(),
+    )
 }
 
 #[tokio::test]
@@ -122,4 +129,28 @@ async fn explains_itself_when_no_console_is_bundled() {
     assert!(content_type.starts_with("text/plain"));
     assert!(body.contains("web_dir"));
     assert!(body.contains("desktop app"));
+}
+
+#[tokio::test]
+async fn metrics_endpoint_is_plain_text_with_real_gauges() {
+    let dir = console_dir();
+    let state = state_with_console(&dir).await;
+    let (status, content_type, body) = get(&state, "/metrics").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        content_type.starts_with("text/plain"),
+        "content-type: {content_type}"
+    );
+    // 探针与计数器都在，且是真实取值（不是占位）。
+    for expected in [
+        "er_uptime_seconds",
+        "er_ws_connections",
+        "er_db_pool_connections",
+        "er_redis_up",
+        "er_sessions_active",
+        "er_http_requests_total",
+    ] {
+        assert!(body.contains(expected), "missing {expected} in:\n{body}");
+    }
+    std::fs::remove_dir_all(&dir).ok();
 }

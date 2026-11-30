@@ -1,0 +1,91 @@
+# 构建桌面客户端（Windows / macOS）。
+#
+# 为什么放在 CI：macOS 上无法交叉编译 Windows 桌面应用，本机也没有完整 Xcode
+# （只有 Command Line Tools，跑不了 `flutter build macos`）。CI 上两个平台都是原生 runner。
+#
+# 产物：
+#   easyremote-windows  整个 Release 目录（exe + dll + data/）
+#   easyremote-macos    .app 包
+#
+# 服务端地址在构建期注入（`ER_API_BASE`）：客户端把它当 const，运行期不能改。
+# 默认给的是这台开发机的虚拟局域网地址；换环境就改 workflow 里的 `ER_API_BASE` 再跑一次。
+name: build clients
+
+on:
+  workflow_dispatch:
+    inputs:
+      api_base:
+        description: "控制面地址（写进客户端）"
+        required: false
+        default: "http://10.126.126.1:8787"
+  push:
+    branches: [main]
+    paths:
+      - "apps/client/**"
+      - ".github/workflows/build-clients.yml"
+
+env:
+  FLUTTER_VERSION: "3.50.0"
+
+jobs:
+  windows:
+    name: Windows 客户端
+    runs-on: windows-latest
+    defaults:
+      run:
+        working-directory: apps/client
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: stable
+          cache: true
+
+      - name: 依赖
+        run: flutter pub get
+
+      - name: 构建（Release）
+        run: flutter build windows --release --dart-define=ER_API_BASE=${{ inputs.api_base || 'http://10.126.126.1:8787' }}
+
+      - name: 列产物
+        run: Get-ChildItem -Recurse build/windows/x64/runner/Release | Select-Object -First 20 FullName
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: easyremote-windows
+          path: apps/client/build/windows/x64/runner/Release/
+          if-no-files-found: error
+
+  macos:
+    name: macOS 客户端
+    runs-on: macos-latest
+    defaults:
+      run:
+        working-directory: apps/client
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: stable
+          cache: true
+
+      - name: 依赖
+        run: flutter pub get
+
+      - name: 构建（Release，ad-hoc 签名）
+        run: flutter build macos --release --dart-define=ER_API_BASE=${{ inputs.api_base || 'http://10.126.126.1:8787' }}
+
+      - name: 打包成 zip（保留 .app 结构）
+        run: |
+          cd build/macos/Build/Products/Release
+          ditto -c -k --sequesterRsrc --keepParent easyremote_client.app easyremote-macos.zip
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: easyremote-macos
+          path: apps/client/build/macos/Build/Products/Release/easyremote-macos.zip
+          if-no-files-found: error

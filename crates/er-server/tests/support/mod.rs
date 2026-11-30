@@ -14,12 +14,17 @@ use er_server::{app, AppState};
 use serde_json::{json, Value};
 use tower::ServiceExt;
 
+/// 测试用 Redis 地址：优先 ER_TEST_REDIS_URL，默认指向 dev compose。
+pub fn redis_url() -> String {
+    std::env::var("ER_TEST_REDIS_URL").unwrap_or_else(|_| "redis://127.0.0.1:56379".to_string())
+}
+
 pub fn config() -> ServerConfig {
     ServerConfig {
         bind: "127.0.0.1:0".into(),
-        db_path: ":memory:".into(),
         jwt_secret: "integration-jwt-secret-0123456789".into(),
         ticket_secret: "integration-ticket-secret-0123456789".into(),
+        redis_url: redis_url(),
         relay_bind: "127.0.0.1:0".into(),
         relay_enabled: false,
         session_ttl: 600,
@@ -28,6 +33,18 @@ pub fn config() -> ServerConfig {
         refresh_token_ttl: 3_600,
         pairing_ttl: 300,
         require_approval: true,
+        // 集成测试默认关验证码与放开限流；专门的安全用例会单独打开。
+        // 运行期开关是全局 Redis 键：每个测试用独立名字，避免并行用例互相覆盖。
+        unattended_switch: format!(
+            "unattended_allowed_{}",
+            er_core::ids::Id128::generate()
+                .encode()
+                .to_ascii_lowercase()
+        ),
+        captcha_required: false,
+        captcha_rate_limit: 10_000,
+        login_rate_limit: 10_000,
+        login_rate_window_secs: 60,
         relay_allocation_ttl: 60,
         relay_max_kbps: 8_000,
         heartbeat_ms: 15_000,
@@ -38,13 +55,16 @@ pub fn config() -> ServerConfig {
 }
 
 pub async fn state() -> AppState {
-    AppState::new(config()).await.expect("state")
+    // 每个测试一个独立 schema，测试之间不共享表（见 Db::for_test）。
+    let db = er_server::db::Db::for_test().await.expect("test database");
+    AppState::with_db(config(), db).await.expect("state")
 }
 
 pub async fn state_with_relay() -> AppState {
     let mut cfg = config();
     cfg.relay_enabled = true;
-    AppState::new(cfg).await.expect("state")
+    let db = er_server::db::Db::for_test().await.expect("test database");
+    AppState::with_db(cfg, db).await.expect("state")
 }
 
 pub fn router(state: &AppState) -> Router {
@@ -81,6 +101,15 @@ pub async fn call(router: &Router, request: Request<Body>) -> (StatusCode, Value
 
 pub fn assert_error(value: &Value, expected: &str) {
     assert_eq!(value["code"], expected, "unexpected error body: {value}");
+}
+
+/// 构造一个待发送的请求（测试需要在发送前加头时用）。
+pub fn call_router_request(
+    _router: &Router,
+    method: &str,
+    path: &str,
+) -> axum::http::Request<axum::body::Body> {
+    request(method, path, None, None)
 }
 
 pub async fn register_user(router: &Router, email: &str) -> TokenPair {

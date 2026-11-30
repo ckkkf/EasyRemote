@@ -260,6 +260,40 @@ impl FileSender {
         }
     }
 
+    /// 打开源文件、定位到续传点，并把分片大小与限速器准备好。
+    ///
+    /// 分片大小取「对端给的 / 配置上限 / 协议上限」三者的最小值，
+    /// 且不低于 `MIN_CHUNK_LEN`——太小的分片会让每帧开销超过载荷本身。
+    async fn open_source(
+        &self,
+        start_offset: u64,
+        chunk_size: u32,
+        sink: &EventSink,
+    ) -> Result<(tokio::fs::File, u32, Option<RateLimiter>)> {
+        let chunk = chunk_size
+            .max(MIN_CHUNK_LEN)
+            .min(self.config.effective_chunk_size())
+            .min(MAX_CHUNK_LEN as u32);
+        self.progress.store(start_offset, Ordering::SeqCst);
+        sink.emit(TransferEvent::Progress {
+            transfer_id: self.transfer_id,
+            transferred: start_offset,
+            total: self.size,
+        })
+        .await;
+
+        let limiter = self.config.rate_limit_bps.map(RateLimiter::new);
+        let mut file = tokio::fs::File::open(&self.path)
+            .await
+            .map_err(|e| error::io_error("open source", e))?;
+        if start_offset > 0 {
+            file.seek(SeekFrom::Start(start_offset))
+                .await
+                .map_err(|e| error::io_error("seek source", e))?;
+        }
+        Ok((file, chunk, limiter))
+    }
+
     async fn run_session(
         &self,
         inbound: &mut mpsc::Receiver<Frame>,
@@ -283,27 +317,8 @@ impl FileSender {
             }
         };
         let resumed_from = start_offset;
-        let chunk = chunk_size
-            .max(MIN_CHUNK_LEN)
-            .min(self.config.effective_chunk_size())
-            .min(MAX_CHUNK_LEN as u32);
-        self.progress.store(start_offset, Ordering::SeqCst);
-        sink.emit(TransferEvent::Progress {
-            transfer_id: self.transfer_id,
-            transferred: start_offset,
-            total: self.size,
-        })
-        .await;
-
-        let mut limiter = self.config.rate_limit_bps.map(RateLimiter::new);
-        let mut file = tokio::fs::File::open(&self.path)
-            .await
-            .map_err(|e| error::io_error("open source", e))?;
-        if start_offset > 0 {
-            file.seek(SeekFrom::Start(start_offset))
-                .await
-                .map_err(|e| error::io_error("seek source", e))?;
-        }
+        let (mut file, chunk, mut limiter) =
+            self.open_source(start_offset, chunk_size, sink).await?;
 
         let mut offset = start_offset;
         let mut last_report = start_offset;
@@ -632,8 +647,10 @@ mod tests {
 
     #[test]
     fn chunk_size_is_clamped() {
-        let mut config = SenderConfig::default();
-        config.chunk_size = 1;
+        let mut config = SenderConfig {
+            chunk_size: 1,
+            ..SenderConfig::default()
+        };
         assert_eq!(config.effective_chunk_size(), MIN_CHUNK_LEN);
         config.chunk_size = u32::MAX;
         assert_eq!(config.effective_chunk_size(), MAX_CHUNK_LEN as u32);
@@ -641,8 +658,10 @@ mod tests {
 
     #[test]
     fn invalid_timeouts_are_rejected() {
-        let mut config = SenderConfig::default();
-        config.ack_timeout = Duration::ZERO;
+        let mut config = SenderConfig {
+            ack_timeout: Duration::ZERO,
+            ..SenderConfig::default()
+        };
         assert!(config.validate().is_err());
         config.ack_timeout = Duration::from_secs(1);
         assert!(config.validate().is_ok());
@@ -650,8 +669,10 @@ mod tests {
 
     #[test]
     fn progress_interval_must_be_positive() {
-        let mut config = SenderConfig::default();
-        config.progress_interval = 0;
+        let config = SenderConfig {
+            progress_interval: 0,
+            ..SenderConfig::default()
+        };
         assert!(config.validate().is_err());
     }
 

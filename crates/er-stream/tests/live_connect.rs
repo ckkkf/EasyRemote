@@ -38,16 +38,17 @@ async fn launches_and_streams_from_a_local_sunshine() {
     }
     let rikey_id: u32 = 7;
 
-    let session_url = match launch(host, https, &unique_id, app_id, &rikey, rikey_id, &identity).await {
-        Ok(url) => {
-            println!("launch ok: {url}");
-            url
-        }
-        Err(err) => {
-            println!("launch failed: {err}");
-            return;
-        }
-    };
+    let session_url =
+        match launch(host, https, &unique_id, app_id, &rikey, rikey_id, &identity).await {
+            Ok(url) => {
+                println!("launch ok: {url}");
+                url
+            }
+            Err(err) => {
+                println!("launch failed: {err}");
+                return;
+            }
+        };
 
     let rtsp_port = session_url
         .rsplit(':')
@@ -89,7 +90,13 @@ async fn launches_and_streams_from_a_local_sunshine() {
         let s = stats();
         println!(
             "stage={} ({}), video_units={}, keyframes={}, bytes={}, audio={}, terminated={}",
-            s.stage, s.stage_label, s.video_units, s.keyframes, s.video_bytes, s.audio_samples, s.terminated
+            s.stage,
+            s.stage_label,
+            s.video_units,
+            s.keyframes,
+            s.video_bytes,
+            s.audio_samples,
+            s.terminated
         );
         if s.terminated || s.video_units > 0 {
             break;
@@ -108,7 +115,15 @@ async fn launches_and_streams_from_a_local_sunshine() {
     er_stream::clear_video_sink();
     let total = units.load(std::sync::atomic::Ordering::Relaxed);
     let keys = keyframes.load(std::sync::atomic::Ordering::Relaxed);
-    println!("dumped {} units ({} keyframes) to {}", total, keys, dump_path.display());
+    println!(
+        "dumped {} units ({} keyframes) to {}",
+        total,
+        keys,
+        dump_path.display()
+    );
     assert!(total > 0, "no access units arrived");
-    assert!(keys > 0, "no keyframe arrived, the stream would never start");
+    assert!(
+        keys > 0,
+        "no keyframe arrived, the stream would never start"
+    );
 }

@@ -6,7 +6,6 @@
 //! handled by er-hostd / er-control and the web console; this binary
 //! deliberately does not pretend to have them.
 
-mod acceptance;
 mod doctor;
 
 use er_core::error::{EasyRemoteError, ErrorCode, Result};
@@ -23,10 +22,6 @@ const USAGE: &str = "EasyRemote {version}
                     [--relay HOST:PORT] [--bind IP] [--ffmpeg PATH]
                     [--timeout-ms N]
   easyremote selftest [--size-kb N] [--json]
-  easyremote acceptance-report [--md PATH] [--json-out PATH] [--drill-dir DIR]
-                    [--doctor-json PATH] [--selftest-json PATH]
-                    [--no-doctor] [--no-selftest] [--json]
-                    [--server URL] [--stun HOST:PORT] [--relay HOST:PORT]
 
 说明:
   diagnose   真实查询 STUN、枚举本机候选地址，并打印可直连性判断
@@ -34,14 +29,12 @@ const USAGE: &str = "EasyRemote {version}
              TCC 预检）、ffmpeg 与硬件编码器、ffmpeg 采集设备、STUN 与公网
              映射、控制面 /healthz 与 /version、中继 UDP 可达性。每项给出
              ok/warn/error 与依据；有 error 时退出码为 1
-  selftest   在本机回环上跑一次完整会话：Noise 握手、输入、剪贴板、
-             视频分片、可靠控制流上的文件传输，并报告每步耗时
-  acceptance-report
-             把 doctor、selftest 与双机演练产物聚合成一份 Markdown + JSON 验收
-             报告：doctor 逐项、selftest 指标、演练的路径类型/帧数/RTT/sha256/
-             剪贴板、当前 commit 与机器信息。没有产物的项标 SKIPPED 并写明原因
-             （跨网项永远 SKIPPED：需要两台物理设备）。退出码 0 通过、1 有失败、
-             2 有跳过
+  selftest   在本机回环上跑一次**完整会话**并报告每步耗时。
+             覆盖：Noise 握手、输入、剪贴板、视频分片、可靠控制流上的文件传输。
+             **注意范围**：这是进程内回环，走的是 er-agent 的自研会话路径（legacy），
+             **不测**控制面、EasyTier 入网、Sunshine 串流、真实渲染。
+             它证明「协议与编解码本身是通的」，不证明「两台机器能连上」——
+             后者要 doctor 加上真实的两台设备。
 ";
 
 fn main() {
@@ -76,9 +69,11 @@ async fn run(args: Vec<String>) -> Result<i32> {
         "diagnose" => diagnose(&flags).await.map(|()| 0),
         "doctor" => doctor::run_command(&flags).await,
         "selftest" => selftest(&flags).await.map(|()| 0),
-        "acceptance-report" => acceptance::run_command(&flags).await,
         "help" | "--help" | "-h" => {
-            println!("{}", USAGE.replace("{version}", er_core::version::APP_VERSION));
+            println!(
+                "{}",
+                USAGE.replace("{version}", er_core::version::APP_VERSION)
+            );
             Ok(0)
         }
         other => Err(EasyRemoteError::new(
@@ -152,7 +147,14 @@ async fn diagnose(flags: &[String]) -> Result<()> {
 
     println!("EasyRemote diagnose");
     println!("  本地套接字      {local}");
-    println!("  接口地址        {}", interfaces.iter().map(|i| i.to_string()).collect::<Vec<_>>().join(", "));
+    println!(
+        "  接口地址        {}",
+        interfaces
+            .iter()
+            .map(|i| i.to_string())
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
     println!("  STUN 服务器     {}", servers.join(", "));
     println!("  候选收集耗时    {gather_ms} ms");
     match mapped {
@@ -182,16 +184,34 @@ async fn selftest(flags: &[String]) -> Result<()> {
         return Ok(());
     }
     println!("EasyRemote selftest");
-    println!("  握手            {} ms（{}）", report.handshake_ms, if report.handshake_ok { "通过" } else { "失败" });
+    println!(
+        "  握手            {} ms（{}）",
+        report.handshake_ms,
+        if report.handshake_ok {
+            "通过"
+        } else {
+            "失败"
+        }
+    );
     println!("  输入事件        {} ms", report.input_ms);
-    println!("  剪贴板          {} ms（{} 字节）", report.clipboard_ms, report.clipboard_bytes);
-    println!("  视频分片        {} 帧 / {} 字节", report.video_frames, report.video_bytes);
+    println!(
+        "  剪贴板          {} ms（{} 字节）",
+        report.clipboard_ms, report.clipboard_bytes
+    );
+    println!(
+        "  视频分片        {} 帧 / {} 字节",
+        report.video_frames, report.video_bytes
+    );
     println!(
         "  文件传输        {} 字节，{} ms，{} KiB/s（校验 {}）",
         report.file_bytes,
         report.file_ms,
         report.file_throughput_kib_s,
-        if report.file_verified { "一致" } else { "不一致" }
+        if report.file_verified {
+            "一致"
+        } else {
+            "不一致"
+        }
     );
     let score = quality_score(report.rtt_us as f64, report.jitter_us as f64, 0);
     let snapshot = PathSnapshot {
@@ -214,4 +234,49 @@ async fn selftest(flags: &[String]) -> Result<()> {
         ));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod usage_tests {
+    use super::*;
+
+    /// `run()` 认的每个子命令，都必须在 `USAGE` 里出现。
+    ///
+    /// 为什么值得钉：加子命令时很容易只改 `match` 分支、忘了改 USAGE——
+    /// 结果用户只能靠读源码发现这个命令存在（`er-control` 的 `stream` 就是这么漏的）。
+    #[test]
+    fn every_sub_command_is_documented_in_the_usage_block() {
+        const COMMANDS: &[&str] = &["version", "diagnose", "doctor", "selftest"];
+        let mut missing = Vec::new();
+        for command in COMMANDS {
+            if !USAGE.contains(command) {
+                missing.push(*command);
+            }
+        }
+        assert!(
+            missing.is_empty(),
+            "这些子命令在代码里有、--help 里没有：{missing:?}"
+        );
+    }
+
+    /// `selftest` 的说明必须写清「不测什么」。
+    ///
+    /// 它跑的是进程内回环（legacy 自研会话路径），**不覆盖**控制面 / EasyTier /
+    /// Sunshine / 真实渲染。不写清楚的话，用户会把它当成「整条产品链的自检」——
+    /// 而它连两台机器能不能连上都回答不了。
+    #[test]
+    fn the_selftest_help_says_what_it_does_not_cover() {
+        // 取**最后一段**：「selftest」在命令清单里也会出现一次，
+        // 取第一段会拿到清单与说明之间的文字，测不到说明本身。
+        let selftest_help = USAGE
+            .rsplit("selftest")
+            .next()
+            .expect("USAGE 里必须有 selftest 段");
+        for disclaimer in ["不测", "EasyTier", "Sunshine"] {
+            assert!(
+                selftest_help.contains(disclaimer),
+                "selftest 的说明缺少「{disclaimer}」——用户会误以为它覆盖整条产品链"
+            );
+        }
+    }
 }

@@ -87,7 +87,12 @@ pub struct WsVideoHeader {
 
 impl WsVideoHeader {
     pub fn new(frame_id: u32, keyframe: bool, timestamp_us: u64, codec: WsVideoCodec) -> Self {
-        Self { frame_id, keyframe, timestamp_us, codec }
+        Self {
+            frame_id,
+            keyframe,
+            timestamp_us,
+            codec,
+        }
     }
 
     /// Serialise this header followed by one access unit.
@@ -128,11 +133,22 @@ impl WsVideoHeader {
         let codec = WsVideoCodec::from_u8(payload[4])?;
         let frame_id = u32::from_be_bytes([payload[8], payload[9], payload[10], payload[11]]);
         let timestamp_us = u64::from_be_bytes([
-            payload[12], payload[13], payload[14], payload[15], payload[16], payload[17],
-            payload[18], payload[19],
+            payload[12],
+            payload[13],
+            payload[14],
+            payload[15],
+            payload[16],
+            payload[17],
+            payload[18],
+            payload[19],
         ]);
         Ok((
-            Self { frame_id, keyframe: flags & FLAG_KEYFRAME != 0, timestamp_us, codec },
+            Self {
+                frame_id,
+                keyframe: flags & FLAG_KEYFRAME != 0,
+                timestamp_us,
+                codec,
+            },
             &payload[HEADER_LEN..],
         ))
     }
@@ -198,8 +214,11 @@ impl MediaBridgeMessage {
             ));
         }
         serde_json::from_slice(&frame.payload).map_err(|err| {
-            EasyRemoteError::new(ErrorCode::SessionVersionMismatch, "malformed media bridge message")
-                .with_detail(err.to_string())
+            EasyRemoteError::new(
+                ErrorCode::SessionVersionMismatch,
+                "malformed media bridge message",
+            )
+            .with_detail(err.to_string())
         })
     }
 }
@@ -222,7 +241,11 @@ mod tests {
     fn keyframe_flag_and_codec_survive_serialisation() {
         let frame = WsVideoHeader::new(1, false, 0, WsVideoCodec::HevcAnnexB);
         let bytes = frame.encode(b"x");
-        assert_eq!(bytes[3] & FLAG_KEYFRAME, 0, "a delta frame must not set the flag");
+        assert_eq!(
+            bytes[3] & FLAG_KEYFRAME,
+            0,
+            "a delta frame must not set the flag"
+        );
         let (parsed, _) = WsVideoHeader::decode(&bytes).expect("decode");
         assert!(!parsed.keyframe);
         assert_eq!(parsed.codec, WsVideoCodec::HevcAnnexB);
@@ -248,7 +271,10 @@ mod tests {
 
         let mut bytes = WsVideoHeader::new(1, true, 0, WsVideoCodec::AvcAnnexB).encode(b"");
         bytes[4] = 42;
-        assert!(WsVideoHeader::decode(&bytes).is_err(), "unknown codec must not parse");
+        assert!(
+            WsVideoHeader::decode(&bytes).is_err(),
+            "unknown codec must not parse"
+        );
     }
 
     #[test]

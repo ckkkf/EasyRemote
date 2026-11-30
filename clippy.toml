@@ -1,0 +1,6 @@
+# R3 的硬指标：单个函数 80 行。
+#
+# 这里把 clippy 的阈值调到与 AGENTS.md 一致（clippy 默认是 100），
+# 这样 `cargo clippy -W clippy::too_many_lines` 报出来的就是真正超标的那批，
+# 不用人工拿尺子量。
+too-many-lines-threshold = 80

@@ -5,29 +5,227 @@ on:
     branches: [main]
   pull_request:
 
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_DEV_INCREMENTAL: "false"
+
 jobs:
-  test:
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [macos-14, ubuntu-22.04, windows-2022]
-    runs-on: ${{ matrix.os }}
-    env:
-      CARGO_PROFILE_DEV_DEBUG: "0"
-      CARGO_PROFILE_DEV_INCREMENTAL: "false"
+  # 格式与静态检查：AGENTS.md 附录 A 要求 fmt 与 clippy 通过（P0-T2）。
+  lint:
+    runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: "1.95"
           components: rustfmt, clippy
+      # er-mesh 需要 protoc（EasyTier 的 proto 编译），er-stream 需要 libclang（bindgen）
+      # 与 OpenSSL 头文件（moonlight-common-c 的 USE_OPENSSL 路径）。
+      - name: Install lint dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y protobuf-compiler libclang-dev libssl-dev libopus-dev pkg-config
+      - name: rustfmt
+        run: cargo fmt --all -- --check
+      - name: clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: plan progress table
+        run: python3 scripts/plan_progress.py --check
+      # 这两条是「可执行的边界」，以前只在本地手工跑：
+      # 1) 产品 crate 不许依赖 legacy（er-net/er-agent/er-media）；
+      # 2) 产物里不许出现上游官方二进制（需求 §11 第 8 条）。
+      - name: legacy boundary
+        run: bash scripts/check-legacy.sh
+      - name: no bundled upstream binaries
+        run: bash scripts/check_bundled_binaries.sh
+      # G21：发版前自检（补丁可应用、许可证与清单存在、二进制可追溯）。
+      - name: distribution readiness
+        run: bash scripts/check-distribution.sh
+      # R4.3：新增端点必须在路由表里可见。
+      - name: routes doc matches code
+        run: bash scripts/check-routes-doc.sh
+      - name: error codes match between server and client
+        run: bash scripts/check-error-codes.sh
+      # 验收报告的条数/结论/理由必须与需求 §11 对齐。
+      - name: acceptance report is complete
+        run: bash scripts/check-acceptance.sh
+      # R7：TODO/FIXME 必须带真实存在的缺口编号。
+      - name: no bare TODOs
+        run: bash scripts/check-todos.sh
+      # G33：两份语言资源的 key 必须一致。
+      - name: i18n tables match
+        run: bash scripts/check-i18n.sh
+      # R4.3：新增端点必须进鉴权矩阵。
+      - name: auth matrix covers every route
+        run: bash scripts/check-auth-matrix.sh
+      # 每个 tests.rs 都必须被 mod 引用，否则那堆用例从来没编译过。
+      - name: every tests.rs is compiled
+        run: bash scripts/check-test-modules.sh
+      # 依赖没起来时给一句人话，而不是 13 个「cannot open database」。
+      - name: test dependencies are up
+        run: bash scripts/check-test-deps.sh
+      # 断号会让人以为漏了一步；表格里没转义的竖线会让那一行散掉；改名后的链接会 404。
+      - name: doc structure is sound
+        run: bash scripts/check-doc-structure.sh
+      # 审计动作表两边各写一遍，漂移不会让任何测试红。
+      - name: audit actions match the docs
+        run: bash scripts/check-audit-actions.sh
+      # R9：键前缀必须集中在 redis_keys.rs，散落就会改漏。
+      - name: redis keys are centralised
+        run: bash scripts/check-redis-keys.sh
+      # doctor 的检查项两边各写一遍，漏一个用户就看不懂那行输出。
+      - name: doctor checks match the docs
+        run: bash scripts/check-doctor-checks.sh
+
+  # 迁移脚本必须在真实 Postgres 上可 up、可 down、可重复执行（P1-T2/T3）。
+  migrations:
+    runs-on: ubuntu-22.04
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: easyremote
+          POSTGRES_PASSWORD: easyremote
+          POSTGRES_DB: easyremote
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U easyremote"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+      redis:
+        image: redis:7
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      DATABASE_URL: postgres://easyremote:easyremote@127.0.0.1:5432/easyremote
+      REDIS_URL: redis://127.0.0.1:6379
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install psql
+        run: sudo apt-get update && sudo apt-get install -y postgresql-client
+      - name: Apply migrations (up)
+        run: |
+          for f in migrations/*.up.sql; do
+            echo "applying $f"
+            psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f "$f"
+          done
+      - name: Roll back (down)
+        run: |
+          for f in $(ls -r migrations/*.down.sql); do
+            echo "rolling back $f"
+            psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f "$f"
+          done
+      - name: Re-apply (idempotency)
+        run: |
+          for f in migrations/*.up.sql; do psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f "$f"; done
+      - name: Sanity check
+        run: |
+          psql "$DATABASE_URL" -t -A -c "select count(*) from pg_tables where schemaname = 'public';"
+
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-14, ubuntu-22.04, windows-2022]
+    runs-on: ${{ matrix.os }}
+    # 控制面测试需要真实 Postgres（每个测试一个独立 schema）。
+    # GitHub 的 services 只在 Linux runner 生效，macOS/Windows 只跑不依赖数据库的 crate。
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: easyremote
+          POSTGRES_PASSWORD: easyremote
+          POSTGRES_DB: easyremote
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U easyremote"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+      redis:
+        image: redis:7
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      ER_TEST_DATABASE_URL: postgres://easyremote:easyremote@127.0.0.1:5432/easyremote
+      ER_TEST_REDIS_URL: redis://127.0.0.1:6379
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: "1.95"
+          components: rustfmt, clippy
+      - name: Install protoc (Linux)
+        run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
+        if: runner.os == 'Linux'
+      - name: Install protoc (macOS)
+        run: brew install protobuf
+        if: runner.os == 'macOS'
+      - name: Install protoc (Windows)
+        run: choco install protoc -y
+        if: runner.os == 'Windows'
       - name: Install libopus (Linux)
-        run: sudo apt-get update && sudo apt-get install -y libopus-dev pkg-config
+        run: sudo apt-get install -y libopus-dev pkg-config
         if: runner.os == 'Linux'
       - name: Install libopus (macOS)
         run: brew install opus
         if: runner.os == 'macOS'
       - name: Build
         run: cargo build --workspace
-      - name: Test
+      - name: Test (Linux, with Postgres)
+        if: runner.os == 'Linux'
         run: cargo test --workspace
+      - name: Test (macOS/Windows, database-free crates)
+        if: runner.os != 'Linux'
+        run: cargo test --workspace --exclude er-server --exclude er-agent --exclude er-daemon
+
+  # 管理台：类型检查 + 单测（P0-T3）。
+  web:
+    runs-on: ubuntu-22.04
+    defaults:
+      run:
+        working-directory: apps/web
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: npm
+          cache-dependency-path: apps/web/package-lock.json
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm test
+      # typecheck 过不代表能打包：vite 构建会暴露资源/环境变量问题。
+      - run: npm run build
+  # P8：Flutter 客户端的静态检查与单测（不需要 Xcode/Android SDK）。
+  flutter-client:
+    name: flutter client (analyze + test)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: apps/client
+    steps:
+      - uses: actions/checkout@v4
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+      - run: flutter pub get
+      # AGENTS 附 C：Dart 侧必须 dart format（以前没有检查点）。
+      - run: dart format --output=none --set-exit-if-changed lib test
+      - run: flutter analyze
+      - run: flutter test

@@ -45,11 +45,10 @@ async fn open_bridge(base: &str, session: SessionId, token: &str) -> Socket {
         "authorization",
         HeaderValue::from_str(&format!("Bearer {token}")).expect("token header"),
     );
-    let (socket, _response) =
-        tokio::time::timeout(Duration::from_secs(5), connect_async(request))
-            .await
-            .expect("connect timeout")
-            .expect("connect");
+    let (socket, _response) = tokio::time::timeout(Duration::from_secs(5), connect_async(request))
+        .await
+        .expect("connect timeout")
+        .expect("connect");
     socket
 }
 
@@ -78,17 +77,18 @@ async fn send_join(
 }
 
 async fn read_bridge_message(socket: &mut Socket) -> MediaBridgeMessage {
-    loop {
-        match tokio::time::timeout(Duration::from_secs(5), socket.next()).await {
-            Ok(Some(Ok(Message::Binary(bytes)))) => {
-                let frame = Frame::decode(Bytes::copy_from_slice(&bytes)).expect("frame");
-                if frame.kind == FrameKind::Signal {
-                    return serde_json::from_slice(&frame.payload).expect("bridge message");
-                }
-                panic!("expected a bridge message, got a frame of kind {:?}", frame.kind);
-            }
-            other => panic!("unexpected websocket read: {other:?}"),
+    match tokio::time::timeout(Duration::from_secs(5), socket.next()).await {
+        Ok(Some(Ok(Message::Binary(bytes)))) => {
+            let frame = Frame::decode(Bytes::copy_from_slice(&bytes)).expect("frame");
+            assert_eq!(
+                frame.kind,
+                FrameKind::Signal,
+                "expected a bridge message, got a frame of kind {:?}",
+                frame.kind
+            );
+            serde_json::from_slice(&frame.payload).expect("bridge message")
         }
+        other => panic!("unexpected websocket read: {other:?}"),
     }
 }
 
@@ -99,7 +99,9 @@ async fn recv_forwarded(socket: &mut Socket) -> Frame {
                 let frame = Frame::decode(Bytes::copy_from_slice(&bytes)).expect("frame");
                 if frame.kind == FrameKind::Signal {
                     // A bridge-level error would otherwise look like silence.
-                    if let Ok(message) = serde_json::from_slice::<MediaBridgeMessage>(&frame.payload) {
+                    if let Ok(message) =
+                        serde_json::from_slice::<MediaBridgeMessage>(&frame.payload)
+                    {
                         panic!("bridge error instead of a forwarded frame: {message:?}");
                     }
                     continue;
@@ -116,13 +118,18 @@ async fn video_and_input_cross_the_bridge_and_are_counted() {
     let (state, base) = start_router().await;
     let router = support::router(&state);
     let owner = support::register_user(&router, "bridge@example.com").await;
-    let host = support::register_device(&router, &owner.access_token, "host", Platform::Macos).await;
+    let host =
+        support::register_device(&router, &owner.access_token, "host", Platform::Macos).await;
     let controller =
         support::register_device(&router, &owner.access_token, "chrome", Platform::Web).await;
 
     let (status, body) =
         support::create_session(&router, &controller.device_token, &host.device, "control").await;
-    assert_eq!(status, axum::http::StatusCode::CREATED, "create session: {body}");
+    assert_eq!(
+        status,
+        axum::http::StatusCode::CREATED,
+        "create session: {body}"
+    );
     let session = support::session_from(body);
     assert_eq!(session.state, SessionState::Pending);
 
@@ -148,7 +155,9 @@ async fn video_and_input_cross_the_bridge_and_are_counted() {
     )
     .await
     {
-        MediaBridgeMessage::Joined { peer_present, role, .. } => {
+        MediaBridgeMessage::Joined {
+            peer_present, role, ..
+        } => {
             assert_eq!(role, MediaRole::Host);
             assert!(!peer_present, "the browser has not joined yet");
         }
@@ -165,7 +174,9 @@ async fn video_and_input_cross_the_bridge_and_are_counted() {
     )
     .await
     {
-        MediaBridgeMessage::Joined { peer_present, role, .. } => {
+        MediaBridgeMessage::Joined {
+            peer_present, role, ..
+        } => {
             assert_eq!(role, MediaRole::Controller);
             assert!(peer_present, "the host is already in the room");
         }
@@ -175,7 +186,9 @@ async fn video_and_input_cross_the_bridge_and_are_counted() {
     // Host publishes one real fallback frame.
     let header = WsVideoHeader::new(0, true, 12_345, WsVideoCodec::AvcAnnexB);
     let payload = header.encode(&[0, 0, 0, 1, 0x67, 0x42, 0x00, 0x1e]);
-    let encoded = Frame::new(FrameKind::Video, payload.clone()).encode().expect("frame");
+    let encoded = Frame::new(FrameKind::Video, payload.clone())
+        .encode()
+        .expect("frame");
     host_socket
         .send(Message::Binary(encoded.to_vec()))
         .await
@@ -183,7 +196,11 @@ async fn video_and_input_cross_the_bridge_and_are_counted() {
 
     let forwarded = recv_forwarded(&mut controller_socket).await;
     assert_eq!(forwarded.kind, FrameKind::Video);
-    assert_eq!(forwarded.payload.as_ref(), payload.as_slice(), "the frame must arrive intact");
+    assert_eq!(
+        forwarded.payload.as_ref(),
+        payload.as_slice(),
+        "the frame must arrive intact"
+    );
     let (parsed, data) = WsVideoHeader::decode(&forwarded.payload).expect("header");
     assert_eq!(parsed.frame_id, 0);
     assert!(parsed.keyframe);
@@ -191,7 +208,12 @@ async fn video_and_input_cross_the_bridge_and_are_counted() {
 
     // Browser sends one input event; it must reach the host unchanged.
     let input = PeerMessage::Input {
-        event: InputEvent::PointerMove { x: 0.25, y: 0.75, absolute: true, display: 0 },
+        event: InputEvent::PointerMove {
+            x: 0.25,
+            y: 0.75,
+            absolute: true,
+            display: 0,
+        },
     };
     let control = Frame::new(FrameKind::Control, input.encode().expect("encode"))
         .encode()
@@ -203,7 +225,9 @@ async fn video_and_input_cross_the_bridge_and_are_counted() {
     let received = recv_forwarded(&mut host_socket).await;
     assert_eq!(received.kind, FrameKind::Control);
     match PeerMessage::decode(&received.payload).expect("peer message") {
-        PeerMessage::Input { event: InputEvent::PointerMove { x, y, absolute, .. } } => {
+        PeerMessage::Input {
+            event: InputEvent::PointerMove { x, y, absolute, .. },
+        } => {
             assert!((x - 0.25).abs() < 1e-6);
             assert!((y - 0.75).abs() < 1e-6);
             assert!(absolute);
@@ -212,7 +236,9 @@ async fn video_and_input_cross_the_bridge_and_are_counted() {
     }
 
     // A controller may not publish video: the bridge must refuse, not relay.
-    let forged = Frame::new(FrameKind::Video, header.encode(b"forged")).encode().expect("frame");
+    let forged = Frame::new(FrameKind::Video, header.encode(b"forged"))
+        .encode()
+        .expect("frame");
     controller_socket
         .send(Message::Binary(forged.to_vec()))
         .await
@@ -256,7 +282,11 @@ async fn video_and_input_cross_the_bridge_and_are_counted() {
         ),
     )
     .await;
-    assert_eq!(status, axum::http::StatusCode::FORBIDDEN, "stranger: {body}");
+    assert_eq!(
+        status,
+        axum::http::StatusCode::FORBIDDEN,
+        "stranger: {body}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -264,7 +294,8 @@ async fn a_pending_session_cannot_open_the_bridge() {
     let (state, base) = start_router().await;
     let router = support::router(&state);
     let owner = support::register_user(&router, "pending@example.com").await;
-    let host = support::register_device(&router, &owner.access_token, "host", Platform::Macos).await;
+    let host =
+        support::register_device(&router, &owner.access_token, "host", Platform::Macos).await;
     let controller =
         support::register_device(&router, &owner.access_token, "chrome", Platform::Web).await;
     let (status, body) =
@@ -273,12 +304,26 @@ async fn a_pending_session_cannot_open_the_bridge() {
     let session = support::session_from(body);
 
     let mut socket = open_bridge(&base, session.id, &host.device_token).await;
-    match send_join(&mut socket, session.id, host.device.id, &host.device_token, MediaRole::Host).await
+    match send_join(
+        &mut socket,
+        session.id,
+        host.device.id,
+        &host.device_token,
+        MediaRole::Host,
+    )
+    .await
     {
-        MediaBridgeMessage::Error { code, fatal, message } => {
+        MediaBridgeMessage::Error {
+            code,
+            fatal,
+            message,
+        } => {
             assert_eq!(code, er_core::error::ErrorCode::SessionPermissionDenied);
             assert!(fatal);
-            assert!(message.contains("pending"), "the reason must name the state: {message}");
+            assert!(
+                message.contains("pending"),
+                "the reason must name the state: {message}"
+            );
         }
         other => panic!("expected a refusal, got {other:?}"),
     }

@@ -40,6 +40,9 @@ use std::time::{Duration, Instant};
 /// Upper bound on frames written but not yet confirmed by the encoder.
 pub const MAX_PENDING_FRAMES: usize = 90;
 
+/// 编码器子进程句柄：子进程、输入管道、NAL 输出通道、读取线程。
+type EncoderChild = (ChildProcess, ChildStdin, Receiver<Vec<u8>>, JoinHandle<()>);
+
 /// Flush budget before a hung encoder is reported as failed.
 const FLUSH_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -148,7 +151,7 @@ impl EncoderConfig {
             ));
         }
         // The pipeline always converts to yuv420p, which needs even dimensions.
-        if self.width % 2 != 0 || self.height % 2 != 0 {
+        if !self.width.is_multiple_of(2) || !self.height.is_multiple_of(2) {
             return Err(EasyRemoteError::new(
                 ErrorCode::MediaProfileUnsupported,
                 format!(
@@ -270,10 +273,7 @@ impl FfmpegEncoder {
         })
     }
 
-    fn start(
-        ffmpeg: &Path,
-        cfg: &EncoderConfig,
-    ) -> Result<(ChildProcess, ChildStdin, Receiver<Vec<u8>>, JoinHandle<()>)> {
+    fn start(ffmpeg: &Path, cfg: &EncoderConfig) -> Result<EncoderChild> {
         let command = Self::build_command(ffmpeg, cfg);
         let mut process = ChildProcess::spawn(command, Stage::VideoEncoder, None)?;
         process.ensure_running(Duration::from_millis(250))?;

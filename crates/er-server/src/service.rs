@@ -7,13 +7,14 @@
 use crate::auth::AuthContext;
 use crate::db::{self, AuditEntry, DeviceRecord, SessionRecord};
 use crate::state::AppState;
-use crate::ticket::SessionTicket;
 use crate::util::now_ms;
 use er_core::error::{EasyRemoteError, ErrorCode, Result};
 use er_core::ids::{DeviceId, SessionId, UserId};
+/// 连接验证码的最大尝试次数（每会话）。
+pub const MAX_VERIFY_ATTEMPTS: i64 = 5;
+
 use er_proto::api::{
-    CandidateDto, CandidateListDto, DeviceDto, RelayAllocation, SessionCreateRequest, SessionDto,
-    SessionMode, SessionState,
+    DeviceDto, RelayAllocation, SessionCreateRequest, SessionDto, SessionMode, SessionState,
 };
 use er_proto::capability::{Capabilities, Platform, SessionPermissions};
 use er_proto::control::SignalServerToClient;
@@ -25,8 +26,50 @@ pub mod audit_action {
     pub const AUTH_LOGIN: &str = "auth.login";
     pub const AUTH_LOGOUT: &str = "auth.logout";
     pub const AUTH_REFRESH: &str = "auth.refresh";
+    /// 改密（G34）：审计里只记「谁改的 + 撤了几个令牌」，不记口令本身。
+    pub const AUTH_PASSWORD_CHANGE: &str = "auth.password_change";
     pub const DEVICE_REGISTER: &str = "device.register";
     pub const DEVICE_DELETE: &str = "device.delete";
+    /// 连接策略变更（P3-T5）。
+    pub const DEVICE_POLICY: &str = "device.policy";
+    /// 运营登录（用 bootstrap token 换 `ad1.` 令牌）。
+    ///
+    /// 以下四个 `ADMIN_*` 以前是 `routes/admin.rs` 里直接写的字符串字面量——
+    /// 注册表里没有、文档里也没有，所以「运营写操作全审计」这句话既没法核对
+    /// 也没法被闸门守住（2026-11-30 对表时发现）。
+    pub const ADMIN_LOGIN: &str = "admin.login";
+    pub const ADMIN_BAN: &str = "admin.ban";
+    pub const ADMIN_UNBAN: &str = "admin.unban";
+    pub const ADMIN_DEVICE_REVOKE: &str = "admin.device.revoke";
+    /// 设备上报配对 PIN（被控端 → 服务端）。
+    pub const DEVICE_PIN_UPLOAD: &str = "device.pin.upload";
+    /// 主控端取用配对 PIN（一次性）。
+    pub const DEVICE_PIN_USE: &str = "device.pin.use";
+    /// 撤销设备。
+    pub const DEVICE_REVOKE: &str = "device.revoke";
+    /// 轮换账号虚拟网密钥。
+    pub const NETWORK_ROTATE: &str = "network.rotate";
+    /// 运营改运行期开关（如一键关无人值守）。
+    pub const ADMIN_SWITCH: &str = "admin.switch";
+    /// 运营发布版本策略。
+    pub const ADMIN_VERSION_PUBLISH: &str = "admin.version.publish";
+    /// 运营发布更新产物。
+    pub const ADMIN_RELEASE_PUBLISH: &str = "admin.release.publish";
+    /// 设备上报运行期姿态（调试器/完整性）。
+    pub const CLIENT_POSTURE: &str = "client.posture";
+    /// 下发数据面令牌。
+    pub const DATA_TOKEN: &str = "data.token";
+    /// 主控端提交连接验证码。
+    pub const SESSION_VERIFY: &str = "session.verify";
+    /// 被控端拒绝连接请求。
+    pub const SESSION_REJECT: &str = "session.reject";
+    /// 会话进入 active（两端都连上了）。
+    pub const SESSION_ACTIVE: &str = "session.active";
+    /// WebSocket 握手成功（谁在什么时候连上信令）。
+    ///
+    /// 以前这个动作是 `ws.rs` 里直接写的字符串字面量——文档里列着，
+    /// 注册表里却没有，两边对不上（2026-11-30 对表时发现）。
+    pub const WS_CONNECT: &str = "ws.connect";
     pub const PAIRING_START: &str = "pairing.start";
     pub const PAIRING_CONFIRM: &str = "pairing.confirm";
     pub const SESSION_CREATE: &str = "session.create";
@@ -70,10 +113,7 @@ pub async fn record_audit(
         detail,
         remote = remote_addr
     );
-    let result = state
-        .db
-        .call_domain(move |conn| Ok(db::insert_audit(conn, &entry)?))
-        .await;
+    let result = db::insert_audit(state.db.pool(), &entry).await;
     if let Err(err) = result {
         tracing::error!(error = %err, action, "failed to persist audit entry");
     }
@@ -124,6 +164,12 @@ pub fn device_dto(device: &DeviceRecord, online: bool) -> Result<DeviceDto> {
         revoked: device.revoked,
         fingerprint: device.fingerprint.clone(),
         capabilities: parse_capabilities(&device.capabilities)?,
+        device_code: device.device_code.clone(),
+        virtual_ip: device.virtual_ip.clone(),
+        policy: device.policy.clone(),
+        // 只有「策略是 unattended 且已二次确认」才算真正无人值守。
+        unattended: device.policy == "unattended" && device.unattended_confirmed_at.is_some(),
+        can_host: device.can_host,
     })
 }
 
@@ -241,13 +287,12 @@ pub fn session_dto(record: &SessionRecord, now: i64) -> Result<SessionDto> {
         created_at: record.created_at,
         expires_at: record.expires_at,
         relay,
+        path_kind: record.path_kind.clone(),
     })
 }
 
 async fn load_record(state: &AppState, session_id: SessionId, now: i64) -> Result<SessionRecord> {
-    let record = state
-        .db
-        .call_domain(move |conn| Ok(db::find_session(conn, session_id)?))
+    let record = db::find_session(state.db.pool(), session_id)
         .await?
         .ok_or_else(|| {
             EasyRemoteError::new(ErrorCode::SessionNotFound, "session does not exist")
@@ -264,10 +309,7 @@ async fn expire_if_due(
     if !current.is_terminal() && record.expires_at <= now {
         record.state = state_str(SessionState::Expired).to_string();
         let saved = record.clone();
-        state
-            .db
-            .call_domain(move |conn| Ok(db::save_session(conn, &saved)?))
-            .await?;
+        db::save_session(state.db.pool(), &saved).await?;
         broadcast_state(state, &record);
         release_relay(state, record.id);
         tracing::info!(session_id = %record.id, "session expired");
@@ -311,9 +353,7 @@ pub async fn load_session_for_auth(
 ) -> Result<(SessionRecord, DeviceRecord)> {
     let record = load_record(state, session_id, now).await?;
     let host_id = record.host_device_id;
-    let host = state
-        .db
-        .call_domain(move |conn| Ok(db::find_device(conn, host_id)?))
+    let host = db::find_device(state.db.pool(), host_id)
         .await?
         .ok_or_else(|| EasyRemoteError::new(ErrorCode::DeviceNotFound, "host device is missing"))?;
     if host.user_id != auth.user.id {
@@ -334,593 +374,15 @@ pub async fn load_session_for_auth(
 }
 
 /// Create a session from the controller device towards a host device.
-pub async fn create_session(
-    state: &AppState,
-    controller: &DeviceRecord,
-    request: SessionCreateRequest,
-    now: i64,
-) -> Result<SessionDto> {
-    if request.target_device_id == controller.id {
-        return Err(EasyRemoteError::new(
-            ErrorCode::SessionPermissionDenied,
-            "a device cannot control itself",
-        ));
-    }
-    let target = request.target_device_id;
-    let host = state
-        .db
-        .call_domain(move |conn| Ok(db::find_device(conn, target)?))
-        .await?
-        .ok_or_else(|| {
-            EasyRemoteError::new(ErrorCode::DeviceNotFound, "target device does not exist")
-        })?;
-    if host.revoked {
-        return Err(EasyRemoteError::new(
-            ErrorCode::DeviceRevoked,
-            "target device is revoked",
-        ));
-    }
-    if host.user_id != controller.user_id {
-        return Err(EasyRemoteError::new(
-            ErrorCode::SessionPermissionDenied,
-            "both devices must belong to the same account",
-        ));
-    }
-    let capabilities = parse_capabilities(&host.capabilities)?;
-    if !capabilities.can_host {
-        return Err(EasyRemoteError::new(
-            ErrorCode::SessionPermissionDenied,
-            "target device cannot host sessions",
-        ));
-    }
-    let online = state.hub.is_online(host.id);
-    if !state.config.require_approval && !online {
-        return Err(EasyRemoteError::new(
-            ErrorCode::DeviceOffline,
-            "target device is offline",
-        ));
-    }
-    let permissions = permissions_for_mode(request.mode, request.permissions);
-    let expires_at = now.saturating_add(crate::util::secs_to_ms(state.config.session_ttl));
-    let session_id = SessionId::generate();
-    let mut ticket = None;
-    let mut approved_at = None;
-    let session_state = if state.config.require_approval {
-        SessionState::Pending
-    } else {
-        let issued = SessionTicket::new(
-            session_id,
-            host.id,
-            controller.id,
-            permissions,
-            state.config.ticket_ttl,
-            expires_at,
-            now,
-        );
-        ticket = Some(crate::ticket::sign_ticket(
-            state.config.ticket_secret.as_bytes(),
-            &issued,
-        )?);
-        approved_at = Some(now);
-        SessionState::Approved
-    };
-    let record = SessionRecord {
-        id: session_id,
-        host_device_id: host.id,
-        controller_device_id: controller.id,
-        controller_name: controller.name.clone(),
-        state: state_str(session_state).to_string(),
-        mode: mode_str(request.mode).to_string(),
-        permissions: permissions.to_bits(),
-        reason: request.reason,
-        ticket,
-        relay_json: None,
-        created_at: now,
-        expires_at,
-        approved_at,
-        ended_at: None,
-    };
-    let stored = record.clone();
-    state
-        .db
-        .call_domain(move |conn| Ok(db::insert_session(conn, &stored)?))
-        .await?;
-    record_audit(
-        state,
-        audit_action::SESSION_CREATE,
-        Some(controller.user_id),
-        Some(controller.id),
-        Some(session_id.to_string()),
-        Some(format!(
-            "mode={} target={} state={}",
-            mode_str(request.mode),
-            host.id,
-            state_str(session_state)
-        )),
-        None,
-    )
-    .await;
-    let dto = session_dto(&record, now)?;
-    // The host has to learn about the session in both modes: with
-    // require_approval it is asked to approve, and without it the session is
-    // already approved but the host still has to start capture, publish
-    // candidates and open the peer session. Skipping this notification in
-    // auto-approval mode left the host idle and the controller waiting for
-    // candidates until it timed out.
-    state.hub.send(
-        host.id,
-        SignalServerToClient::IncomingSession {
-            session: dto.clone(),
-        },
-    );
-    if session_state != SessionState::Pending {
-        broadcast_state(state, &record);
-    }
-    Ok(dto)
-}
+pub(crate) mod candidates;
+mod session;
 
-/// Host approves a pending session and receives its ticket.
-pub async fn approve_session(
-    state: &AppState,
-    host: &DeviceRecord,
-    session_id: SessionId,
-    _pin: Option<String>,
-    now: i64,
-) -> Result<SessionDto> {
-    let mut record = load_record(state, session_id, now).await?;
-    if record.host_device_id != host.id {
-        return Err(EasyRemoteError::new(
-            ErrorCode::SessionPermissionDenied,
-            "only the host device may approve this session",
-        ));
-    }
-    let current = parse_state(&record.state)?;
-    if current != SessionState::Pending {
-        return Err(EasyRemoteError::new(
-            ErrorCode::SessionAlreadyActive,
-            "session is not awaiting approval",
-        ));
-    }
-    let permissions = SessionPermissions::from_bits(record.permissions);
-    let ticket = SessionTicket::new(
-        record.id,
-        record.host_device_id,
-        record.controller_device_id,
-        permissions,
-        state.config.ticket_ttl,
-        record.expires_at,
-        now,
-    );
-    record.ticket = Some(crate::ticket::sign_ticket(
-        state.config.ticket_secret.as_bytes(),
-        &ticket,
-    )?);
-    record.state = state_str(SessionState::Approved).to_string();
-    record.approved_at = Some(now);
-    let stored = record.clone();
-    state
-        .db
-        .call_domain(move |conn| Ok(db::save_session(conn, &stored)?))
-        .await?;
-    record_audit(
-        state,
-        audit_action::SESSION_APPROVE,
-        Some(host.user_id),
-        Some(host.id),
-        Some(session_id.to_string()),
-        None,
-        None,
-    )
-    .await;
-    broadcast_state(state, &record);
-    session_dto(&record, now)
-}
-
-/// Host rejects a pending session.
-pub async fn deny_session(
-    state: &AppState,
-    host: &DeviceRecord,
-    session_id: SessionId,
-    reason: &str,
-    now: i64,
-) -> Result<SessionDto> {
-    let mut record = load_record(state, session_id, now).await?;
-    if record.host_device_id != host.id {
-        return Err(EasyRemoteError::new(
-            ErrorCode::SessionPermissionDenied,
-            "only the host device may reject this session",
-        ));
-    }
-    let current = parse_state(&record.state)?;
-    if current != SessionState::Pending {
-        return Err(EasyRemoteError::new(
-            ErrorCode::SessionAlreadyActive,
-            "session is not awaiting approval",
-        ));
-    }
-    record.state = state_str(SessionState::Rejected).to_string();
-    record.ended_at = Some(now);
-    record.ticket = None;
-    let stored = record.clone();
-    state
-        .db
-        .call_domain(move |conn| Ok(db::save_session(conn, &stored)?))
-        .await?;
-    let detail = reason.chars().take(200).collect::<String>();
-    record_audit(
-        state,
-        audit_action::SESSION_DENY,
-        Some(host.user_id),
-        Some(host.id),
-        Some(session_id.to_string()),
-        Some(detail),
-        None,
-    )
-    .await;
-    broadcast_state(state, &record);
-    release_relay(state, record.id);
-    session_dto(&record, now)
-}
-
-/// Either peer ends a session. Ending a finished session is idempotent.
-pub async fn end_session(
-    state: &AppState,
-    device: &DeviceRecord,
-    session_id: SessionId,
-    reason: &str,
-    now: i64,
-) -> Result<SessionDto> {
-    let mut record = load_record(state, session_id, now).await?;
-    if record.host_device_id != device.id && record.controller_device_id != device.id {
-        return Err(EasyRemoteError::new(
-            ErrorCode::SessionPermissionDenied,
-            "device is not a participant of this session",
-        ));
-    }
-    let current = parse_state(&record.state)?;
-    if current.is_terminal() {
-        return session_dto(&record, now);
-    }
-    record.state = state_str(SessionState::Ended).to_string();
-    record.ended_at = Some(now);
-    record.ticket = None;
-    let stored = record.clone();
-    state
-        .db
-        .call_domain(move |conn| Ok(db::save_session(conn, &stored)?))
-        .await?;
-    let detail = reason.chars().take(200).collect::<String>();
-    record_audit(
-        state,
-        audit_action::SESSION_END,
-        Some(device.user_id),
-        Some(device.id),
-        Some(session_id.to_string()),
-        Some(detail),
-        None,
-    )
-    .await;
-    broadcast_state(state, &record);
-    release_relay(state, record.id);
-    session_dto(&record, now)
-}
-
-fn validate_candidates(candidates: &[CandidateDto]) -> Result<()> {
-    if candidates.is_empty() {
-        return Err(EasyRemoteError::new(
-            crate::error::BAD_REQUEST,
-            "candidate list must not be empty",
-        ));
-    }
-    if candidates.len() > MAX_CANDIDATES {
-        return Err(EasyRemoteError::new(
-            crate::error::BAD_REQUEST,
-            "too many candidates in one submission",
-        ));
-    }
-    for candidate in candidates {
-        if candidate.kind.is_empty()
-            || candidate.protocol.is_empty()
-            || candidate.address.is_empty()
-            || candidate.address.len() > MAX_CANDIDATE_ADDRESS
-        {
-            return Err(EasyRemoteError::new(
-                crate::error::BAD_REQUEST,
-                "candidate fields are invalid",
-            ));
-        }
-    }
-    Ok(())
-}
-
-/// Merge candidate rows into one deduplicated, priority-sorted list.
-fn merge_candidates(records: &[db::CandidateRecord]) -> Result<(Vec<CandidateDto>, u32)> {
-    let mut seen = HashSet::new();
-    let mut merged = Vec::new();
-    let mut generation = 0u32;
-    for record in records {
-        generation = generation.max(record.generation);
-        let parsed: Vec<CandidateDto> = serde_json::from_str(&record.payload).map_err(|err| {
-            EasyRemoteError::new(ErrorCode::InternalError, "stored candidates are invalid")
-                .with_detail(err.to_string())
-        })?;
-        for candidate in parsed {
-            let key = format!(
-                "{}|{}|{}",
-                candidate.kind, candidate.address, candidate.protocol
-            );
-            if seen.insert(key) {
-                merged.push(candidate);
-            }
-        }
-    }
-    merged.sort_by(|left, right| right.priority.cmp(&left.priority));
-    Ok((merged, generation))
-}
-
-/// Store candidates and forward them to the peer.
-pub async fn submit_candidates(
-    state: &AppState,
-    device: &DeviceRecord,
-    session_id: SessionId,
-    generation_hint: Option<u32>,
-    candidates: Vec<CandidateDto>,
-    now: i64,
-) -> Result<CandidateListDto> {
-    validate_candidates(&candidates)?;
-    let record = load_record(state, session_id, now).await?;
-    if record.host_device_id != device.id && record.controller_device_id != device.id {
-        return Err(EasyRemoteError::new(
-            ErrorCode::SessionPermissionDenied,
-            "device is not a participant of this session",
-        ));
-    }
-    if parse_state(&record.state)?.is_terminal() {
-        return Err(EasyRemoteError::new(
-            ErrorCode::SessionExpired,
-            "session already finished",
-        ));
-    }
-    let device_id = device.id;
-    let next = state
-        .db
-        .call_domain(move |conn| Ok(db::next_candidate_generation(conn, session_id, device_id)?))
-        .await?;
-    let generation = generation_hint.unwrap_or(0).max(next);
-    let payload = serde_json::to_string(&candidates)?;
-    state
-        .db
-        .call_domain(move |conn| {
-            Ok(db::upsert_candidates(
-                conn, session_id, device_id, generation, &payload, now,
-            )?)
-        })
-        .await?;
-    let peer = if record.host_device_id == device.id {
-        record.controller_device_id
-    } else {
-        record.host_device_id
-    };
-    state.hub.send(
-        peer,
-        SignalServerToClient::Candidates {
-            session_id,
-            generation,
-            candidates,
-        },
-    );
-    list_candidates_inner(state, session_id).await
-}
-
-async fn list_candidates_inner(
-    state: &AppState,
-    session_id: SessionId,
-) -> Result<CandidateListDto> {
-    let records = state
-        .db
-        .call_domain(move |conn| Ok(db::list_candidates(conn, session_id)?))
-        .await?;
-    let (candidates, generation) = merge_candidates(&records)?;
-    Ok(CandidateListDto {
-        session_id,
-        candidates,
-        generation,
-    })
-}
-
-/// List every candidate known for the session.
-pub async fn list_candidates(state: &AppState, session_id: SessionId) -> Result<CandidateListDto> {
-    list_candidates_inner(state, session_id).await
-}
-
-/// Allocate a relay tag for the session and notify both peers.
-pub async fn allocate_relay(
-    state: &AppState,
-    session_id: SessionId,
-    now: i64,
-) -> Result<RelayAllocation> {
-    let relay = state.relay.as_ref().ok_or_else(|| {
-        EasyRemoteError::new(
-            ErrorCode::NetRelayUnavailable,
-            "relay is disabled on this server",
-        )
-    })?;
-    let mut record = load_record(state, session_id, now).await?;
-    let current = parse_state(&record.state)?;
-    if !matches!(current, SessionState::Approved | SessionState::Active) {
-        return Err(EasyRemoteError::new(
-            ErrorCode::SessionPermissionDenied,
-            "relay can only be allocated for an approved session",
-        ));
-    }
-    let allocation = relay.allocate(session_id, now)?;
-    record.relay_json = Some(serde_json::to_string(&allocation)?);
-    let stored = record.clone();
-    state
-        .db
-        .call_domain(move |conn| Ok(db::save_session(conn, &stored)?))
-        .await?;
-    record_audit(
-        state,
-        audit_action::RELAY_ALLOCATE,
-        None,
-        None,
-        Some(session_id.to_string()),
-        Some(format!("expires_at={}", allocation.expires_at)),
-        None,
-    )
-    .await;
-    state.hub.send(
-        record.host_device_id,
-        SignalServerToClient::Relay {
-            session_id,
-            relay: allocation.clone(),
-        },
-    );
-    state.hub.send(
-        record.controller_device_id,
-        SignalServerToClient::Relay {
-            session_id,
-            relay: allocation.clone(),
-        },
-    );
-    Ok(allocation)
-}
-
-/// Mark expired sessions on the maintenance tick.
-pub async fn expire_sessions(state: &AppState, now: i64) -> Result<usize> {
-    let records = state
-        .db
-        .call_domain(move |conn| Ok(db::list_expired_sessions(conn, now)?))
-        .await?;
-    let count = records.len();
-    for mut record in records {
-        record.state = state_str(SessionState::Expired).to_string();
-        let stored = record.clone();
-        state
-            .db
-            .call_domain(move |conn| Ok(db::save_session(conn, &stored)?))
-            .await?;
-        broadcast_state(state, &record);
-        release_relay(state, record.id);
-    }
-    Ok(count)
-}
+pub use candidates::{list_candidates, submit_candidates};
+pub use session::{
+    allocate_relay, approve_session, create_session, deny_session, end_session, ensure_data_secret,
+    expire_sessions, issue_connect_params, record_session_path, report_active, take_connect_params,
+    verify_session_password,
+};
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn permissions_are_clamped_by_mode() {
-        let requested = SessionPermissions {
-            video: true,
-            audio: true,
-            input: true,
-            clipboard: true,
-            files: true,
-            files_write: true,
-        };
-        let view = permissions_for_mode(SessionMode::View, Some(requested));
-        assert!(view.video && view.audio);
-        assert!(!view.input && !view.files && !view.clipboard);
-        let files = permissions_for_mode(SessionMode::Files, Some(requested));
-        assert!(files.files && files.files_write);
-        assert!(!files.video && !files.audio && !files.input);
-        let control = permissions_for_mode(SessionMode::Control, None);
-        assert_eq!(control, SessionPermissions::control());
-    }
-
-    #[test]
-    fn state_and_mode_roundtrip() {
-        for state in [
-            SessionState::Pending,
-            SessionState::Approved,
-            SessionState::Active,
-            SessionState::Ended,
-            SessionState::Rejected,
-            SessionState::Expired,
-        ] {
-            assert_eq!(parse_state(state_str(state)).unwrap(), state);
-        }
-        for mode in [SessionMode::Control, SessionMode::View, SessionMode::Files] {
-            assert_eq!(parse_mode(mode_str(mode)).unwrap(), mode);
-        }
-        assert!(parse_state("bogus").is_err());
-        assert!(parse_mode("bogus").is_err());
-        assert!(parse_platform("bogus").is_err());
-    }
-
-    #[test]
-    fn platform_parsing_covers_registry() {
-        for (raw, expected) in [
-            ("windows", Platform::Windows),
-            ("macos", Platform::Macos),
-            ("linux", Platform::Linux),
-            ("android", Platform::Android),
-            ("ios", Platform::Ios),
-            ("web", Platform::Web),
-        ] {
-            assert_eq!(parse_platform(raw).unwrap(), expected);
-        }
-    }
-
-    #[test]
-    fn candidate_validation_and_merge() {
-        let candidate = CandidateDto {
-            kind: "host".into(),
-            address: "127.0.0.1:5000".into(),
-            priority: CandidateDto::priority_for("host"),
-            protocol: "udp".into(),
-            related: None,
-        };
-        assert!(validate_candidates(&[candidate.clone()]).is_ok());
-        assert!(validate_candidates(&[]).is_err());
-        let too_many = vec![candidate.clone(); MAX_CANDIDATES + 1];
-        assert!(validate_candidates(&too_many).is_err());
-        let invalid = CandidateDto {
-            address: String::new(),
-            ..candidate.clone()
-        };
-        assert!(validate_candidates(&[invalid]).is_err());
-        let record = db::CandidateRecord {
-            device_id: DeviceId::generate(),
-            generation: 3,
-            payload: serde_json::to_string(&[candidate.clone(), candidate.clone()]).unwrap(),
-        };
-        let (merged, generation) = merge_candidates(&[record]).unwrap();
-        assert_eq!(merged.len(), 1);
-        assert_eq!(generation, 3);
-    }
-
-    #[test]
-    fn device_dto_parses_stored_capabilities() {
-        let caps = Capabilities::baseline(Platform::Macos);
-        let user = UserId::generate();
-        let device = DeviceRecord {
-            id: DeviceId::generate(),
-            user_id: user,
-            name: "Mac".into(),
-            platform: "macos".into(),
-            app_version: "0.1.0".into(),
-            os_version: "15".into(),
-            public_key: "pk".into(),
-            fingerprint: "0123456789abcdef".into(),
-            capabilities: serde_json::to_string(&caps).unwrap(),
-            token_hash: "hash".into(),
-            trusted: true,
-            revoked: false,
-            last_seen: 7,
-            created_at: 3,
-        };
-        let dto = device_dto(&device, true).unwrap();
-        assert_eq!(dto.platform, Platform::Macos);
-        assert!(dto.online && dto.trusted);
-        assert_eq!(dto.last_seen, 7);
-        let broken = DeviceRecord {
-            capabilities: "not-json".into(),
-            ..device
-        };
-        assert!(device_dto(&broken, false).is_err());
-    }
-}
+mod tests;

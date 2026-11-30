@@ -2759,3 +2759,24 @@ textarea.input {
   opacity: 0;
 }
 
+/* 图形验证码：输入框与图片并排，图片可点击换一张。 */
+.auth__captcha {
+  display: grid;
+  grid-template-columns: 1fr auto;
+  gap: 12px;
+  align-items: end;
+}
+
+.auth__captcha-image {
+  padding: 0;
+  border: 1px solid var(--border, #d7dbe4);
+  border-radius: 8px;
+  background: #f4f6fa;
+  cursor: pointer;
+  line-height: 0;
+}
+
+.auth__captcha-image img {
+  border-radius: 8px;
+  display: block;
+}

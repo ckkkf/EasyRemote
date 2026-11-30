@@ -120,7 +120,10 @@ mod tests {
         let first = PairingIdentity::load_or_create(&dir, "EasyRemote").expect("create");
         let second = PairingIdentity::load_or_create(&dir, "EasyRemote").expect("load");
         assert_eq!(first.cert_pem(), second.cert_pem());
-        assert_eq!(crate::public_of(first.key()).n(), crate::public_of(second.key()).n());
+        assert_eq!(
+            crate::public_of(first.key()).n(),
+            crate::public_of(second.key()).n()
+        );
         std::fs::remove_dir_all(&dir).ok();
     }
 }

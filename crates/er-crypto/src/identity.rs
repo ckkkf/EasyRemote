@@ -169,10 +169,17 @@ impl DeviceIdentity {
     }
 
     /// Verify a signature produced by another device.
-    pub fn verify(public_key: &[u8; 32], message: &[u8], signature: &[u8; 64]) -> Result<(), CryptoError> {
-        let verifier = VerifyingKey::from_bytes(public_key).map_err(|_| CryptoError::BadPublicKey)?;
+    pub fn verify(
+        public_key: &[u8; 32],
+        message: &[u8],
+        signature: &[u8; 64],
+    ) -> Result<(), CryptoError> {
+        let verifier =
+            VerifyingKey::from_bytes(public_key).map_err(|_| CryptoError::BadPublicKey)?;
         let sig = Signature::from_bytes(signature);
-        verifier.verify(message, &sig).map_err(|_| CryptoError::BadSignature)
+        verifier
+            .verify(message, &sig)
+            .map_err(|_| CryptoError::BadSignature)
     }
 
     pub fn created_at_ms(&self) -> i64 {
@@ -210,12 +217,11 @@ pub fn decode_public_key(value: &str) -> Result<[u8; 32], CryptoError> {
     bytes.try_into().map_err(|_| CryptoError::BadPublicKey)
 }
 
+/// Milliseconds since the Unix epoch.
+///
+/// 唯一实现在 [`er_core::time::now_ms`]；保留此转发是为了不打断既有调用点。
 pub fn now_ms() -> i64 {
-    use std::time::{SystemTime, UNIX_EPOCH};
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0)
+    er_core::time::now_ms()
 }
 
 #[cfg(test)]

@@ -57,6 +57,9 @@ impl StderrTail {
 }
 
 /// A spawned ffmpeg process with a drained stderr pipe.
+/// stderr 逐行回调；解码器用它从 `showinfo` 里取每帧时间戳。
+pub type StderrHook = Box<dyn FnMut(&str) + Send>;
+
 pub(crate) struct ChildProcess {
     program: String,
     stage: Stage,
@@ -70,11 +73,7 @@ impl ChildProcess {
     ///
     /// `hook` receives every stderr line before it is stored; the decoder uses
     /// it to pick up per-frame presentation timestamps from `showinfo`.
-    pub fn spawn(
-        mut command: Command,
-        stage: Stage,
-        hook: Option<Box<dyn FnMut(&str) + Send>>,
-    ) -> Result<Self> {
+    pub fn spawn(mut command: Command, stage: Stage, hook: Option<StderrHook>) -> Result<Self> {
         let program = command.get_program().to_string_lossy().to_string();
         command
             .stdin(Stdio::piped())

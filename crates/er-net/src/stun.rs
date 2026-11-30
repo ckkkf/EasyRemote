@@ -36,11 +36,16 @@ impl StunMessage {
         let mut transaction_id = [0u8; 12];
         use rand::RngCore;
         rand::rngs::OsRng.fill_bytes(&mut transaction_id);
-        Self { kind: BINDING_REQUEST, transaction_id, attributes: Vec::new() }
+        Self {
+            kind: BINDING_REQUEST,
+            transaction_id,
+            attributes: Vec::new(),
+        }
     }
 
     pub fn software(mut self, value: &str) -> Self {
-        self.attributes.push((ATTR_SOFTWARE, value.as_bytes().to_vec()));
+        self.attributes
+            .push((ATTR_SOFTWARE, value.as_bytes().to_vec()));
         self
     }
 
@@ -54,7 +59,10 @@ impl StunMessage {
             body.resize(body.len() + (padded - value.len()), 0);
         }
         if body.len() > MAX_MESSAGE {
-            return Err(EasyRemoteError::new(ErrorCode::NetMtuExceeded, "stun message too large"));
+            return Err(EasyRemoteError::new(
+                ErrorCode::NetMtuExceeded,
+                "stun message too large",
+            ));
         }
         let mut out = Vec::with_capacity(HEADER_LEN + body.len());
         out.extend_from_slice(&self.kind.to_be_bytes());
@@ -67,16 +75,25 @@ impl StunMessage {
 
     pub fn decode(bytes: &[u8]) -> Result<Self> {
         if bytes.len() < HEADER_LEN {
-            return Err(EasyRemoteError::new(ErrorCode::NetStunTimeout, "stun message truncated"));
+            return Err(EasyRemoteError::new(
+                ErrorCode::NetStunTimeout,
+                "stun message truncated",
+            ));
         }
         let kind = u16::from_be_bytes([bytes[0], bytes[1]]);
         let len = u16::from_be_bytes([bytes[2], bytes[3]]) as usize;
         let cookie = u32::from_be_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
         if cookie != MAGIC_COOKIE {
-            return Err(EasyRemoteError::new(ErrorCode::NetStunTimeout, "bad stun magic cookie"));
+            return Err(EasyRemoteError::new(
+                ErrorCode::NetStunTimeout,
+                "bad stun magic cookie",
+            ));
         }
         if HEADER_LEN + len > bytes.len() {
-            return Err(EasyRemoteError::new(ErrorCode::NetStunTimeout, "stun length overflow"));
+            return Err(EasyRemoteError::new(
+                ErrorCode::NetStunTimeout,
+                "stun length overflow",
+            ));
         }
         let mut transaction_id = [0u8; 12];
         transaction_id.copy_from_slice(&bytes[8..20]);
@@ -88,12 +105,19 @@ impl StunMessage {
             let attr_len = u16::from_be_bytes([bytes[offset + 2], bytes[offset + 3]]) as usize;
             offset += 4;
             if offset + attr_len > end {
-                return Err(EasyRemoteError::new(ErrorCode::NetStunTimeout, "stun attribute overflow"));
+                return Err(EasyRemoteError::new(
+                    ErrorCode::NetStunTimeout,
+                    "stun attribute overflow",
+                ));
             }
             attributes.push((attr_kind, bytes[offset..offset + attr_len].to_vec()));
             offset += (attr_len + 3) & !3;
         }
-        Ok(Self { kind, transaction_id, attributes })
+        Ok(Self {
+            kind,
+            transaction_id,
+            attributes,
+        })
     }
 
     pub fn mapped_address(&self) -> Option<SocketAddr> {
@@ -115,14 +139,17 @@ impl StunMessage {
     }
 
     pub fn error_code(&self) -> Option<u16> {
-        self.attributes.iter().find(|(k, _)| *k == ATTR_ERROR_CODE).and_then(|(_, v)| {
-            if v.len() >= 4 {
-                // Class is 3 bits, number is 8 bits: 4xx -> 401.
-                Some((v[2] as u16 & 0x07) * 100 + v[3] as u16)
-            } else {
-                None
-            }
-        })
+        self.attributes
+            .iter()
+            .find(|(k, _)| *k == ATTR_ERROR_CODE)
+            .and_then(|(_, v)| {
+                if v.len() >= 4 {
+                    // Class is 3 bits, number is 8 bits: 4xx -> 401.
+                    Some((v[2] as u16 & 0x07) * 100 + v[3] as u16)
+                } else {
+                    None
+                }
+            })
     }
 }
 
@@ -217,7 +244,10 @@ pub struct StunResult {
 pub fn parse_server(input: &str) -> Result<SocketAddr> {
     let trimmed = input.trim().strip_prefix("stun:").unwrap_or(input.trim());
     trimmed.parse::<SocketAddr>().map_err(|_| {
-        EasyRemoteError::new(ErrorCode::NetStunTimeout, format!("invalid STUN server {input}"))
+        EasyRemoteError::new(
+            ErrorCode::NetStunTimeout,
+            format!("invalid STUN server {input}"),
+        )
     })
 }
 
@@ -260,7 +290,10 @@ pub async fn query(
     for _ in 0..attempts.max(1) {
         let started = Instant::now();
         socket.send_to(&encoded, server).await.map_err(|e| {
-            EasyRemoteError::new(ErrorCode::NetStunTimeout, format!("send binding request: {e}"))
+            EasyRemoteError::new(
+                ErrorCode::NetStunTimeout,
+                format!("send binding request: {e}"),
+            )
         })?;
         let mut buf = vec![0u8; 1024];
         match with_timeout(timeout, socket.recv_from(&mut buf)).await {
@@ -284,7 +317,11 @@ pub async fn query(
                 let mapped = message.mapped_address().ok_or_else(|| {
                     EasyRemoteError::new(ErrorCode::NetStunTimeout, "missing mapped address")
                 })?;
-                return Ok(StunResult { mapped, server, rtt: started.elapsed() });
+                return Ok(StunResult {
+                    mapped,
+                    server,
+                    rtt: started.elapsed(),
+                });
             }
             Ok(Err(e)) => {
                 return Err(EasyRemoteError::new(
@@ -297,7 +334,10 @@ pub async fn query(
     }
     Err(EasyRemoteError::new(
         ErrorCode::NetStunTimeout,
-        format!("stun query to {server} failed: {}", last_error.unwrap_or_default()),
+        format!(
+            "stun query to {server} failed: {}",
+            last_error.unwrap_or_default()
+        ),
     ))
 }
 
@@ -308,7 +348,10 @@ pub async fn query_any(
     timeout: Duration,
 ) -> Result<StunResult> {
     if servers.is_empty() {
-        return Err(EasyRemoteError::new(ErrorCode::NetStunTimeout, "no STUN server configured"));
+        return Err(EasyRemoteError::new(
+            ErrorCode::NetStunTimeout,
+            "no STUN server configured",
+        ));
     }
     let mut last = None;
     for server in servers {
@@ -363,7 +406,10 @@ pub mod test_server {
                     kind: BINDING_SUCCESS,
                     transaction_id: request.transaction_id,
                     attributes: vec![
-                        (ATTR_XOR_MAPPED_ADDRESS, encode_xor_address(from, &request.transaction_id)),
+                        (
+                            ATTR_XOR_MAPPED_ADDRESS,
+                            encode_xor_address(from, &request.transaction_id),
+                        ),
                         (ATTR_SOFTWARE, b"EasyRemoteTest".to_vec()),
                     ],
                 };
@@ -396,7 +442,10 @@ mod tests {
         let mut response = StunMessage {
             kind: BINDING_SUCCESS,
             transaction_id: request.transaction_id,
-            attributes: vec![(ATTR_XOR_MAPPED_ADDRESS, encode_xor_address(addr, &request.transaction_id))],
+            attributes: vec![(
+                ATTR_XOR_MAPPED_ADDRESS,
+                encode_xor_address(addr, &request.transaction_id),
+            )],
         };
         response.attributes.push((ATTR_SOFTWARE, b"test".to_vec()));
         let bytes = response.encode().unwrap();
@@ -443,8 +492,14 @@ mod tests {
 
     #[test]
     fn server_parsing() {
-        assert_eq!(parse_server("stun:1.2.3.4:3478").unwrap(), "1.2.3.4:3478".parse().unwrap());
-        assert_eq!(parse_server("1.2.3.4:3478").unwrap(), "1.2.3.4:3478".parse().unwrap());
+        assert_eq!(
+            parse_server("stun:1.2.3.4:3478").unwrap(),
+            "1.2.3.4:3478".parse().unwrap()
+        );
+        assert_eq!(
+            parse_server("1.2.3.4:3478").unwrap(),
+            "1.2.3.4:3478".parse().unwrap()
+        );
         assert!(parse_server("nonsense").is_err());
     }
 
@@ -485,7 +540,9 @@ mod tests {
         let server = test_server::spawn(None).await;
         let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let local = socket.local_addr().unwrap();
-        let result = query(&socket, server.addr, Duration::from_millis(500), 2).await.unwrap();
+        let result = query(&socket, server.addr, Duration::from_millis(500), 2)
+            .await
+            .unwrap();
         assert_eq!(result.mapped, local);
         assert_eq!(result.server, server.addr);
         assert_eq!(server.requests.load(std::sync::atomic::Ordering::SeqCst), 1);
@@ -496,7 +553,9 @@ mod tests {
         let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let silent = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let addr = silent.local_addr().unwrap();
-        let err = query(&socket, addr, Duration::from_millis(50), 1).await.unwrap_err();
+        let err = query(&socket, addr, Duration::from_millis(50), 1)
+            .await
+            .unwrap_err();
         assert_eq!(err.code, ErrorCode::NetStunTimeout);
     }
 }

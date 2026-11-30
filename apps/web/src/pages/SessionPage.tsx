@@ -9,7 +9,6 @@ import {
   type SessionDto,
   type SessionState,
 } from "../api/types";
-import { RemoteCanvas } from "../components/RemoteCanvas";
 import { subscribeSignals } from "../store/ws";
 import { useWsStore } from "../store/ws";
 import { useWebDeviceStore } from "../store/webDevice";
@@ -20,6 +19,8 @@ import {
   initialSessionState,
   isTerminalPhase,
   pathHintLabel,
+  pathKindLabel,
+  pathKindTone,
   sessionPhaseLabel,
   sessionReducer,
 } from "../lib/sessionMachine";
@@ -291,10 +292,22 @@ export function SessionPage(): JSX.Element {
           <>
             <Badge tone={phaseTone(machine.phase)}>{sessionPhaseLabel(machine.phase)}</Badge>
             <Badge tone="neutral">REST：{STATE_LABEL[session.state]}</Badge>
+            {pathKindLabel(session.path_kind) ? (
+              <Badge tone={pathKindTone(session.path_kind) ?? "neutral"}>
+                {pathKindLabel(session.path_kind)}
+              </Badge>
+            ) : null}
             {connectedMs !== null ? <Badge tone="success">已连接 {formatDuration(connectedMs)}</Badge> : null}
           </>
         }
       />
+
+      {/* 网页端没有解码器（G40）：服务端能把帧发过来，但浏览器这边没实现 WebCodecs 上屏。
+          不写这一句的话，用户看到「已连接」却没有画面，会以为是自己网络的问题。 */}
+      <InlineNote tone="info">
+        网页端目前**只做会话管理**：可以建会话、批准/拒绝、看连接状态与候选，
+        但**不显示画面、也不转发键鼠**。要看画面请用桌面或手机客户端。
+      </InlineNote>
 
       {loadError ? (
         <InlineNote tone="warning">
@@ -389,16 +402,16 @@ export function SessionPage(): JSX.Element {
           </dl>
         </Card>
 
-        <RemoteCanvas
-          sessionId={sessionId}
-          deviceId={webDevice?.deviceId ?? ""}
-          deviceToken={webDevice?.deviceToken ?? ""}
-          active={
-            !!webDevice &&
-            (session.state === "approved" || session.state === "active") &&
-            session.permissions.video
-          }
-        />
+        <Card>
+          <SectionHeader
+            title="远程画面"
+            description="浏览器不再承载远控画面：请用桌面客户端连接"
+          />
+          <p className="muted">
+            请在 EasyRemote 桌面客户端里连接这台设备：浏览器版只保留会话管理、审批、诊断与历史。
+            远控需要硬件解码与原生纹理，浏览器的解码延迟和权限模型都不满足需求。
+          </p>
+        </Card>
 
         <Card>
           <SectionHeader

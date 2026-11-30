@@ -77,23 +77,31 @@ fn b64url_decode(value: &str) -> Result<Vec<u8>, CryptoError> {
 pub fn sign_ticket(secret: &[u8], ticket: &SessionTicket) -> Result<String, CryptoError> {
     let payload = serde_json::to_vec(ticket)
         .map_err(|e| CryptoError::Storage(format!("serialise ticket: {e}")))?;
-    let mut mac = HmacSha256::new_from_slice(secret)
-        .map_err(|_| CryptoError::InvalidKeyMaterial)?;
+    let mut mac =
+        HmacSha256::new_from_slice(secret).map_err(|_| CryptoError::InvalidKeyMaterial)?;
     mac.update(&payload);
     let signature = mac.finalize().into_bytes();
-    Ok(format!("{}.{}", b64url_encode(&payload), b64url_encode(&signature)))
+    Ok(format!(
+        "{}.{}",
+        b64url_encode(&payload),
+        b64url_encode(&signature)
+    ))
 }
 
 /// Verify and parse a ticket. Constant-time signature comparison.
-pub fn verify_ticket(secret: &[u8], token: &str, now_ms: i64) -> Result<SessionTicket, CryptoError> {
+pub fn verify_ticket(
+    secret: &[u8],
+    token: &str,
+    now_ms: i64,
+) -> Result<SessionTicket, CryptoError> {
     let (payload_b64, sig_b64) = token.split_once('.').ok_or(CryptoError::TicketInvalid)?;
     let payload = b64url_decode(payload_b64)?;
     let signature = b64url_decode(sig_b64)?;
     if signature.len() != 32 {
         return Err(CryptoError::TicketInvalid);
     }
-    let mut mac = HmacSha256::new_from_slice(secret)
-        .map_err(|_| CryptoError::InvalidKeyMaterial)?;
+    let mut mac =
+        HmacSha256::new_from_slice(secret).map_err(|_| CryptoError::InvalidKeyMaterial)?;
     mac.update(&payload);
     let expected = mac.finalize().into_bytes();
     if expected.as_slice().ct_eq(signature.as_slice()).unwrap_u8() != 1 {
@@ -148,7 +156,10 @@ mod tests {
         let mut bytes = b64url_decode(payload).unwrap();
         bytes[10] ^= 0xff;
         let forged = format!("{}.{}", b64url_encode(&bytes), sig);
-        assert!(matches!(verify_ticket(SECRET, &forged, now_ms()), Err(CryptoError::TicketInvalid)));
+        assert!(matches!(
+            verify_ticket(SECRET, &forged, now_ms()),
+            Err(CryptoError::TicketInvalid)
+        ));
     }
 
     #[test]

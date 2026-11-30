@@ -1,3 +1,7 @@
+//! **legacy**：relay 客户端，只被 `er-agent` 使用（ADR-0015 / N22）。
+//!
+//! 产品中继是 `er-server/src/relay.rs`：控制面分配槽位、客户端拿建连参数。
+//! 这里的实现随 legacy 一起保留，不再扩展。
 //! Relay client.
 //!
 //! The relay forwards opaque datagrams between two peers that cannot reach each
@@ -44,12 +48,18 @@ pub fn encode_datagram(header: RelayHeader, payload: &[u8]) -> Vec<u8> {
 
 pub fn decode_datagram(bytes: &[u8]) -> Result<(RelayHeader, &[u8])> {
     if bytes.len() < RELAY_HEADER_LEN {
-        return Err(EasyRemoteError::new(ErrorCode::NetRelayRejected, "relay datagram truncated"));
+        return Err(EasyRemoteError::new(
+            ErrorCode::NetRelayRejected,
+            "relay datagram truncated",
+        ));
     }
     let tag = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
     let from = bytes[4];
     if from > 1 {
-        return Err(EasyRemoteError::new(ErrorCode::NetRelayRejected, "invalid relay slot"));
+        return Err(EasyRemoteError::new(
+            ErrorCode::NetRelayRejected,
+            "invalid relay slot",
+        ));
     }
     Ok((RelayHeader { tag, from }, &bytes[RELAY_HEADER_LEN..]))
 }
@@ -75,21 +85,38 @@ impl std::fmt::Debug for RelayClient {
 
 impl RelayClient {
     pub fn new(socket: Arc<UdpSocket>, endpoint: SocketAddr, tag: u32, local_slot: u8) -> Self {
-        Self { socket, endpoint, tag, local_slot }
+        Self {
+            socket,
+            endpoint,
+            tag,
+            local_slot,
+        }
     }
 
     /// Parse the tag out of the relay token (see the server allocation).
     pub fn parse_endpoint(value: &str) -> Result<SocketAddr> {
         value.parse().map_err(|_| {
-            EasyRemoteError::new(ErrorCode::NetRelayUnavailable, format!("invalid relay endpoint {value}"))
+            EasyRemoteError::new(
+                ErrorCode::NetRelayUnavailable,
+                format!("invalid relay endpoint {value}"),
+            )
         })
     }
 
     pub async fn send(&self, payload: &[u8]) -> Result<usize> {
-        let datagram = encode_datagram(RelayHeader { tag: self.tag, from: self.local_slot }, payload);
-        self.socket.send_to(&datagram, self.endpoint).await.map_err(|e| {
-            EasyRemoteError::new(ErrorCode::NetRelayUnavailable, format!("relay send: {e}"))
-        })
+        let datagram = encode_datagram(
+            RelayHeader {
+                tag: self.tag,
+                from: self.local_slot,
+            },
+            payload,
+        );
+        self.socket
+            .send_to(&datagram, self.endpoint)
+            .await
+            .map_err(|e| {
+                EasyRemoteError::new(ErrorCode::NetRelayUnavailable, format!("relay send: {e}"))
+            })
     }
 
     /// Receive the next payload forwarded by the relay.
@@ -105,7 +132,10 @@ impl RelayClient {
         }
         let (header, payload) = decode_datagram(&buf[..len])?;
         if header.tag != self.tag {
-            return Err(EasyRemoteError::new(ErrorCode::NetRelayRejected, "relay tag mismatch"));
+            return Err(EasyRemoteError::new(
+                ErrorCode::NetRelayRejected,
+                "relay tag mismatch",
+            ));
         }
         if header.from == self.local_slot {
             return Err(EasyRemoteError::new(
@@ -174,7 +204,10 @@ pub mod test_relay {
                 entry[slot] = Some(from);
                 if let Some(peer) = entry[1 - slot] {
                     let out = encode_datagram(
-                        RelayHeader { tag: header.tag, from: header.from },
+                        RelayHeader {
+                            tag: header.tag,
+                            from: header.from,
+                        },
                         payload,
                     );
                     let _ = socket.send_to(&out, peer).await;
@@ -184,7 +217,11 @@ pub mod test_relay {
                 }
             }
         });
-        TestRelay { addr, forwarded, dropped }
+        TestRelay {
+            addr,
+            forwarded,
+            dropped,
+        }
     }
 }
 
@@ -196,7 +233,13 @@ mod tests {
     #[test]
     fn datagram_roundtrip() {
         let payload = b"ciphertext-bytes";
-        let encoded = encode_datagram(RelayHeader { tag: 0xdead_beef, from: 1 }, payload);
+        let encoded = encode_datagram(
+            RelayHeader {
+                tag: 0xdead_beef,
+                from: 1,
+            },
+            payload,
+        );
         let (header, rest) = decode_datagram(&encoded).unwrap();
         assert_eq!(header.tag, 0xdead_beef);
         assert_eq!(header.from, 1);
@@ -246,7 +289,13 @@ mod tests {
         let fake_relay = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let attacker = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let client = RelayClient::new(socket.clone(), fake_relay.local_addr().unwrap(), 7, 0);
-        attacker.send_to(&encode_datagram(RelayHeader { tag: 7, from: 1 }, b"spoof"), socket.local_addr().unwrap()).await.unwrap();
+        attacker
+            .send_to(
+                &encode_datagram(RelayHeader { tag: 7, from: 1 }, b"spoof"),
+                socket.local_addr().unwrap(),
+            )
+            .await
+            .unwrap();
         let mut buf = vec![0u8; 256];
         let err = tokio::time::timeout(Duration::from_secs(1), client.recv(&mut buf))
             .await

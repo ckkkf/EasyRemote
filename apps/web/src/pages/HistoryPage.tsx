@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { Link } from "react-router-dom";
 import { sessionsApi, unwrapHistory } from "../api/client";
+import { pathKindLabel, pathKindTone } from "../lib/sessionMachine";
 import { ApiError, toApiError } from "../api/errors";
 import {
   SESSION_MODE_LABEL,
@@ -135,6 +136,11 @@ export function HistoryPage(): JSX.Element {
                   <span>{session.controller_name}</span>
                   <Badge tone={STATE_TONE[session.state]}>{STATE_LABEL[session.state]}</Badge>
                   <Badge tone="neutral">{SESSION_MODE_LABEL[session.mode]}</Badge>
+                  {pathKindLabel(session.path_kind) ? (
+                    <Badge tone={pathKindTone(session.path_kind) ?? "neutral"}>
+                      {pathKindLabel(session.path_kind)}
+                    </Badge>
+                  ) : null}
                 </div>
                 <p className="history-row__meta">
                   {formatTimestamp(session.created_at)} · 权限：
